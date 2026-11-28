@@ -24,7 +24,7 @@ fn another_language_has_no_snippets_or_keywords() {
 
 #[test]
 fn each_language_reserves_its_own_words() {
-    assert!(keywords(JAVA).contains(&"synchronized".to_string()));
-    assert!(!keywords(KOTLIN).contains(&"synchronized".to_string()));
-    assert!(keywords(KOTLIN).contains(&"when".to_string()));
+    assert!(keywords(JAVA).iter().any(|k| k == "synchronized"));
+    assert!(!keywords(KOTLIN).iter().any(|k| k == "synchronized"));
+    assert!(keywords(KOTLIN).iter().any(|k| k == "when"));
 }

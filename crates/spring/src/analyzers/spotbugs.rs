@@ -128,7 +128,7 @@ fn resolve_findings(project_root: &Path, findings: Vec<SpotBugsFinding>) -> Vec<
 }
 
 /// Spawns a real SpotBugs `analyze` run against `classes_dir`, writing its
-/// XML report to a process-scoped temp file (`-output`, not stdout — the
+/// XML report to a per-call temp file (`-output`, not stdout — the
 /// same "a real file on disk, not piped stdout" shape `maven_classpath`'s
 /// own `-Dmdep.outputFile` already established, and for the same reason:
 /// the report format wasn't designed to also be a clean stdout stream) and
@@ -137,7 +137,7 @@ fn resolve_findings(project_root: &Path, findings: Vec<SpotBugsFinding>) -> Vec<
 /// — verified live; the bare `-xml` form omits it entirely, which would
 /// leave every `Diagnostic` with no message text.
 fn run_spotbugs_process(binary: &Path, classes_dir: &Path) -> Result<String, String> {
-    let output_file = std::env::temp_dir().join(format!("foxgarden-spotbugs-report-{}.xml", std::process::id()));
+    let output_file = crate::temp_path::unique_temp_path("spotbugs-report", "xml");
 
     let result = command_for_binary(binary)
         .arg("analyze")

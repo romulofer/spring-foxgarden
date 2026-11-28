@@ -354,13 +354,13 @@ fn parse_classpath_output(stdout: &str) -> Result<Vec<GradleClasspath>, String> 
         .collect()
 }
 
-/// Writes `content` to a fresh temp file named with `label` and this
-/// process's own pid (so two concurrent scans, or a project-model dump
-/// running alongside a classpath resolution, don't race on the same path)
-/// and returns its path — a real file on disk since `--init-script` takes a
+/// Writes `content` to a fresh temp file named with `label`, unique per call
+/// (`temp_path::unique_temp_path`: two concurrent scans, or a project-model
+/// dump running alongside a classpath resolution, never share a path), and
+/// returns its path — a real file on disk since `--init-script` takes a
 /// path, not stdin.
 fn write_temp_script(label: &str, content: &str) -> std::io::Result<PathBuf> {
-    let path = std::env::temp_dir().join(format!("foxgarden-gradle-{label}-{}.gradle", std::process::id()));
+    let path = crate::temp_path::unique_temp_path(&format!("gradle-{label}"), "gradle");
     std::fs::write(&path, content)?;
     Ok(path)
 }

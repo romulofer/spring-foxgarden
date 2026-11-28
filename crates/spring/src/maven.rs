@@ -246,7 +246,7 @@ impl std::error::Error for MavenClasspathError {}
 /// classpath), the same way `mvn dependency:build-classpath` itself would
 /// need to be run once per module directory.
 pub fn maven_classpath(module_root: &Path) -> Result<Vec<PathBuf>, MavenClasspathError> {
-    let output_file = std::env::temp_dir().join(format!("foxgarden-maven-classpath-{}.txt", std::process::id()));
+    let output_file = crate::temp_path::unique_temp_path("maven-classpath", "txt");
 
     let result = Command::new("mvn")
         .current_dir(module_root)

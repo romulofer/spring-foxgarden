@@ -55,6 +55,7 @@ pub mod scaffold;
 pub mod maven;
 mod methods;
 mod snippets;
+mod temp_path;
 pub mod run;
 mod profiler;
 pub mod test_entry;
