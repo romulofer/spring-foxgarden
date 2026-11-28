@@ -124,8 +124,10 @@ pub fn command(tool_id: &str, project_root: &Path, task: BuildTask) -> Option<Co
 ///
 /// Maven's `-Dtest` takes `Class#method`, and Surefire is told not to fail
 /// where a module has no match, since a multi-module run only matches in one of
-/// them. Gradle's `--tests` writes the method after a dot, and a build with a
-/// Kotlin Multiplatform JVM target has `jvmTest` where others have `test`.
+/// them. Gradle gets the same through an init script
+/// (`gradle::tolerate_no_match_script`); its `--tests` writes the method after
+/// a dot, and a build with a Kotlin Multiplatform JVM target has `jvmTest`
+/// where others have `test`.
 pub fn test_command(tool_id: &str, project_root: &Path, filter: &str) -> Option<CommandSpec> {
     match tool_id {
         // Surefire's method patterns have no room for the spaces of a Kotlin
@@ -140,13 +142,13 @@ pub fn test_command(tool_id: &str, project_root: &Path, filter: &str) -> Option<
         ),
         GRADLE => {
             let task = if multiplatform_jvm_module_below(project_root, 0) { "jvmTest" } else { "test" };
-            Some(
-                CommandSpec::new(gradle_program(project_root), project_root)
-                    .arg("--console=plain")
-                    .arg(task)
-                    .arg("--tests")
-                    .arg(filter.replace('#', ".")),
-            )
+            let mut command = CommandSpec::new(gradle_program(project_root), project_root).arg("--console=plain");
+            // Without it the run still works in a single-module build, so a
+            // temp directory that cannot be written only costs multi-module.
+            if let Ok(script) = crate::gradle::tolerate_no_match_script() {
+                command = command.arg("--init-script").arg(script.to_string_lossy());
+            }
+            Some(command.arg(task).arg("--tests").arg(filter.replace('#', ".")))
         }
         _ => None,
     }

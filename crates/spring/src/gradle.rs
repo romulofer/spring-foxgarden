@@ -365,6 +365,37 @@ fn write_temp_script(label: &str, content: &str) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Lets a filtered test run (`--tests`) pass in a module with no matching
+/// test. Run from the root, `test --tests pkg.ATest` runs `test` in every
+/// module, and Gradle fails each one where nothing matches ("No tests found
+/// for given includes"), so a multi-module build could never run one test.
+/// `failOnNoMatchingTests` has no command-line flag; an init script sets it
+/// without touching the user's build files. KMP's `jvmTest` is a `Test` too.
+const TOLERATE_NO_MATCH_SCRIPT: &str = "\
+allprojects {
+    tasks.withType(Test).configureEach {
+        filter.failOnNoMatchingTests = false
+    }
+}
+";
+
+/// Writes `TOLERATE_NO_MATCH_SCRIPT` to a fixed path in the temp directory and
+/// returns it. Fixed, not per call, because the command naming it runs after
+/// this returns, and whenever it finishes; the content never changes, and the
+/// write goes through a rename so a run reading it never sees a partial file.
+pub(crate) fn tolerate_no_match_script() -> std::io::Result<PathBuf> {
+    let path = std::env::temp_dir().join("foxgarden-gradle-tolerate-no-match.gradle");
+    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == TOLERATE_NO_MATCH_SCRIPT) {
+        return Ok(path);
+    }
+    let staging = crate::temp_path::unique_temp_path("gradle-tolerate-no-match", "gradle");
+    std::fs::write(&staging, TOLERATE_NO_MATCH_SCRIPT)?;
+    std::fs::rename(&staging, &path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&staging);
+    })?;
+    Ok(path)
+}
+
 /// Splits `stdout` on every `begin`/`end`-delimited region, returning each
 /// one's trimmed inner text in order. Shared by `parse_dump_output` and
 /// `parse_classpath_output` — both wrap one JSON object per project in the

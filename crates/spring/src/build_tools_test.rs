@@ -251,9 +251,20 @@ fn maven_runs_one_test_through_surefires_filter() {
 fn gradle_writes_the_method_after_a_dot() {
     let dir = tempfile::tempdir().unwrap();
     let one = test_command(GRADLE, dir.path(), "com.example.CalcTest#adds").unwrap();
-    assert_eq!(one.args, ["--console=plain", "test", "--tests", "com.example.CalcTest.adds"]);
+    assert_eq!(one.args[3..], ["test", "--tests", "com.example.CalcTest.adds"]);
     let class = test_command(GRADLE, dir.path(), "com.example.CalcTest").unwrap();
-    assert_eq!(class.args[3], "com.example.CalcTest");
+    assert_eq!(class.args[5], "com.example.CalcTest");
+}
+
+#[test]
+fn a_gradle_filtered_run_tolerates_modules_without_a_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = test_command(GRADLE, dir.path(), "com.example.CalcTest").unwrap();
+
+    assert_eq!(one.args[..2], ["--console=plain", "--init-script"]);
+    let script = std::fs::read_to_string(&one.args[2]).expect("the init script is on disk when the command is built");
+    assert!(script.contains("filter.failOnNoMatchingTests = false"), "{script}");
+    assert!(script.contains("tasks.withType(Test)"), "{script}");
 }
 
 #[test]
@@ -265,7 +276,7 @@ fn gradle_uses_jvm_test_where_a_multiplatform_module_has_no_test_task() {
     )
     .unwrap();
     let one = test_command(GRADLE, dir.path(), "a.B#c").unwrap();
-    assert_eq!(one.args[1], "jvmTest");
+    assert_eq!(one.args[3], "jvmTest");
 }
 
 #[test]
