@@ -103,3 +103,15 @@ fn without_a_root_module_every_modules_classes_come_first_and_shared_jars_once()
 fn a_build_with_no_resolvable_module_has_no_run_classpath() {
     assert!(gradle_run_classpath(Vec::new(), PathBuf::from("/default")).is_err());
 }
+
+#[test]
+fn a_quoted_argument_with_spaces_reaches_the_program_as_one_argument() {
+    let mut run = run_spec("com.example.Main");
+    run.vm_args = r#"-Dgreeting="hello world""#.to_string();
+    run.program_args = r#"--name 'Ada Lovelace'"#.to_string();
+
+    let spec = launch_spec(Path::new("/project"), &run, &[PathBuf::from("/fake/classes")]);
+
+    assert_eq!(spec.args[0], "-Dgreeting=hello world");
+    assert_eq!(spec.args[spec.args.len() - 2..], ["--name".to_string(), "Ada Lovelace".to_string()]);
+}

@@ -138,11 +138,11 @@ fn launch_spec(project_root: &Path, run: &RunSpec, classpath: &[PathBuf]) -> Com
 
     let cwd = run.working_dir.clone().unwrap_or_else(|| project_root.to_path_buf());
     let mut spec = CommandSpec::new("java", cwd)
-        .args(run.vm_args.split_whitespace())
+        .args(run.vm_arguments())
         .arg("-cp")
         .arg(classpath_str)
         .arg(run.entry_point.clone())
-        .args(run.program_args.split_whitespace());
+        .args(run.program_arguments());
     for (key, value) in &run.env {
         spec = spec.env(key.clone(), value.clone());
     }
