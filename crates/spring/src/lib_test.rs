@@ -1,6 +1,6 @@
 use fg_extension::{DebugLaunch, Extension, GrammarSource, Registry};
 
-use super::{detect_major_version_at, java_command, java_major_version, jdk_home_candidates, version_hint, SpringExtension, JAVA, JDK, KOTLIN};
+use super::{detect_major_version_at, java_command, java_major_version, jdk_home_candidates, jdtls_start, version_hint, SpringExtension, JAVA, JDK, KOTLIN};
 
 fn registry() -> Registry {
     let mut registry = Registry::new();
@@ -320,4 +320,24 @@ fn debug_launch_arguments_carry_every_field_the_real_extension_forwards() {
 #[test]
 fn debug_launch_arguments_are_declined_for_another_adapter() {
     assert!(SpringExtension.debug_launch_arguments("lldb", &debug_launch("x")).is_none());
+}
+
+#[test]
+fn jdtls_loads_the_projects_lombok_as_a_java_agent() {
+    let ctx = fg_extension::ServerStartContext {
+        configured_binary: "/opt/jdtls/bin/jdtls".to_string(),
+        ..Default::default()
+    };
+    let java = std::path::Path::new("/usr/bin/java");
+    let jar = std::path::Path::new("/home/u/.m2/repository/org/projectlombok/lombok/1.18.48/lombok-1.18.48.jar");
+
+    let with = jdtls_start(&ctx, java, &[], Some(jar));
+    let without = jdtls_start(&ctx, java, &[], None);
+
+    assert_eq!(
+        with.args.last().map(String::as_str),
+        Some("--jvm-arg=-javaagent:/home/u/.m2/repository/org/projectlombok/lombok/1.18.48/lombok-1.18.48.jar")
+    );
+    assert!(!without.args.iter().any(|arg| arg.contains("javaagent")));
+    assert_ne!(with.restart_key, without.restart_key, "finding Lombok must restart a running jdt.ls");
 }

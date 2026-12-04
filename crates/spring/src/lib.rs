@@ -50,6 +50,7 @@ mod imports;
 mod doc_stub;
 pub mod java_release;
 mod kotlin_members;
+mod lombok;
 pub mod main_entry;
 pub mod scaffold;
 pub mod maven;
@@ -530,17 +531,99 @@ fn language(id: &str, display_name: &str, extension: &str) -> LanguageContributi
 // ──────────────────────────────────────────────────────────────────────────
 // jdt.ls startup
 
+/// How long a jdt.ls start that may still change on its own (no JDK found
+/// yet, or Lombok declared but not downloaded yet) is reused before it is
+/// worked out again.
+const JDTLS_START_RECHECK: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The last jdt.ls start worked out, and what it was worked out from.
+struct CachedJdtlsStart {
+    inputs: String,
+    checked_at: std::time::Instant,
+    /// Whether this start can change without `inputs` changing: an error
+    /// (a JDK installed since), or a Lombok jar that was not cached yet.
+    provisional: bool,
+    start: Result<ResolvedServerStart, String>,
+}
+
+/// The core asks for a server's start every frame (`LspState::sync`), and
+/// working out jdt.ls' runs `java -version` (about 25 ms) and reads build
+/// files, so the answer is kept until what it depends on changes.
+static JDTLS_START: std::sync::Mutex<Option<CachedJdtlsStart>> = std::sync::Mutex::new(None);
+
 fn resolve_jdtls(ctx: &ServerStartContext) -> Result<ResolvedServerStart, String> {
-    let java = resolve_jdtls_java(&ctx.runtime_home)?;
-    let debug_bundles = debug_plugin_bundles();
-    let init_opts = jdtls_initialization_options(ctx, &debug_bundles);
-    let restart_key = jdtls_restart_key(ctx, &debug_bundles);
-    Ok(ResolvedServerStart {
+    let inputs = jdtls_start_inputs(ctx);
+    let mut cache = JDTLS_START.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reusable = cache.as_ref().is_some_and(|cached| {
+        cached.inputs == inputs && !(cached.provisional && cached.checked_at.elapsed() >= JDTLS_START_RECHECK)
+    });
+    if !reusable {
+        let (start, provisional) = match resolve_jdtls_java(&ctx.runtime_home) {
+            Ok(java) => {
+                let lombok = ctx
+                    .project_root
+                    .as_deref()
+                    .map_or(lombok::LombokAgent::NotUsed, lombok::lombok_agent);
+                let provisional = lombok == lombok::LombokAgent::Missing;
+                let lombok_jar = match &lombok {
+                    lombok::LombokAgent::Found(jar) => Some(jar.as_path()),
+                    _ => None,
+                };
+                (Ok(jdtls_start(ctx, &java, &debug_plugin_bundles(), lombok_jar)), provisional)
+            }
+            Err(e) => (Err(e), true),
+        };
+        *cache = Some(CachedJdtlsStart {
+            inputs,
+            checked_at: std::time::Instant::now(),
+            provisional,
+            start,
+        });
+    }
+    cache.as_ref().map_or_else(|| Err("jdt.ls start not resolved".to_string()), |cached| cached.start.clone())
+}
+
+/// Everything `resolve_jdtls`' answer is derived from that can be read
+/// cheaply: the context, plus when the project's root build file last
+/// changed (a Lombok dependency added or removed).
+fn jdtls_start_inputs(ctx: &ServerStartContext) -> String {
+    let build_files_changed: Vec<Option<std::time::SystemTime>> = ctx
+        .project_root
+        .as_deref()
+        .map(|root| {
+            ["pom.xml", "build.gradle", "build.gradle.kts"]
+                .iter()
+                .map(|name| std::fs::metadata(root.join(name)).and_then(|m| m.modified()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    format!(
+        "{}|{:?}|{build_files_changed:?}",
+        jdtls_restart_key(ctx, &[]),
+        ctx.project_root
+    )
+}
+
+/// The jdt.ls start for `java`, with Lombok loaded as an agent when the
+/// project has a `lombok_jar`: without it, jdt.ls reports every constructor
+/// or accessor Lombok generates as undefined.
+fn jdtls_start(
+    ctx: &ServerStartContext,
+    java: &Path,
+    debug_bundles: &[String],
+    lombok_jar: Option<&Path>,
+) -> ResolvedServerStart {
+    let mut args = vec!["--java-executable".to_string(), java.display().to_string()];
+    if let Some(jar) = lombok_jar {
+        args.push(format!("--jvm-arg=-javaagent:{}", jar.display()));
+    }
+    let lombok_key = lombok_jar.map(|jar| jar.display().to_string()).unwrap_or_default();
+    ResolvedServerStart {
         binary: PathBuf::from(ctx.configured_binary.trim()),
-        args: vec!["--java-executable".to_string(), java.display().to_string()],
-        initialization_options: Some(init_opts),
-        restart_key,
-    })
+        args,
+        initialization_options: Some(jdtls_initialization_options(ctx, debug_bundles)),
+        restart_key: format!("{}|lombok={lombok_key}", jdtls_restart_key(ctx, debug_bundles)),
+    }
 }
 
 fn jdtls_initialization_options(ctx: &ServerStartContext, debug_bundles: &[String]) -> String {
@@ -556,9 +639,14 @@ fn jdtls_initialization_options(ctx: &ServerStartContext, debug_bundles: &[Strin
         })
         .collect();
     serde_json::json!({
+        // `resolveAdditionalTextEditsSupport` off: jdt.ls then puts a
+        // completion's `import` in the completion reply itself
+        // (`additionalTextEdits`), which the popup applies on accept. On,
+        // it would only come from a `completionItem/resolve` the editor
+        // never sends.
         "extendedClientCapabilities": {
             "classFileContentsSupport": true,
-            "resolveAdditionalTextEditsSupport": true,
+            "resolveAdditionalTextEditsSupport": false,
         },
         "settings": { "java": { "configuration": { "runtimes": runtimes } } },
         "bundles": debug_bundles,
