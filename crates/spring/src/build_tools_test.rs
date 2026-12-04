@@ -28,6 +28,29 @@ fn maven_program_falls_back_to_the_bare_binary_with_no_wrapper_present() {
     assert_eq!(maven_program(dir.path()), PathBuf::from("mvn"));
 }
 
+#[cfg(not(windows))]
+#[test]
+fn maven_program_for_module_finds_the_wrapper_at_the_multi_module_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = dir.path().join("api");
+    std::fs::create_dir(&module).unwrap();
+    std::fs::write(dir.path().join("pom.xml"), "<project/>").unwrap();
+    std::fs::write(module.join("pom.xml"), "<project/>").unwrap();
+    std::fs::write(dir.path().join("mvnw"), "#!/bin/sh\n").unwrap();
+    assert_eq!(maven_program_for_module(&module), dir.path().join("mvnw"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn maven_program_for_module_does_not_look_past_the_last_pom() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("pom.xml"), "<project/>").unwrap();
+    std::fs::write(dir.path().join("mvnw"), "#!/bin/sh\n").unwrap();
+    assert_eq!(maven_program_for_module(&project), PathBuf::from("mvn"));
+}
+
 #[cfg(windows)]
 #[test]
 fn maven_program_prefers_a_real_mvnw_cmd_over_the_bare_binary() {

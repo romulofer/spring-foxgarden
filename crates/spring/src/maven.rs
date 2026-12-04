@@ -245,10 +245,14 @@ impl std::error::Error for MavenClasspathError {}
 /// calls this once per module (each with its own real, independent
 /// classpath), the same way `mvn dependency:build-classpath` itself would
 /// need to be run once per module directory.
+///
+/// Runs the project's own `mvnw` when there is one
+/// (`build_tools::maven_program_for_module`), the same program the build
+/// itself runs: a bare `mvn` may not be on the editor's `PATH` at all.
 pub fn maven_classpath(module_root: &Path) -> Result<Vec<PathBuf>, MavenClasspathError> {
     let output_file = crate::temp_path::unique_temp_path("maven-classpath", "txt");
 
-    let result = Command::new("mvn")
+    let result = Command::new(crate::build_tools::maven_program_for_module(module_root))
         .current_dir(module_root)
         .arg("-q")
         .arg("dependency:build-classpath")

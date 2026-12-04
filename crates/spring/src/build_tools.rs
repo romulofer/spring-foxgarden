@@ -35,28 +35,46 @@ pub fn contributions() -> Vec<BuildToolContribution> {
     ]
 }
 
-/// Prefers a project-pinned `mvnw`/`mvnw.cmd` over a bare `mvn` on `PATH` —
-/// unlike `maven::maven_classpath` (always a bare `mvn`, a read-only
-/// classpath dump where the exact Maven version doesn't matter), mirroring
-/// `gradle_program`'s own "prefer what the project actually specifies"
-/// wrapper-first choice, now that this is a real build. Two platform-gated
-/// bodies, not one that picks the extension internally: `mvnw` is a POSIX
-/// shell script with no PE header, so launching it directly on Windows fails
+/// Prefers a project-pinned `mvnw`/`mvnw.cmd` over a bare `mvn` on `PATH`,
+/// mirroring `gradle_program`'s own "prefer what the project actually
+/// specifies" wrapper-first choice. The wrapper matters for more than the
+/// Maven version: an editor started from a desktop launcher does not get
+/// the login shell's `PATH` (sdkman, asdf), so a bare `mvn` may not be found
+/// at all while the project's own `mvnw` always is.
+pub(crate) fn maven_program(project_root: &Path) -> PathBuf {
+    maven_wrapper(project_root).unwrap_or_else(|| PathBuf::from("mvn"))
+}
+
+/// The wrapper for `module_root` in a Maven build: `module_root`'s own, or
+/// the nearest one up the chain of directories that still hold a `pom.xml`
+/// (a multi-module project ships one `mvnw`, at its root). A bare `mvn` when
+/// none is found.
+pub(crate) fn maven_program_for_module(module_root: &Path) -> PathBuf {
+    module_root
+        .ancestors()
+        .take_while(|dir| dir.join("pom.xml").is_file())
+        .find_map(maven_wrapper)
+        .unwrap_or_else(|| PathBuf::from("mvn"))
+}
+
+/// `dir`'s own `mvnw`/`mvnw.cmd`, if it has one. Two platform-gated bodies,
+/// not one that picks the extension internally: `mvnw` is a POSIX shell
+/// script with no PE header, so launching it directly on Windows fails
 /// outright (`CreateProcess` has no shebang support) rather than falling
 /// through to the bare-`mvn` branch — the wrapper generator always emits
 /// *both* `mvnw`/`mvnw.cmd`, so picking the right one per-OS, the same split
 /// `../references/java`'s own `task_helper::build_tool::which_wrapper` uses,
 /// is correct rather than a guess.
 #[cfg(windows)]
-pub(crate) fn maven_program(project_root: &Path) -> PathBuf {
-    let wrapper = project_root.join("mvnw.cmd");
-    if wrapper.is_file() { wrapper } else { PathBuf::from("mvn") }
+fn maven_wrapper(dir: &Path) -> Option<PathBuf> {
+    let wrapper = dir.join("mvnw.cmd");
+    wrapper.is_file().then_some(wrapper)
 }
 
 #[cfg(not(windows))]
-pub(crate) fn maven_program(project_root: &Path) -> PathBuf {
-    let wrapper = project_root.join("mvnw");
-    if wrapper.is_file() { wrapper } else { PathBuf::from("mvn") }
+fn maven_wrapper(dir: &Path) -> Option<PathBuf> {
+    let wrapper = dir.join("mvnw");
+    wrapper.is_file().then_some(wrapper)
 }
 
 /// Picks `<project_root>/gradlew`/`gradlew.bat` when present (a project's own
