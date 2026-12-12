@@ -1,3 +1,4 @@
+use fg_extension::{Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
 /// One field found in a class body, with what's needed to generate a
@@ -94,25 +95,23 @@ pub fn java_classes_with_fields(tree: &Tree, source: &str) -> Vec<ClassFields> {
     classes
 }
 
-fn collect_classes_with_fields(node: Node, source: &str, out: &mut Vec<ClassFields>) {
-    if node.kind() == "class_declaration"
-        && let Some(name_node) = node.child_by_field_name("name")
-        && let Some(body) = node.child_by_field_name("body")
-    {
-        let fields = fields_in_class_body(body, source, false, true);
-        if !fields.is_empty() {
-            out.push(ClassFields {
-                name: source[name_node.byte_range()].to_string(),
-                fields,
-                insertion_byte: body.end_byte().saturating_sub(1),
-            });
+fn collect_classes_with_fields(root: Node, source: &str, out: &mut Vec<ClassFields>) {
+    walk_tree(root, |node, _| {
+        if node.kind() == "class_declaration"
+            && let Some(name_node) = node.child_by_field_name("name")
+            && let Some(body) = node.child_by_field_name("body")
+        {
+            let fields = fields_in_class_body(body, source, false, true);
+            if !fields.is_empty() {
+                out.push(ClassFields {
+                    name: source[name_node.byte_range()].to_string(),
+                    fields,
+                    insertion_byte: body.end_byte().saturating_sub(1),
+                });
+            }
         }
-    }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_classes_with_fields(child, source, out);
-    }
+        Walk::Descend
+    });
 }
 
 /// Every field declared directly in `type_name`'s class body, anywhere in
@@ -134,28 +133,26 @@ pub fn fields_in_type(
 }
 
 fn collect_fields_in_type(
-    node: Node,
+    root: Node,
     source: &str,
     type_name: &str,
     include_static: bool,
     include_private: bool,
     out: &mut Vec<FieldInfo>,
 ) {
-    if matches!(node.kind(), "class_declaration" | "interface_declaration")
-        && node
-            .child_by_field_name("name")
-            .is_some_and(|n| &source[n.byte_range()] == type_name)
-    {
+    walk_tree(root, |node, _| {
+        if !matches!(node.kind(), "class_declaration" | "interface_declaration")
+            || !node
+                .child_by_field_name("name")
+                .is_some_and(|n| &source[n.byte_range()] == type_name)
+        {
+            return Walk::Descend;
+        }
         if let Some(body) = node.child_by_field_name("body") {
             out.extend(fields_in_class_body(body, source, include_static, include_private));
         }
-        return;
-    }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_fields_in_type(child, source, type_name, include_static, include_private, out);
-    }
+        Walk::Skip
+    });
 }
 
 #[cfg(test)]

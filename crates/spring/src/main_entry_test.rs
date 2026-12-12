@@ -103,3 +103,19 @@ fn a_lowercase_kotlin_file_name_is_capitalized() {
     assert_eq!(kotlin_file_class_name("main"), "MainKt");
     assert_eq!(kotlin_file_class_name("my-app"), "My_appKt");
 }
+
+/// tree-sitter parses deep nesting on its own heap stack; the walk used to
+/// recurse once per level and abort the editor (`TECHNICAL_DEBT.md` #31).
+#[test]
+fn a_main_after_an_expression_nested_far_deeper_than_the_stack_allows_is_still_found() {
+    let depth = 100_000;
+    let source = format!(
+        "class Main {{\n    static int x = {}1{};\n    public static void main(String[] args) {{\n    }}\n}}\n",
+        "(".repeat(depth),
+        ")".repeat(depth)
+    );
+
+    let entries = java(&source);
+
+    assert_eq!(entries.iter().map(|e| e.line).collect::<Vec<_>>(), vec![2]);
+}

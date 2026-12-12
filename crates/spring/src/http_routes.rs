@@ -10,7 +10,7 @@
 //! "match the simple name, not the qualified path" limitation the rest of
 //! this extension accepts.
 
-use fg_extension::HttpRoute;
+use fg_extension::{HttpRoute, Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
 use crate::{JAVA, KOTLIN};
@@ -217,39 +217,37 @@ fn java_routes(tree: &Tree, source: &str) -> Vec<HttpRoute> {
     out
 }
 
-fn collect_java_routes(node: Node, source: &str, out: &mut Vec<HttpRoute>) {
-    if node.kind() == "class_declaration"
-        && let Some(name_node) = node.child_by_field_name("name")
-        && let Some(body) = node.child_by_field_name("body")
-    {
-        let controller_name = source[name_node.byte_range()].to_string();
-        let base_path = class_base_path(node, source);
+fn collect_java_routes(root: Node, source: &str, out: &mut Vec<HttpRoute>) {
+    walk_tree(root, |node, _| {
+        if node.kind() == "class_declaration"
+            && let Some(name_node) = node.child_by_field_name("name")
+            && let Some(body) = node.child_by_field_name("body")
+        {
+            let controller_name = source[name_node.byte_range()].to_string();
+            let base_path = class_base_path(node, source);
 
-        let mut cursor = body.walk();
-        for member in body.children(&mut cursor) {
-            if member.kind() != "method_declaration" {
-                continue;
+            let mut cursor = body.walk();
+            for member in body.children(&mut cursor) {
+                if member.kind() != "method_declaration" {
+                    continue;
+                }
+                let Some((http_method, method_path)) = method_mapping(member, source) else {
+                    continue;
+                };
+                let Some(handler_name_node) = member.child_by_field_name("name") else {
+                    continue;
+                };
+                out.push(HttpRoute {
+                    method: http_method,
+                    path: join_paths(&base_path, &method_path),
+                    owner: controller_name.clone(),
+                    handler: source[handler_name_node.byte_range()].to_string(),
+                    handler_byte: handler_name_node.start_byte(),
+                });
             }
-            let Some((http_method, method_path)) = method_mapping(member, source) else {
-                continue;
-            };
-            let Some(handler_name_node) = member.child_by_field_name("name") else {
-                continue;
-            };
-            out.push(HttpRoute {
-                method: http_method,
-                path: join_paths(&base_path, &method_path),
-                owner: controller_name.clone(),
-                handler: source[handler_name_node.byte_range()].to_string(),
-                handler_byte: handler_name_node.start_byte(),
-            });
         }
-    }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_java_routes(child, source, out);
-    }
+        Walk::Descend
+    });
 }
 
 /// The `identifier` child of a `user_type` node (`Foo` in `@Foo`/`Foo()`) —
@@ -456,39 +454,37 @@ fn kotlin_routes(tree: &Tree, source: &str) -> Vec<HttpRoute> {
     out
 }
 
-fn collect_kotlin_routes(node: Node, source: &str, out: &mut Vec<HttpRoute>) {
-    if node.kind() == "class_declaration"
-        && let Some(name_node) = node.child_by_field_name("name")
-        && let Some(body) = child_by_kind(node, "class_body")
-    {
-        let controller_name = source[name_node.byte_range()].to_string();
-        let base_path = kotlin_class_base_path(node, source);
+fn collect_kotlin_routes(root: Node, source: &str, out: &mut Vec<HttpRoute>) {
+    walk_tree(root, |node, _| {
+        if node.kind() == "class_declaration"
+            && let Some(name_node) = node.child_by_field_name("name")
+            && let Some(body) = child_by_kind(node, "class_body")
+        {
+            let controller_name = source[name_node.byte_range()].to_string();
+            let base_path = kotlin_class_base_path(node, source);
 
-        let mut cursor = body.walk();
-        for member in body.named_children(&mut cursor) {
-            if member.kind() != "function_declaration" {
-                continue;
+            let mut cursor = body.walk();
+            for member in body.named_children(&mut cursor) {
+                if member.kind() != "function_declaration" {
+                    continue;
+                }
+                let Some((http_method, method_path)) = kotlin_function_mapping(member, source) else {
+                    continue;
+                };
+                let Some(handler_name_node) = member.child_by_field_name("name") else {
+                    continue;
+                };
+                out.push(HttpRoute {
+                    method: http_method,
+                    path: join_paths(&base_path, &method_path),
+                    owner: controller_name.clone(),
+                    handler: source[handler_name_node.byte_range()].to_string(),
+                    handler_byte: handler_name_node.start_byte(),
+                });
             }
-            let Some((http_method, method_path)) = kotlin_function_mapping(member, source) else {
-                continue;
-            };
-            let Some(handler_name_node) = member.child_by_field_name("name") else {
-                continue;
-            };
-            out.push(HttpRoute {
-                method: http_method,
-                path: join_paths(&base_path, &method_path),
-                owner: controller_name.clone(),
-                handler: source[handler_name_node.byte_range()].to_string(),
-                handler_byte: handler_name_node.start_byte(),
-            });
         }
-    }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_kotlin_routes(child, source, out);
-    }
+        Walk::Descend
+    });
 }
 
 #[cfg(test)]

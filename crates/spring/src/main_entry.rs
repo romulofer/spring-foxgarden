@@ -11,7 +11,7 @@
 //! declaration match the `main` signature" is a question the syntax tree
 //! can answer completely on its own.
 
-use fg_extension::{RunKind, RunTarget};
+use fg_extension::{RunKind, RunTarget, Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
 use crate::{JAVA, KOTLIN};
@@ -194,13 +194,15 @@ fn kotlin_file_class_name(file_stem: &str) -> String {
 
 /// Pre-order walk over every named node, calling `visit` on each. Kept
 /// local rather than a shared helper: `methods`/`fields` each walk with
-/// their own early-exit rules, and this one has none to share.
-pub(crate) fn walk(node: Node, visit: &mut impl FnMut(Node)) {
-    visit(node);
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk(child, visit);
-    }
+/// their own early-exit rules, and this one has none to share. Built on
+/// `walk_tree`, so a deeply nested file cannot overflow the stack.
+pub(crate) fn walk<'tree>(root: Node<'tree>, visit: &mut impl FnMut(Node<'tree>)) {
+    walk_tree(root, |node, _| {
+        if node.is_named() {
+            visit(node);
+        }
+        Walk::Descend
+    });
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use fg_extension::{Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
 /// One overridable method found by `methods_in_type` — enough to render a
@@ -41,21 +42,20 @@ pub(crate) fn simple_name(raw: &str) -> String {
     no_generics.rsplit('.').next().unwrap_or(no_generics).trim().to_string()
 }
 
-fn find_class_node<'a>(node: Node<'a>, source: &str, class_name: &str) -> Option<Node<'a>> {
-    if node.kind() == "class_declaration"
-        && node
-            .child_by_field_name("name")
-            .is_some_and(|n| &source[n.byte_range()] == class_name)
-    {
-        return Some(node);
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if let Some(found) = find_class_node(child, source, class_name) {
-            return Some(found);
+fn find_class_node<'a>(root: Node<'a>, source: &str, class_name: &str) -> Option<Node<'a>> {
+    let mut found = None;
+    walk_tree(root, |node, _| {
+        if node.kind() == "class_declaration"
+            && node
+                .child_by_field_name("name")
+                .is_some_and(|n| &source[n.byte_range()] == class_name)
+        {
+            found = Some(node);
+            return Walk::Stop;
         }
-    }
-    None
+        Walk::Descend
+    });
+    found
 }
 
 /// The simple name of the type `class_name` extends, or — if it has no
@@ -160,13 +160,15 @@ pub fn all_methods_in_type(tree: &Tree, source: &str, type_name: &str) -> Vec<Me
     out
 }
 
-fn collect_methods(node: Node, source: &str, type_name: &str, unfiltered: bool, out: &mut Vec<MethodSignature>) {
-    let is_target = matches!(node.kind(), "class_declaration" | "interface_declaration")
-        && node
-            .child_by_field_name("name")
-            .is_some_and(|n| &source[n.byte_range()] == type_name);
-
-    if is_target {
+fn collect_methods(root: Node, source: &str, type_name: &str, unfiltered: bool, out: &mut Vec<MethodSignature>) {
+    walk_tree(root, |node, _| {
+        let is_target = matches!(node.kind(), "class_declaration" | "interface_declaration")
+            && node
+                .child_by_field_name("name")
+                .is_some_and(|n| &source[n.byte_range()] == type_name);
+        if !is_target {
+            return Walk::Descend;
+        }
         if let Some(body) = node.child_by_field_name("body") {
             let mut cursor = body.walk();
             for child in body.children(&mut cursor) {
@@ -175,13 +177,8 @@ fn collect_methods(node: Node, source: &str, type_name: &str, unfiltered: bool, 
                 }
             }
         }
-        return;
-    }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_methods(child, source, type_name, unfiltered, out);
-    }
+        Walk::Skip
+    });
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@
 //! the member lookup's job, where the resolved name fails to find a matching
 //! project source file and the caller falls back to word-completion.
 
+use fg_extension::{Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
 use crate::fields::fields_in_class_body;
@@ -62,31 +63,27 @@ fn local_variable_type(node: Node, source: &str, name: &str, cursor_byte: usize)
     nearest_local_variable(node, source, name, cursor_byte).map(|(_, raw_type)| raw_type)
 }
 
-fn nearest_local_variable(node: Node, source: &str, name: &str, cursor_byte: usize) -> Option<(usize, String)> {
-    if node.start_byte() > cursor_byte {
-        return None;
-    }
-    let mut best = None;
-    if node.kind() == "local_variable_declaration"
-        && let Some(type_node) = node.child_by_field_name("type")
-    {
-        let mut declarator_cursor = node.walk();
-        for declarator in node.children_by_field_name("declarator", &mut declarator_cursor) {
-            if let Some(decl_name) = declarator.child_by_field_name("name")
-                && &source[decl_name.byte_range()] == name
-            {
-                best = Some((node.start_byte(), source[type_node.byte_range()].to_string()));
+fn nearest_local_variable(root: Node, source: &str, name: &str, cursor_byte: usize) -> Option<(usize, String)> {
+    let mut best: Option<(usize, String)> = None;
+    walk_tree(root, |node, _| {
+        if node.start_byte() > cursor_byte {
+            return Walk::Skip;
+        }
+        if node.kind() == "local_variable_declaration"
+            && let Some(type_node) = node.child_by_field_name("type")
+            && best.as_ref().is_none_or(|(start, _)| node.start_byte() >= *start)
+        {
+            let mut declarator_cursor = node.walk();
+            for declarator in node.children_by_field_name("declarator", &mut declarator_cursor) {
+                if let Some(decl_name) = declarator.child_by_field_name("name")
+                    && &source[decl_name.byte_range()] == name
+                {
+                    best = Some((node.start_byte(), source[type_node.byte_range()].to_string()));
+                }
             }
         }
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if let Some(found) = nearest_local_variable(child, source, name, cursor_byte)
-            && best.as_ref().is_none_or(|(start, _)| found.0 >= *start)
-        {
-            best = Some(found);
-        }
-    }
+        Walk::Descend
+    });
     best
 }
 
@@ -240,27 +237,23 @@ fn local_property_type(node: Node, source: &str, name: &str, cursor_byte: usize)
 
 /// The type is `None` when the nearest declaration's type cannot be told,
 /// so an earlier, typed declaration of the same name is not used instead.
-fn nearest_local_property(node: Node, source: &str, name: &str, cursor_byte: usize) -> Option<(usize, Option<String>)> {
-    if node.start_byte() > cursor_byte {
-        return None;
-    }
-    let mut best = None;
-    if node.kind() == "property_declaration"
-        && let Some(var_decl) = child_by_kind(node, "variable_declaration")
-    {
-        let (ident, _) = identifier_and_type_children(var_decl);
-        if ident.is_some_and(|n| &source[n.byte_range()] == name) {
-            best = Some((node.start_byte(), property_declaration_type(node, source)));
+fn nearest_local_property(root: Node, source: &str, name: &str, cursor_byte: usize) -> Option<(usize, Option<String>)> {
+    let mut best: Option<(usize, Option<String>)> = None;
+    walk_tree(root, |node, _| {
+        if node.start_byte() > cursor_byte {
+            return Walk::Skip;
         }
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if let Some(found) = nearest_local_property(child, source, name, cursor_byte)
-            && best.as_ref().is_none_or(|(start, _)| found.0 >= *start)
+        if node.kind() == "property_declaration"
+            && best.as_ref().is_none_or(|(start, _)| node.start_byte() >= *start)
+            && let Some(var_decl) = child_by_kind(node, "variable_declaration")
         {
-            best = Some(found);
+            let (ident, _) = identifier_and_type_children(var_decl);
+            if ident.is_some_and(|n| &source[n.byte_range()] == name) {
+                best = Some((node.start_byte(), property_declaration_type(node, source)));
+            }
         }
-    }
+        Walk::Descend
+    });
     best
 }
 

@@ -3,6 +3,7 @@
 //! `MethodSignature` as-is rather than forking them: `is_final` maps to
 //! `val`/`var`, `java_type` to Kotlin's declared type.
 
+use fg_extension::{Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
 use crate::identifier_type::{
@@ -11,21 +12,20 @@ use crate::identifier_type::{
 use crate::fields::FieldInfo;
 use crate::methods::{MethodSignature, simple_name};
 
-fn find_class_node<'a>(node: Node<'a>, source: &str, class_name: &str) -> Option<Node<'a>> {
-    if node.kind() == "class_declaration"
-        && node
-            .child_by_field_name("name")
-            .is_some_and(|n| &source[n.byte_range()] == class_name)
-    {
-        return Some(node);
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if let Some(found) = find_class_node(child, source, class_name) {
-            return Some(found);
+fn find_class_node<'a>(root: Node<'a>, source: &str, class_name: &str) -> Option<Node<'a>> {
+    let mut found = None;
+    walk_tree(root, |node, _| {
+        if node.kind() == "class_declaration"
+            && node
+                .child_by_field_name("name")
+                .is_some_and(|n| &source[n.byte_range()] == class_name)
+        {
+            found = Some(node);
+            return Walk::Stop;
         }
-    }
-    None
+        Walk::Descend
+    });
+    found
 }
 
 /// Name of the class the cursor sits in — callers re-look-up members by
