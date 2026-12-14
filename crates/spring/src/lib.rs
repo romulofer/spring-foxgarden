@@ -251,6 +251,7 @@ impl Extension for SpringExtension {
             http_route_languages: vec![JAVA.to_string(), KOTLIN.to_string()],
             source_root_dir_names: vec!["java".to_string(), "kotlin".to_string()],
             workspace_edit_commands: vec!["java.apply.workspaceEdit".to_string()],
+            save_actions: Vec::new(),
             injections: Vec::new(),
             file_icons: vec![
                 FileIcon {
