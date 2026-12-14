@@ -28,7 +28,7 @@ use std::process::Command;
 
 use fg_extension::{
     AnalyzerFinding, Capability, CommentTokens, AnalyzerRun, BuildProblem, BuildTask, BuildToolHandle, CodeGeneration, CommandSpec, ConfigProperty, Contributions, CoverageReport,
-    ArchiveKind, Extension, ExtensionManifest, FileIcon, LatestVersionSource, ServerInstall, GrammarContribution, GrammarSource, DocStub, HttpRoute, ImportCandidate, ImportEdit, Snippet, InstalledRuntime, LanguageContribution,
+    ArchiveKind, CompanionFile, Extension, ExtensionManifest, FileIcon, LatestVersionSource, ServerInstall, GrammarContribution, GrammarSource, DocStub, HttpRoute, ImportCandidate, ImportEdit, Snippet, InstalledRuntime, LanguageContribution,
     DebugAdapterContribution, DebugLaunch, HostRuntime, LanguageId, LanguageServerContribution, MemberView, NodeKinds, ProjectRelease, ReceiverType, ResolvedServerStart,
     RunSpec, RunTarget, ScaffoldSpec, ServerStartContext, TestCase, TestFailureLocation, TypeDeclaration, TypeFields,
     TypeMember, VirtualDocuments, CURRENT_SCHEMA_VERSION, ProfileRequest,
@@ -83,17 +83,32 @@ pub const KOTLIN_LANGUAGE_SERVER: &str = "kotlin-language-server";
 /// The JVM jdt.ls itself requires to *run*.
 const JDTLS_MINIMUM_JDK: u32 = 21;
 
-/// The language servers' own release archives and the debug plugin, embedded
-/// at compile time: every build carries a working server, so installing one
-/// never depends on the network, `git`, or a JDK able to build jdt.ls. Git LFS
-/// tracks them (`.gitattributes`), and a clone made without `git-lfs` leaves a
-/// text pointer behind that the app reports at install time.
-const JDTLS_ARCHIVE: &[u8] = include_bytes!("../../../vendor/lsp-servers/jdtls-1.60.0.tar.gz");
-const KOTLIN_LANGUAGE_SERVER_ARCHIVE: &[u8] =
-    include_bytes!("../../../vendor/lsp-servers/kotlin-language-server-1.3.13.zip");
-/// `com.microsoft.java.debug.plugin` bytes.
-const JAVA_DEBUG_PLUGIN_JAR: &[u8] = include_bytes!("../../../vendor/lsp-servers/java-debug-plugin-0.53.2.jar");
+/// The pinned downloads of the language servers and the debug plugin
+/// (`TECHNICAL_DEBT.md` #21: they used to be embedded through Git LFS). Each
+/// SHA-256 is of exactly what its URL serves, checked against the archive
+/// previously vendored.
+const JDTLS_VERSION: &str = "1.60.0";
+const JDTLS_URL: &str =
+    "https://download.eclipse.org/jdtls/milestones/1.60.0/jdt-language-server-1.60.0-202606262232.tar.gz";
+const JDTLS_SHA256: &str = "e94c303d8198f977930803582738771fd18c52c5492878410bf222b1aa81ef1d";
+const KOTLIN_LANGUAGE_SERVER_VERSION: &str = "1.3.13";
+const KOTLIN_LANGUAGE_SERVER_URL: &str =
+    "https://github.com/fwcd/kotlin-language-server/releases/download/1.3.13/server.zip";
+const KOTLIN_LANGUAGE_SERVER_SHA256: &str = "4fe7d71d087b307c7869036171bd9d8c6a4284cd7c25b89098b0a24eb2d9b6d2";
+/// `com.microsoft.java.debug.plugin` is not on Maven Central past 0.53.1;
+/// 0.53.2 ships inside `vscjava/vscode-java-debug` 0.59.0's `.vsix` on Open
+/// VSX, so the pin is the `.vsix` and the jar one entry of it.
 const JAVA_DEBUG_PLUGIN_VERSION: &str = "0.53.2";
+const JAVA_DEBUG_VSIX_URL: &str =
+    "https://open-vsx.org/api/vscjava/vscode-java-debug/0.59.0/file/vscjava.vscode-java-debug-0.59.0.vsix";
+const JAVA_DEBUG_VSIX_SHA256: &str = "87627e24dbb5b01137decc0265f043cb08adad22af3c195f1ba39898dafb1588";
+const JAVA_DEBUG_VSIX_ENTRY: &str = "extension/server/com.microsoft.java.debug.plugin-0.53.2.jar";
+
+/// The debug plugin's file name, beside jdt.ls in its install directory
+/// (and, from builds that embedded it, in `lsp_cache_dir()`).
+fn java_debug_plugin_file_name() -> String {
+    format!("java-debug-plugin-{JAVA_DEBUG_PLUGIN_VERSION}.jar")
+}
 
 /// Java, Kotlin and (eventually) everything Spring.
 pub struct SpringExtension;
@@ -178,14 +193,23 @@ impl Extension for SpringExtension {
                     // distribution is the milestone tarball (`bin/jdtls`, a
                     // Python launcher), so the newest version comes from tags.
                     install: Some(ServerInstall {
-                        version: "1.60.0".to_string(),
+                        version: JDTLS_VERSION.to_string(),
+                        download_url: JDTLS_URL.to_string(),
+                        sha256: JDTLS_SHA256.to_string(),
                         archive: ArchiveKind::TarGz,
                         launcher: vec!["bin".to_string(), "jdtls".to_string()],
+                        // The debugger runs inside jdt.ls as this bundle.
+                        companions: vec![CompanionFile {
+                            download_url: JAVA_DEBUG_VSIX_URL.to_string(),
+                            sha256: JAVA_DEBUG_VSIX_SHA256.to_string(),
+                            zip_entry: Some(JAVA_DEBUG_VSIX_ENTRY.to_string()),
+                            file_name: java_debug_plugin_file_name(),
+                        }],
                         github_repo: "eclipse-jdtls/eclipse.jdt.ls".to_string(),
                         latest_version_source: LatestVersionSource::Tags,
-                        note: "Bundled with FoxGarden (Eclipse's own prebuilt distribution) — installs instantly, \
-                               no network or build required. Needs a JDK 21+ on PATH or JAVA_HOME to run (jdt.ls' \
-                               own stated minimum)."
+                        note: "Downloads Eclipse's own prebuilt distribution (about 51 MB) and the java-debug \
+                               plugin (about 3 MB), each checked against a pinned checksum. Needs a JDK 21+ on PATH \
+                               or JAVA_HOME to run (jdt.ls' own stated minimum)."
                             .to_string(),
                     }),
                 },
@@ -199,13 +223,16 @@ impl Extension for SpringExtension {
                     host_runtime: None,
                     virtual_documents: None,
                     install: Some(ServerInstall {
-                        version: "1.3.13".to_string(),
+                        version: KOTLIN_LANGUAGE_SERVER_VERSION.to_string(),
+                        download_url: KOTLIN_LANGUAGE_SERVER_URL.to_string(),
+                        sha256: KOTLIN_LANGUAGE_SERVER_SHA256.to_string(),
                         archive: ArchiveKind::Zip,
                         launcher: vec!["server".to_string(), "bin".to_string(), "kotlin-language-server".to_string()],
+                        companions: Vec::new(),
                         github_repo: "fwcd/kotlin-language-server".to_string(),
                         latest_version_source: LatestVersionSource::Releases,
-                        note: "Bundled with FoxGarden — installs instantly, no network required. Needs a JDK on \
-                               PATH to run."
+                        note: "Downloads the server's own release (about 87 MB), checked against a pinned \
+                               checksum. Needs a JDK on PATH to run."
                             .to_string(),
                     }),
                 },
@@ -258,14 +285,6 @@ impl Extension for SpringExtension {
             .into_iter()
             .map(|runtime| jdk_install(runtime.path, runtime.major))
             .collect()
-    }
-
-    fn server_archive(&self, server_id: &str) -> Option<&'static [u8]> {
-        match server_id {
-            JDTLS => Some(JDTLS_ARCHIVE),
-            KOTLIN_LANGUAGE_SERVER => Some(KOTLIN_LANGUAGE_SERVER_ARCHIVE),
-            _ => None,
-        }
     }
 
     /// Ambient `JAVA_HOME`/`PATH` only — a soft pre-flight check, not the JVM
@@ -571,7 +590,7 @@ fn resolve_jdtls(ctx: &ServerStartContext) -> Result<ResolvedServerStart, String
                     lombok::LombokAgent::Found(jar) => Some(jar.as_path()),
                     _ => None,
                 };
-                (Ok(jdtls_start(ctx, &java, &debug_plugin_bundles(), lombok_jar)), provisional)
+                (Ok(jdtls_start(ctx, &java, &debug_plugin_bundles(ctx), lombok_jar)), provisional)
             }
             Err(e) => (Err(e), true),
         };
@@ -749,27 +768,33 @@ fn java_major_version(version_output: &str) -> Option<u32> {
     }
 }
 
-fn debug_plugin_bundles() -> Vec<String> {
-    match write_debug_plugin_jar() {
-        Ok(path) => vec![path.display().to_string()],
-        Err(error) => {
-            eprintln!("java-debug plugin unavailable, Debug will not work this session: {error}");
+fn debug_plugin_bundles(ctx: &ServerStartContext) -> Vec<String> {
+    let legacy = lsp_cache_dir().ok().map(|dir| dir.join(java_debug_plugin_file_name()));
+    match find_debug_plugin_jar(Path::new(ctx.configured_binary.trim()), legacy.as_deref()) {
+        Some(path) => vec![path.display().to_string()],
+        None => {
+            eprintln!(
+                "java-debug plugin not found beside jdt.ls; Debug will not work this session. Reinstall jdt.ls from \
+                 Settings > Language Servers… to fetch it"
+            );
             Vec::new()
         }
     }
 }
 
-fn write_debug_plugin_jar() -> Result<PathBuf, String> {
-    let dir = lsp_cache_dir()?;
-    let path = dir.join(format!("java-debug-plugin-{JAVA_DEBUG_PLUGIN_VERSION}.jar"));
-    let already_current =
-        std::fs::metadata(&path).map(|m| m.len() as usize).ok() == Some(JAVA_DEBUG_PLUGIN_JAR.len());
-    if !already_current {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't create {}: {e}", dir.display()))?;
-        std::fs::write(&path, JAVA_DEBUG_PLUGIN_JAR)
-            .map_err(|e| format!("couldn't write {}: {e}", path.display()))?;
-    }
-    Ok(path)
+/// The java-debug jar jdt.ls should load: the one its install fetched into
+/// the install directory (`<dir>/bin/jdtls` is the launcher, the jar is
+/// `<dir>/java-debug-plugin-*.jar`), else `legacy`, where builds that
+/// embedded the jar wrote it, so an install made by one keeps debugging.
+fn find_debug_plugin_jar(jdtls_launcher: &Path, legacy: Option<&Path>) -> Option<PathBuf> {
+    let beside_install = jdtls_launcher
+        .parent()
+        .and_then(Path::parent)
+        .map(|dir| dir.join(java_debug_plugin_file_name()));
+    beside_install
+        .into_iter()
+        .chain(legacy.map(Path::to_path_buf))
+        .find(|path| path.is_file())
 }
 
 // ──────────────────────────────────────────────────────────────────────────

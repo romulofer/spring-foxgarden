@@ -1,6 +1,6 @@
 use fg_extension::{DebugLaunch, Extension, GrammarSource, Registry};
 
-use super::{detect_major_version_at, java_command, java_major_version, jdk_home_candidates, jdtls_start, version_hint, SpringExtension, JAVA, JDK, KOTLIN};
+use super::{detect_major_version_at, find_debug_plugin_jar, java_debug_plugin_file_name, java_command, java_major_version, jdk_home_candidates, jdtls_start, version_hint, SpringExtension, JAVA, JDK, KOTLIN};
 
 fn registry() -> Registry {
     let mut registry = Registry::new();
@@ -340,4 +340,32 @@ fn jdtls_loads_the_projects_lombok_as_a_java_agent() {
     );
     assert!(!without.args.iter().any(|arg| arg.contains("javaagent")));
     assert_ne!(with.restart_key, without.restart_key, "finding Lombok must restart a running jdt.ls");
+}
+
+/// The java-debug jar jdt.ls' install fetched sits at the top of the install
+/// directory, two levels above the `bin/jdtls` launcher.
+#[test]
+fn the_debug_plugin_is_found_beside_the_installed_jdtls() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = dir.path().join("bin").join("jdtls");
+    let jar = dir.path().join(java_debug_plugin_file_name());
+    std::fs::write(&jar, b"jar").unwrap();
+    let legacy = dir.path().join("legacy.jar");
+    std::fs::write(&legacy, b"jar").unwrap();
+
+    assert_eq!(find_debug_plugin_jar(&launcher, Some(&legacy)), Some(jar));
+}
+
+/// A jdt.ls installed by a build that embedded the jar has none beside it;
+/// that build wrote the jar to the old cache, which still serves.
+#[test]
+fn an_older_install_falls_back_to_the_jar_an_earlier_build_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = dir.path().join("bin").join("jdtls");
+    let legacy = dir.path().join("legacy.jar");
+    std::fs::write(&legacy, b"jar").unwrap();
+
+    assert_eq!(find_debug_plugin_jar(&launcher, Some(&legacy)), Some(legacy.clone()));
+    std::fs::remove_file(&legacy).unwrap();
+    assert_eq!(find_debug_plugin_jar(&launcher, Some(&legacy)), None);
 }

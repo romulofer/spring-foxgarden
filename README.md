@@ -57,7 +57,7 @@ concern under `crates/spring/src` (`maven.rs`, `analyzers/`, `doc_stub.rs`,
 ## What is not here yet
 
 A tail of JVM specifics still lives in the editor's app crate and is moving
-across: the language-server installers (and their vendored archives), the
+across: the language-server installers, the
 Java-specific parts of the LSP/DAP protocol handling, the JDK registry
 panels, and Spring configuration completion.
 
