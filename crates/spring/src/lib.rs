@@ -648,6 +648,29 @@ fn jdtls_start(
     }
 }
 
+/// The classes whose static methods jdt.ls completes by their bare name, with
+/// the `import static` they need: it never looks for them anywhere else.
+/// Setting this replaces jdt.ls's own list, so its JUnit classes are repeated
+/// here. One that is not on the project's classpath offers nothing.
+const FAVORITE_STATIC_MEMBERS: &[&str] = &[
+    "org.junit.Assert.*",
+    "org.junit.Assume.*",
+    "org.junit.jupiter.api.Assertions.*",
+    "org.junit.jupiter.api.Assumptions.*",
+    "org.junit.jupiter.api.DynamicContainer.*",
+    "org.junit.jupiter.api.DynamicTest.*",
+    "org.assertj.core.api.Assertions.*",
+    "org.hamcrest.MatcherAssert.*",
+    "org.hamcrest.Matchers.*",
+    "org.mockito.ArgumentMatchers.*",
+    "org.mockito.BDDMockito.*",
+    "org.mockito.Mockito.*",
+    "org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*",
+    "org.springframework.test.web.servlet.result.MockMvcResultHandlers.*",
+    "org.springframework.test.web.servlet.result.MockMvcResultMatchers.*",
+    "org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.*",
+];
+
 fn jdtls_initialization_options(ctx: &ServerStartContext, debug_bundles: &[String]) -> String {
     let runtimes: Vec<serde_json::Value> = ctx
         .installed_runtimes
@@ -670,7 +693,10 @@ fn jdtls_initialization_options(ctx: &ServerStartContext, debug_bundles: &[Strin
             "classFileContentsSupport": true,
             "resolveAdditionalTextEditsSupport": false,
         },
-        "settings": { "java": { "configuration": { "runtimes": runtimes } } },
+        "settings": { "java": {
+            "configuration": { "runtimes": runtimes },
+            "completion": { "favoriteStaticMembers": FAVORITE_STATIC_MEMBERS },
+        } },
         "bundles": debug_bundles,
     })
     .to_string()
