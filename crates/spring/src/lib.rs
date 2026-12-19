@@ -687,8 +687,8 @@ fn jdtls_initialization_options(ctx: &ServerStartContext, debug_bundles: &[Strin
         // `resolveAdditionalTextEditsSupport` off: jdt.ls then puts a
         // completion's `import` in the completion reply itself
         // (`additionalTextEdits`), which the popup applies on accept. On,
-        // it would only come from a `completionItem/resolve` the editor
-        // never sends.
+        // it would only come from a `completionItem/resolve`, a round trip
+        // after the accept.
         "extendedClientCapabilities": {
             "classFileContentsSupport": true,
             "resolveAdditionalTextEditsSupport": false,
