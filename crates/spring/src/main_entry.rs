@@ -120,7 +120,7 @@ pub(crate) fn enclosing_type_chain(node: Node, source: &str, kinds: &[&str]) -> 
 fn java_main_entries(tree: &Tree, source: &str) -> Vec<RunTarget> {
     let package = package_name(tree, source, "package_declaration");
     let mut out = Vec::new();
-    walk(tree.root_node(), &mut |node| {
+    walk_mentioning(tree.root_node(), source, "main", &mut |node| {
         if node.kind() != "method_declaration" || !is_java_main(node, source) {
             return;
         }
@@ -192,12 +192,26 @@ fn kotlin_file_class_name(file_stem: &str) -> String {
     format!("{capitalized}Kt")
 }
 
-/// Pre-order walk over every named node, calling `visit` on each. Kept
-/// local rather than a shared helper: `methods`/`fields` each walk with
-/// their own early-exit rules, and this one has none to share. Built on
-/// `walk_tree`, so a deeply nested file cannot overflow the stack.
-pub(crate) fn walk<'tree>(root: Node<'tree>, visit: &mut impl FnMut(Node<'tree>)) {
+/// Pre-order walk over the named nodes whose text contains `needle`, for a
+/// search that can match nothing else. Built on `walk_tree`, so a deeply
+/// nested file cannot overflow the stack. A run marker is looked for on every
+/// edit, and most files mention neither `main` nor a test: those cost one
+/// text search instead of a visit to every node.
+pub(crate) fn walk_mentioning<'tree>(
+    root: Node<'tree>,
+    source: &str,
+    needle: &str,
+    visit: &mut impl FnMut(Node<'tree>),
+) {
+    let mentions: Vec<usize> = source.match_indices(needle).map(|(start, _)| start).collect();
+    if mentions.is_empty() {
+        return;
+    }
     walk_tree(root, |node, _| {
+        let next = mentions.partition_point(|&start| start < node.start_byte());
+        if mentions.get(next).is_none_or(|&start| start + needle.len() > node.end_byte()) {
+            return Walk::Skip;
+        }
         if node.is_named() {
             visit(node);
         }

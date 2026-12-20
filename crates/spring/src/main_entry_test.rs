@@ -119,3 +119,15 @@ fn a_main_after_an_expression_nested_far_deeper_than_the_stack_allows_is_still_f
 
     assert_eq!(entries.iter().map(|e| e.line).collect::<Vec<_>>(), vec![2]);
 }
+
+#[test]
+fn a_main_is_found_among_other_mentions_of_the_word() {
+    let source = "// main\nclass A {\n    String main = \"main\";\n    void run() { main(); }\n    \
+                  static class B { public static void main(String[] args) {} }\n}\nclass C {\n    \
+                  public static void main(String... args) {}\n}\n";
+    let entries = java(source);
+    assert_eq!(
+        entries.iter().map(|e| (e.line, e.entry_point.as_str())).collect::<Vec<_>>(),
+        [(4, "A$B"), (7, "C")]
+    );
+}

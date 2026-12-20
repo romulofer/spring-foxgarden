@@ -12,7 +12,7 @@
 use fg_extension::{RunKind, RunTarget};
 use tree_sitter::{Node, Tree};
 
-use crate::main_entry::{enclosing_type_chain, package_name, qualified, walk};
+use crate::main_entry::{enclosing_type_chain, package_name, qualified, walk_mentioning};
 use crate::{JAVA, KOTLIN};
 
 /// Annotations that make a method a test, by simple name.
@@ -28,7 +28,8 @@ pub fn test_targets(tree: &Tree, source: &str, language_id: &str) -> Vec<RunTarg
     };
     let package = package_name(tree, source, package_kind);
     let mut out: Vec<RunTarget> = Vec::new();
-    walk(tree.root_node(), &mut |node| {
+    // Every one of `TEST_ANNOTATIONS` has "Test" in it.
+    walk_mentioning(tree.root_node(), source, "Test", &mut |node| {
         if node.kind() != method_kind || !is_test(node, source) {
             return;
         }
