@@ -39,7 +39,7 @@ impl Extension for SpringExtension {
 | Run and debug | Run markers on `main` entry points, and on JUnit/TestNG test classes and `@Test`-style methods (Java and Kotlin; nested classes as `Outer$Inner`); a marker's single test or class runs through Maven's `-Dtest` or Gradle's `--tests` (`jvmTest` in a multiplatform module). Debug support for Java |
 | Type model | Enclosing type, supertype, members, receiver resolution (dot-completion), and code generation: accessors, constructor, `toString`, `equals`/`hashCode`, overrides |
 | Imports | Spring annotation candidates after `@` and the `import` edit that makes one resolve |
-| Doc comments | Javadoc and KDoc skeletons (`@param`, `@return`, `@throws`, type parameters) |
+| Doc comments | Javadoc and KDoc skeletons (`@param`, `@return`, `@throws` for checked exceptions, type parameters) |
 | Editing aids | Live templates and reserved words for both languages; new-file templates (class plus `package` line) |
 | Spring | HTTP route map (`@GetMapping` family), `application.*` configuration keys from the dependency jars' metadata |
 | Static analysis | Checkstyle, PMD and SpotBugs as *analyzers*: pinned, checksummed downloads and report parsers |

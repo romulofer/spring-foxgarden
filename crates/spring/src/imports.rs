@@ -56,6 +56,14 @@ fn existing_imports(tree: &Tree, source: &str, language_id: &str) -> Vec<Existin
         .collect()
 }
 
+/// The dotted path of every import in the file, `.*` included.
+pub(crate) fn imported_paths(tree: &Tree, source: &str, language_id: &str) -> Vec<String> {
+    existing_imports(tree, source, language_id)
+        .into_iter()
+        .map(|import| import.path)
+        .collect()
+}
+
 /// Strips `import`/`import static`'s own keyword(s) and any trailing
 /// `;`/whitespace from a raw statement's text, leaving just the dotted path.
 fn import_path_text(text: &str) -> &str {

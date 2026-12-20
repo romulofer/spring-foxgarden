@@ -41,6 +41,18 @@ fn a_method_gets_a_param_return_and_throws_line() {
 }
 
 #[test]
+fn an_unchecked_exception_gets_no_throws_line() {
+    let result = stubbed(
+        "class A {\n    void run() throws IllegalStateException, /* io */ IOException {^}\n}\n",
+    )
+    .unwrap();
+    assert!(result.contains("     *\n     * @throws IOException\n     */\n"), "{result}");
+
+    let only_unchecked = stubbed("class A {\n    void run() throws IllegalStateException {^}\n}\n").unwrap();
+    assert!(only_unchecked.contains("    /**\n     * \n     */\n"), "{only_unchecked}");
+}
+
+#[test]
 fn a_void_method_has_no_return_line() {
     let result = stubbed("class A {\n    void run(int n) {^}\n}\n").unwrap();
     assert!(result.contains(" * @param n\n"), "{result}");

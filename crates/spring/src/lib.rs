@@ -57,6 +57,7 @@ pub mod maven;
 mod methods;
 mod snippets;
 mod temp_path;
+mod unchecked;
 pub mod run;
 mod profiler;
 pub mod test_entry;

@@ -2,19 +2,21 @@
 //! cursor.
 //!
 //! Java gets `@param` per parameter, `@return` unless the method is `void`,
-//! `@throws` per declared exception, plus `@param <T>` for type parameters.
+//! `@throws` per declared checked exception, plus `@param <T>` for type
+//! parameters.
 //! Kotlin gets `@param` per parameter, `@property` for a primary-constructor
 //! `val`/`var`, `@param T` per type parameter, and `@return` for a function
 //! that returns something. Kotlin has no checked exceptions, so no `@throws`.
 //!
 //! Syntactic only, like the rest of the type model: it reads the tree the
-//! editor already parsed. It cannot tell a checked Java exception from an
-//! unchecked one, so it lists every one the declaration names — a stub is
-//! something to prune, and a missing `@throws` is worse than an extra one.
+//! editor already parsed. An exception it cannot tell to be unchecked (see
+//! `unchecked.rs`) is listed — a stub is something to prune, and a missing
+//! `@throws` is worse than an extra one.
 
 use fg_extension::DocStub;
 use tree_sitter::{Node, Tree};
 
+use crate::unchecked::is_unchecked_exception;
 use crate::{JAVA, KOTLIN};
 
 /// Declarations a Javadoc comment can describe.
@@ -66,7 +68,7 @@ pub fn doc_stub(tree: &Tree, source: &str, language_id: &str, byte: usize) -> Op
     let indent: String = before.chars().take_while(|c| c.is_whitespace()).collect();
 
     let tags = match language_id {
-        JAVA => java_tags(node, source),
+        JAVA => java_tags(tree, node, source),
         _ => kotlin_tags(node, source),
     };
     let mut lines = vec!["/**".to_string(), " * ".to_string()];
@@ -107,7 +109,7 @@ fn has_doc_comment(node: Node<'_>, source: &str) -> bool {
 
 /// The `@param`/`@return`/`@throws` lines, in the order Javadoc conventions
 /// list them.
-fn java_tags(node: Node<'_>, source: &str) -> Vec<String> {
+fn java_tags(tree: &Tree, node: Node<'_>, source: &str) -> Vec<String> {
     let text = |n: Node<'_>| source[n.byte_range()].to_string();
     let mut tags = Vec::new();
 
@@ -151,8 +153,10 @@ fn java_tags(node: Node<'_>, source: &str) -> Vec<String> {
     let mut cursor = node.walk();
     if let Some(throws) = node.children(&mut cursor).find(|c| c.kind() == "throws") {
         let mut inner = throws.walk();
-        for exception in throws.named_children(&mut inner) {
-            tags.push(format!("@throws {}", text(exception)));
+        for exception in throws.named_children(&mut inner).filter(|c| !c.is_extra()).map(text) {
+            if !is_unchecked_exception(tree, source, &exception) {
+                tags.push(format!("@throws {exception}"));
+            }
         }
     }
     tags

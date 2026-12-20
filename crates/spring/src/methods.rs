@@ -42,7 +42,7 @@ pub(crate) fn simple_name(raw: &str) -> String {
     no_generics.rsplit('.').next().unwrap_or(no_generics).trim().to_string()
 }
 
-fn find_class_node<'a>(root: Node<'a>, source: &str, class_name: &str) -> Option<Node<'a>> {
+pub(crate) fn find_class_node<'a>(root: Node<'a>, source: &str, class_name: &str) -> Option<Node<'a>> {
     let mut found = None;
     walk_tree(root, |node, _| {
         if node.kind() == "class_declaration"
