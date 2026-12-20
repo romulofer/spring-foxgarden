@@ -193,7 +193,7 @@ allprojects {
 /// `../references/java`'s own `task_helper::build_tool::which_wrapper`
 /// already uses, is correct rather than a guess.
 #[cfg(windows)]
-pub(crate) fn gradle_command(project_root: &Path) -> Command {
+fn gradle_wrapper_command(project_root: &Path) -> Command {
     let wrapper = project_root.join("gradlew.bat");
     if wrapper.is_file() {
         Command::new(wrapper)
@@ -203,13 +203,22 @@ pub(crate) fn gradle_command(project_root: &Path) -> Command {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn gradle_command(project_root: &Path) -> Command {
+fn gradle_wrapper_command(project_root: &Path) -> Command {
     let wrapper = project_root.join("gradlew");
     if wrapper.is_file() {
         Command::new(wrapper)
     } else {
         Command::new("gradle")
     }
+}
+
+/// The project's Gradle, honoring its Java settings: the classpath this
+/// resolves has to be the one the build and the run use.
+fn gradle_command(project_root: &Path) -> Command {
+    let mut command = gradle_wrapper_command(project_root);
+    crate::java_settings::JavaSettings::load(project_root)
+        .apply_to_process(crate::build_tools::GRADLE, &mut command);
+    command
 }
 
 /// Runs the dump described by `INIT_SCRIPT` against every project in the

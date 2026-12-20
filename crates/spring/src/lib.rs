@@ -49,6 +49,7 @@ mod identifier_type;
 mod imports;
 mod doc_stub;
 pub mod java_release;
+mod java_settings;
 mod kotlin_members;
 mod lombok;
 pub mod main_entry;
@@ -253,6 +254,7 @@ impl Extension for SpringExtension {
             source_root_dir_names: vec!["java".to_string(), "kotlin".to_string()],
             workspace_edit_commands: vec!["java.apply.workspaceEdit".to_string()],
             save_actions: Vec::new(),
+            project_settings: java_settings::contributions(),
             injections: Vec::new(),
             file_icons: vec![
                 FileIcon {
@@ -592,7 +594,8 @@ fn resolve_jdtls(ctx: &ServerStartContext) -> Result<ResolvedServerStart, String
                     lombok::LombokAgent::Found(jar) => Some(jar.as_path()),
                     _ => None,
                 };
-                (Ok(jdtls_start(ctx, &java, &debug_plugin_bundles(ctx), lombok_jar)), provisional)
+                let settings = ctx.project_root.as_deref().map(java_settings::JavaSettings::load).unwrap_or_default();
+                (Ok(jdtls_start(ctx, &java, &debug_plugin_bundles(ctx), lombok_jar, &settings)), provisional)
             }
             Err(e) => (Err(e), true),
         };
@@ -607,14 +610,14 @@ fn resolve_jdtls(ctx: &ServerStartContext) -> Result<ResolvedServerStart, String
 }
 
 /// Everything `resolve_jdtls`' answer is derived from that can be read
-/// cheaply: the context, plus when the project's root build file last
-/// changed (a Lombok dependency added or removed).
+/// cheaply: the context, plus when the project's root build file (a Lombok
+/// dependency added or removed) and its settings last changed.
 fn jdtls_start_inputs(ctx: &ServerStartContext) -> String {
     let build_files_changed: Vec<Option<std::time::SystemTime>> = ctx
         .project_root
         .as_deref()
         .map(|root| {
-            ["pom.xml", "build.gradle", "build.gradle.kts"]
+            ["pom.xml", "build.gradle", "build.gradle.kts", fg_extension::PROJECT_CONFIG_FILE]
                 .iter()
                 .map(|name| std::fs::metadata(root.join(name)).and_then(|m| m.modified()).ok())
                 .collect()
@@ -635,17 +638,21 @@ fn jdtls_start(
     java: &Path,
     debug_bundles: &[String],
     lombok_jar: Option<&Path>,
+    settings: &java_settings::JavaSettings,
 ) -> ResolvedServerStart {
     let mut args = vec!["--java-executable".to_string(), java.display().to_string()];
     if let Some(jar) = lombok_jar {
         args.push(format!("--jvm-arg=-javaagent:{}", jar.display()));
     }
+    if let Some(root) = &ctx.project_root {
+        args.extend(settings.jdtls_workspace_args(root));
+    }
     let lombok_key = lombok_jar.map(|jar| jar.display().to_string()).unwrap_or_default();
     ResolvedServerStart {
         binary: PathBuf::from(ctx.configured_binary.trim()),
         args,
-        initialization_options: Some(jdtls_initialization_options(ctx, debug_bundles)),
-        restart_key: format!("{}|lombok={lombok_key}", jdtls_restart_key(ctx, debug_bundles)),
+        initialization_options: Some(jdtls_initialization_options(ctx, debug_bundles, settings)),
+        restart_key: format!("{}|lombok={lombok_key}|{settings:?}", jdtls_restart_key(ctx, debug_bundles)),
     }
 }
 
@@ -672,18 +679,18 @@ const FAVORITE_STATIC_MEMBERS: &[&str] = &[
     "org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.*",
 ];
 
-fn jdtls_initialization_options(ctx: &ServerStartContext, debug_bundles: &[String]) -> String {
-    let runtimes: Vec<serde_json::Value> = ctx
-        .installed_runtimes
-        .iter()
-        .map(|r| {
-            serde_json::json!({
-                "name": r.name,
-                "path": r.path.display().to_string(),
-                "default": Some(r.major) == ctx.runtime_release,
-            })
-        })
-        .collect();
+fn jdtls_initialization_options(
+    ctx: &ServerStartContext,
+    debug_bundles: &[String],
+    settings: &java_settings::JavaSettings,
+) -> String {
+    let mut java = serde_json::json!({
+        "configuration": { "runtimes": jdtls_runtimes(ctx, settings) },
+        "completion": { "favoriteStaticMembers": FAVORITE_STATIC_MEMBERS },
+    });
+    if let Some(chosen) = settings.jdtls_settings() {
+        merge_json(&mut java, chosen);
+    }
     serde_json::json!({
         // `resolveAdditionalTextEditsSupport` off: jdt.ls then puts a
         // completion's `import` in the completion reply itself
@@ -694,13 +701,51 @@ fn jdtls_initialization_options(ctx: &ServerStartContext, debug_bundles: &[Strin
             "classFileContentsSupport": true,
             "resolveAdditionalTextEditsSupport": false,
         },
-        "settings": { "java": {
-            "configuration": { "runtimes": runtimes },
-            "completion": { "favoriteStaticMembers": FAVORITE_STATIC_MEMBERS },
-        } },
+        "settings": { "java": java },
         "bundles": debug_bundles,
     })
     .to_string()
+}
+
+/// The JDKs jdt.ls may compile against. The one the project chose stands in
+/// for any other of its release and is the default; without a choice, the
+/// default is the one of the project's release.
+fn jdtls_runtimes(ctx: &ServerStartContext, settings: &java_settings::JavaSettings) -> Vec<serde_json::Value> {
+    let mut runtimes = ctx.installed_runtimes.clone();
+    let chosen = settings
+        .jdk
+        .as_ref()
+        .and_then(|home| Some((home.clone(), java_settings::jdk_major(home)?)));
+    let default = match chosen {
+        Some((path, major)) => {
+            runtimes.retain(|runtime| runtime.major != major);
+            runtimes.push(InstalledRuntime { major, name: execution_environment_name(major), path });
+            Some(major)
+        }
+        None => settings.level.or(ctx.runtime_release),
+    };
+    runtimes
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "name": r.name,
+                "path": r.path.display().to_string(),
+                "default": Some(r.major) == default,
+            })
+        })
+        .collect()
+}
+
+/// Adds `extra`'s keys to `into`, object by object.
+fn merge_json(into: &mut serde_json::Value, extra: serde_json::Value) {
+    match (into, extra) {
+        (serde_json::Value::Object(into), serde_json::Value::Object(extra)) => {
+            for (key, value) in extra {
+                merge_json(into.entry(key).or_insert(serde_json::Value::Null), value);
+            }
+        }
+        (into, extra) => *into = extra,
+    }
 }
 
 fn jdtls_restart_key(ctx: &ServerStartContext, debug_bundles: &[String]) -> String {
@@ -726,7 +771,7 @@ fn jdtls_restart_key(ctx: &ServerStartContext, debug_bundles: &[String]) -> Stri
 fn java_debug_launch_arguments(launch: &DebugLaunch) -> String {
     let env: std::collections::HashMap<&str, &str> =
         launch.run.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    serde_json::json!({
+    let mut arguments = serde_json::json!({
         "type": "java",
         "request": "launch",
         "name": launch.name,
@@ -740,8 +785,12 @@ fn java_debug_launch_arguments(launch: &DebugLaunch) -> String {
         "env": env,
         "console": "internalConsole",
         "stopOnEntry": false,
-    })
-    .to_string()
+    });
+    let settings = java_settings::JavaSettings::load(&launch.project_root);
+    if settings.jdk.is_some() {
+        arguments["javaExec"] = serde_json::json!(settings.java_program().display().to_string());
+    }
+    arguments.to_string()
 }
 
 /// Checks that `java_home` (or auto-detected JVM) satisfies jdt.ls' Java 21
@@ -953,11 +1002,12 @@ fn installed_runtimes_snapshot() -> Vec<InstalledRuntime> {
 }
 
 fn scan_installed_runtimes() -> Vec<InstalledRuntime> {
-    let candidates = jdk_home_candidates(
+    let mut candidates = jdk_home_candidates(
         std::env::var_os("JAVA_HOME").map(PathBuf::from),
         java_on_path(),
         &jdk_search_roots(),
     );
+    compilers_first(&mut candidates);
     let mut runtimes: Vec<InstalledRuntime> = Vec::new();
     for home in candidates {
         let Some(major) = java_major_at(&home) else {
@@ -975,10 +1025,23 @@ fn scan_installed_runtimes() -> Vec<InstalledRuntime> {
     runtimes
 }
 
+/// Moves the homes without a compiler (a JRE, as Linux distributions package
+/// separately) behind the others, which keep their order: only one install per
+/// release is kept, and a project cannot be built with a JRE.
+fn compilers_first(homes: &mut [PathBuf]) {
+    homes.sort_by_key(|home| !has_compiler(home));
+}
+
+fn has_compiler(home: &Path) -> bool {
+    let bin = home.join("bin");
+    bin.join("javac").is_file() || bin.join("javac.exe").is_file()
+}
+
 fn jdk_install(home: PathBuf, major: u32) -> fg_extension::RuntimeInstall {
+    let label = if has_compiler(&home) { format!("Java {major}") } else { format!("Java {major} (JRE)") };
     fg_extension::RuntimeInstall {
         home,
-        label: format!("Java {major}"),
+        label,
         major_version: major,
     }
 }

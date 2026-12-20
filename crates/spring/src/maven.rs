@@ -252,7 +252,10 @@ impl std::error::Error for MavenClasspathError {}
 pub fn maven_classpath(module_root: &Path) -> Result<Vec<PathBuf>, MavenClasspathError> {
     let output_file = crate::temp_path::unique_temp_path("maven-classpath", "txt");
 
-    let result = Command::new(crate::build_tools::maven_program_for_module(module_root))
+    let mut maven = Command::new(crate::build_tools::maven_program_for_module(module_root));
+    crate::java_settings::JavaSettings::load_for_maven_module(module_root)
+        .apply_to_process(crate::build_tools::MAVEN, &mut maven);
+    let result = maven
         .current_dir(module_root)
         .arg("-q")
         .arg("dependency:build-classpath")

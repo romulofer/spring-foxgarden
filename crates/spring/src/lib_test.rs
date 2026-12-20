@@ -158,7 +158,8 @@ mod fake_jdk {
 
         assert_eq!(install.major_version, 17);
         assert_eq!(install.home, home);
-        assert_eq!(install.label, "Java 17");
+        // The fake home has a `java` and no `javac`.
+        assert_eq!(install.label, "Java 17 (JRE)");
     }
 
     #[test]
@@ -280,6 +281,7 @@ fn debug_launch(entry_point: &str) -> DebugLaunch {
     DebugLaunch {
         name: "test".to_string(),
         project_name: "demo-app".to_string(),
+        project_root: std::path::PathBuf::from("/project"),
         run: fg_extension::RunSpec {
             entry_point: entry_point.to_string(),
             vm_args: "-Xmx128m".to_string(),
@@ -331,8 +333,8 @@ fn jdtls_loads_the_projects_lombok_as_a_java_agent() {
     let java = std::path::Path::new("/usr/bin/java");
     let jar = std::path::Path::new("/home/u/.m2/repository/org/projectlombok/lombok/1.18.48/lombok-1.18.48.jar");
 
-    let with = jdtls_start(&ctx, java, &[], Some(jar));
-    let without = jdtls_start(&ctx, java, &[], None);
+    let with = jdtls_start(&ctx, java, &[], Some(jar), &Default::default());
+    let without = jdtls_start(&ctx, java, &[], None, &Default::default());
 
     assert_eq!(
         with.args.last().map(String::as_str),
@@ -368,4 +370,79 @@ fn an_older_install_falls_back_to_the_jar_an_earlier_build_wrote() {
     assert_eq!(find_debug_plugin_jar(&launcher, Some(&legacy)), Some(legacy.clone()));
     std::fs::remove_file(&legacy).unwrap();
     assert_eq!(find_debug_plugin_jar(&launcher, Some(&legacy)), None);
+}
+
+#[test]
+fn a_project_jdk_replaces_jdtls_own_of_that_release_and_becomes_the_default() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("release"), "JAVA_VERSION=\"21.0.3\"\n").unwrap();
+    let runtime = |major: u32| fg_extension::InstalledRuntime {
+        major,
+        name: format!("JavaSE-{major}"),
+        path: std::path::PathBuf::from(format!("/jvm/{major}")),
+    };
+    let ctx = fg_extension::ServerStartContext {
+        installed_runtimes: vec![runtime(17), runtime(21)],
+        runtime_release: Some(17),
+        ..Default::default()
+    };
+    let listed = |settings: &crate::java_settings::JavaSettings| -> Vec<(String, bool)> {
+        crate::jdtls_runtimes(&ctx, settings)
+            .iter()
+            .map(|r| (r["path"].as_str().unwrap().to_string(), r["default"].as_bool().unwrap()))
+            .collect()
+    };
+    assert_eq!(listed(&Default::default()), [("/jvm/17".to_string(), true), ("/jvm/21".to_string(), false)]);
+
+    let chosen = crate::java_settings::JavaSettings { jdk: Some(home.path().to_path_buf()), ..Default::default() };
+    assert_eq!(
+        listed(&chosen),
+        [("/jvm/17".to_string(), false), (home.path().display().to_string(), true)]
+    );
+}
+
+#[test]
+fn project_settings_join_jdtls_own_without_replacing_them() {
+    let mut java = serde_json::json!({ "configuration": { "runtimes": [] }, "completion": 1 });
+    crate::merge_json(&mut java, serde_json::json!({ "configuration": { "maven": 2 }, "import": 3 }));
+    assert_eq!(
+        java,
+        serde_json::json!({ "configuration": { "runtimes": [], "maven": 2 }, "completion": 1, "import": 3 })
+    );
+}
+
+#[test]
+fn a_debug_session_launches_with_the_projects_jdk() {
+    let project = tempfile::tempdir().unwrap();
+    let jdk = tempfile::tempdir().unwrap();
+    let mut launch = debug_launch("com.example.Main");
+    launch.project_root = project.path().to_path_buf();
+    let java_exec = |launch: &DebugLaunch| {
+        let json = SpringExtension.debug_launch_arguments("java", launch).unwrap();
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()["javaExec"].clone()
+    };
+    assert!(java_exec(&launch).is_null(), "java-debug picks one when the project names none");
+
+    std::fs::create_dir(project.path().join(".foxgarden")).unwrap();
+    std::fs::write(
+        project.path().join(fg_extension::PROJECT_CONFIG_FILE),
+        serde_json::json!({ "settings": { "java.jdk": jdk.path() } }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(java_exec(&launch), jdk.path().join("bin").join("java").display().to_string());
+}
+
+#[test]
+fn a_jre_is_listed_after_the_jdks_and_says_what_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let [jre, first, second] = ["jre", "first", "second"].map(|name| dir.path().join(name));
+    for home in [&first, &second] {
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        std::fs::write(home.join("bin/javac"), "").unwrap();
+    }
+    let mut homes = vec![jre.clone(), first.clone(), second.clone()];
+    crate::compilers_first(&mut homes);
+    assert_eq!(homes, [first.clone(), second, jre.clone()]);
+    assert_eq!(crate::jdk_install(first, 21).label, "Java 21");
+    assert_eq!(crate::jdk_install(jre, 21).label, "Java 21 (JRE)");
 }

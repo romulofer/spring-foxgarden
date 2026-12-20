@@ -1,0 +1,499 @@
+//! A project's own Java settings (Settings > Project Settings): which JDK
+//! builds and runs it, its language level, and annotation processing. They
+//! reach Maven and Gradle as command-line options and jdt.ls as settings, so
+//! the project's build files are never edited.
+//!
+//! How each one gets there:
+//! - Maven takes `-D` properties, which win over the POM's `<properties>` (but
+//!   not over a value written straight into a plugin's `<configuration>`).
+//!   jdt.ls has no such option, so it gets the same properties as a profile in
+//!   a global settings file; the user's own `settings.xml` still applies.
+//! - Gradle has no option for any of it, so both the build and jdt.ls run an
+//!   init script. Maven has no counterpart for the processor path and
+//!   options, which is why those are offered for Gradle only.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+use fg_extension::{
+    CommandSpec, LocalizedText, PROJECT_CONFIG_FILE, PROJECT_SETTINGS_KEY, ProjectSettingContribution,
+    ProjectSettingKind, ProjectSettingOption,
+};
+
+use crate::build_tools::{GRADLE, MAVEN};
+use crate::java_release::parse_release_token;
+
+const JDK_SETTING: &str = "java.jdk";
+const LEVEL_SETTING: &str = "java.language_level";
+const PROCESSING_SETTING: &str = "java.annotation_processing";
+const PROCESSOR_PATH_SETTING: &str = "java.processor_path";
+const PROCESSOR_OPTIONS_SETTING: &str = "java.processor_options";
+
+const ON: &str = "on";
+const OFF: &str = "off";
+
+/// The levels offered: the ones a current JDK still compiles for.
+const LEVELS: std::ops::RangeInclusive<u32> = 8..=27;
+
+/// From this release on, `javac` runs processors found on the classpath only
+/// when told to.
+const PROCESSING_OFF_BY_DEFAULT: u32 = 23;
+
+pub fn contributions() -> Vec<ProjectSettingContribution> {
+    let both = || vec![MAVEN.to_string(), GRADLE.to_string()];
+    let text = |en: &str, pt: &str| vec![LocalizedText::new("en-US", en), LocalizedText::new("pt-BR", pt)];
+    let option = |value: &str, label| ProjectSettingOption {
+        value: value.to_string(),
+        label,
+    };
+    vec![
+        ProjectSettingContribution {
+            id: JDK_SETTING.to_string(),
+            build_tool_ids: both(),
+            label: text("JDK", "JDK"),
+            hint: text(
+                "Builds, runs and debugs the project. Set by the project: the JDK the build tool finds by itself.",
+                "Compila, executa e depura o projeto. Definido pelo projeto: o JDK que a ferramenta de build encontra.",
+            ),
+            kind: ProjectSettingKind::Runtime {
+                runtime_id: crate::JDK.to_string(),
+            },
+        },
+        ProjectSettingContribution {
+            id: LEVEL_SETTING.to_string(),
+            build_tool_ids: both(),
+            label: text("Java language level", "Nível da linguagem Java"),
+            hint: text(
+                "Used here instead of the one in the build file, which is not changed.",
+                "Usado aqui no lugar do que está no arquivo de build, que não é alterado.",
+            ),
+            kind: ProjectSettingKind::Choice {
+                options: LEVELS.map(|level| option(&level.to_string(), Vec::new())).collect(),
+            },
+        },
+        ProjectSettingContribution {
+            id: PROCESSING_SETTING.to_string(),
+            build_tool_ids: both(),
+            label: text("Annotation processing", "Processamento de anotações"),
+            hint: text(
+                "With Maven, builds need maven-compiler-plugin 3.13 or newer for this.",
+                "Com Maven, o build precisa do maven-compiler-plugin 3.13 ou mais novo para isto.",
+            ),
+            kind: ProjectSettingKind::Choice {
+                options: vec![
+                    option(ON, text("Enabled", "Ativado")),
+                    option(OFF, text("Disabled", "Desativado")),
+                ],
+            },
+        },
+        ProjectSettingContribution {
+            id: PROCESSOR_PATH_SETTING.to_string(),
+            build_tool_ids: vec![GRADLE.to_string()],
+            label: text("Processor path", "Caminho dos processadores"),
+            hint: text(
+                "Jars or folders added to the build file's own, separated like a classpath.",
+                "Jars ou pastas somados aos do arquivo de build, separados como em um classpath.",
+            ),
+            kind: ProjectSettingKind::Text,
+        },
+        ProjectSettingContribution {
+            id: PROCESSOR_OPTIONS_SETTING.to_string(),
+            build_tool_ids: vec![GRADLE.to_string()],
+            label: text("Processor options", "Opções dos processadores"),
+            hint: text(
+                "key=value pairs separated by spaces, without the -A.",
+                "Pares chave=valor separados por espaços, sem o -A.",
+            ),
+            kind: ProjectSettingKind::Text,
+        },
+    ]
+}
+
+/// The project's answers. The default is "nothing set", under which every
+/// method here adds nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct JavaSettings {
+    /// The chosen JDK's home. A folder that is not on this machine (the file
+    /// travels with the project) is dropped when read.
+    pub jdk: Option<PathBuf>,
+    pub level: Option<u32>,
+    pub annotation_processing: Option<bool>,
+    pub processor_path: Vec<PathBuf>,
+    /// Without their `-A`.
+    pub processor_options: Vec<String>,
+}
+
+impl JavaSettings {
+    /// What is saved for the project at `project_root`. A missing or unusable
+    /// file reads as nothing set.
+    pub fn load(project_root: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(project_root.join(PROJECT_CONFIG_FILE)) else {
+            return Self::default();
+        };
+        Self::parse(&text, project_root)
+    }
+
+    /// Like [`Self::load`] for one module of a Maven build, whose settings are
+    /// those of the project it belongs to: the nearest up the chain of folders
+    /// that still hold a `pom.xml`.
+    pub fn load_for_maven_module(module_root: &Path) -> Self {
+        module_root
+            .ancestors()
+            .take_while(|dir| dir.join("pom.xml").is_file())
+            .find(|dir| dir.join(PROJECT_CONFIG_FILE).is_file())
+            .map(Self::load)
+            .unwrap_or_default()
+    }
+
+    fn parse(text: &str, project_root: &Path) -> Self {
+        let config: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+        let value = |id: &str| {
+            config[PROJECT_SETTINGS_KEY][id]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        };
+        Self {
+            jdk: value(JDK_SETTING).map(PathBuf::from).filter(|home| home.is_dir()),
+            level: value(LEVEL_SETTING)
+                .and_then(|level| level.parse().ok())
+                .filter(|level| LEVELS.contains(level)),
+            annotation_processing: value(PROCESSING_SETTING).and_then(|value| match value {
+                ON => Some(true),
+                OFF => Some(false),
+                _ => None,
+            }),
+            processor_path: value(PROCESSOR_PATH_SETTING)
+                .map(|path| std::env::split_paths(path).map(|entry| project_root.join(entry)).collect())
+                .unwrap_or_default(),
+            processor_options: value(PROCESSOR_OPTIONS_SETTING)
+                .map(fg_extension::split_arguments)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|option| option.strip_prefix("-A").map(str::to_string).unwrap_or(option))
+                .collect(),
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The `java` to run the project's own program with.
+    pub fn java_program(&self) -> PathBuf {
+        match &self.jdk {
+            Some(home) => home.join("bin").join("java"),
+            None => PathBuf::from("java"),
+        }
+    }
+
+    /// `command`, a Maven or Gradle invocation, made to honor the settings.
+    pub fn apply(&self, tool_id: &str, mut command: CommandSpec) -> CommandSpec {
+        // Maven reads a `-D` anywhere; Gradle's options go before its tasks,
+        // which lets a task's own options (`--tests`) stay beside it.
+        let args = if tool_id == GRADLE { self.gradle_args() } else { self.maven_args() };
+        command.args.splice(0..0, args);
+        match &self.jdk {
+            Some(home) => command.env("JAVA_HOME", home.display().to_string()),
+            None => command,
+        }
+    }
+
+    /// The same for a process this extension runs itself. Call it before
+    /// adding the tool's tasks.
+    pub fn apply_to_process(&self, tool_id: &str, process: &mut std::process::Command) {
+        process.args(if tool_id == GRADLE { self.gradle_args() } else { self.maven_args() });
+        if let Some(home) = &self.jdk {
+            process.env("JAVA_HOME", home);
+        }
+    }
+
+    fn maven_args(&self) -> Vec<String> {
+        self.maven_properties()
+            .into_iter()
+            .map(|(name, value)| format!("-D{name}={value}"))
+            .collect()
+    }
+
+    /// `source` and `target` besides `release`: the compiler plugin ignores
+    /// `release` on a JDK 8.
+    fn maven_properties(&self) -> Vec<(&'static str, String)> {
+        let mut properties = Vec::new();
+        if let Some(level) = self.level {
+            for name in ["maven.compiler.release", "maven.compiler.source", "maven.compiler.target"] {
+                properties.push((name, level.to_string()));
+            }
+        }
+        match self.annotation_processing {
+            Some(false) => properties.push(("maven.compiler.proc", "none".to_string())),
+            // Older compilers process by default, and refuse the word `full`.
+            Some(true) if self.compiler_major().is_some_and(|major| major >= PROCESSING_OFF_BY_DEFAULT) => {
+                properties.push(("maven.compiler.proc", "full".to_string()));
+            }
+            _ => {}
+        }
+        properties
+    }
+
+    /// The release of the JDK the build tool will run on: the chosen one, else
+    /// `JAVA_HOME`'s. `None` when neither says.
+    fn compiler_major(&self) -> Option<u32> {
+        match &self.jdk {
+            Some(home) => jdk_major(home),
+            None => jdk_major(Path::new(&std::env::var_os("JAVA_HOME")?)),
+        }
+    }
+
+    fn gradle_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(home) = &self.jdk {
+            // Wins over an `org.gradle.java.home` in gradle.properties. The
+            // second one lets a toolchain request find a JDK that sits outside
+            // the folders Gradle searches.
+            args.push(format!("-Dorg.gradle.java.home={}", home.display()));
+            args.push(format!("-Dorg.gradle.java.installations.paths={}", home.display()));
+        }
+        args.extend(self.gradle_init_script_args());
+        args
+    }
+
+    /// `--init-script <file>`, or nothing when no setting needs one. A script
+    /// that could not be written is still named: Gradle then fails saying so,
+    /// where dropping it would build with the settings silently ignored.
+    fn gradle_init_script_args(&self) -> Vec<String> {
+        let Some(script) = self.gradle_init_script() else {
+            return Vec::new();
+        };
+        let path = cached_file(&cache_dir(), "gradle", &script);
+        vec!["--init-script".to_string(), path.display().to_string()]
+    }
+
+    /// The init script that applies the settings to every Java project of a
+    /// build, after its own build script had its say.
+    ///
+    /// A build that declares a toolchain compiles with that JDK whatever Gradle
+    /// itself runs on, so the toolchain is what a chosen JDK, or a level newer
+    /// than the toolchain, has to replace; the level it declared then stays as
+    /// the level compiled for. The Eclipse part is for jdt.ls: the container
+    /// naming the project's JRE is fixed before this script runs.
+    fn gradle_init_script(&self) -> Option<String> {
+        let only_gradle_args = Self {
+            jdk: self.jdk.clone(),
+            ..Self::default()
+        };
+        if self.is_default() || (*self == only_gradle_args && self.jdk_major().is_none()) {
+            return None;
+        }
+        let number = |value: Option<u32>| value.map_or("null".to_string(), |value| value.to_string());
+        let list = |values: Vec<String>| {
+            let quoted: Vec<String> = values.iter().map(|value| groovy_string(value)).collect();
+            format!("[{}]", quoted.join(", "))
+        };
+        Some(
+            GRADLE_INIT_SCRIPT
+                .replace("__LEVEL__", &number(self.level))
+                .replace("__JDK__", &number(self.jdk_major()))
+                .replace(
+                    "__PROCESSING__",
+                    match self.annotation_processing {
+                        Some(true) => "true",
+                        Some(false) => "false",
+                        None => "null",
+                    },
+                )
+                .replace(
+                    "__PROCESSOR_PATH__",
+                    &list(self.processor_path.iter().map(|path| path.display().to_string()).collect()),
+                )
+                .replace(
+                    "__PROCESSOR_OPTIONS__",
+                    &list(self.processor_options.iter().map(|option| format!("-A{option}")).collect()),
+                ),
+        )
+    }
+
+    fn jdk_major(&self) -> Option<u32> {
+        self.jdk.as_deref().and_then(jdk_major)
+    }
+
+    /// The part of jdt.ls's `settings.java` these settings decide, for it to
+    /// import the project the way the build tool will build it. `None` when
+    /// nothing is set.
+    pub fn jdtls_settings(&self) -> Option<serde_json::Value> {
+        if self.is_default() {
+            return None;
+        }
+        let mut gradle = serde_json::json!({
+            "annotationProcessing": { "enabled": self.annotation_processing != Some(false) },
+        });
+        if let Some(home) = &self.jdk {
+            gradle["java"] = serde_json::json!({ "home": home.display().to_string() });
+        }
+        let args = self.gradle_init_script_args();
+        if !args.is_empty() {
+            gradle["arguments"] = serde_json::json!(args);
+        }
+        let mut settings = serde_json::json!({ "import": { "gradle": gradle } });
+        let properties = self.maven_properties();
+        if !properties.is_empty() {
+            let file = cached_file(&cache_dir(), "xml", &maven_settings_file(&properties));
+            settings["configuration"] =
+                serde_json::json!({ "maven": { "globalSettings": file.display().to_string() } });
+        }
+        Some(settings)
+    }
+
+    /// The arguments giving jdt.ls a workspace of its own for these settings.
+    /// It applies them only while it first imports a project, so in the
+    /// workspace it already has they would change nothing. The project's
+    /// Eclipse files are kept in that workspace too, not in the project.
+    pub fn jdtls_workspace_args(&self, project_root: &Path) -> Vec<String> {
+        if self.is_default() {
+            return Vec::new();
+        }
+        let project = cache_dir().join("workspaces").join(format!("{:016x}", hash(project_root)));
+        let workspace = project.join(format!("{:016x}", hash(self)));
+        // Settings changed back and forth would otherwise leave one behind
+        // each time.
+        for old in std::fs::read_dir(&project).into_iter().flatten().flatten() {
+            if old.path() != workspace {
+                let _ = std::fs::remove_dir_all(old.path());
+            }
+        }
+        vec![
+            "-data".to_string(),
+            workspace.display().to_string(),
+            "--jvm-arg=-Djava.import.generatesMetadataFilesAtProjectRoot=false".to_string(),
+        ]
+    }
+}
+
+const GRADLE_INIT_SCRIPT: &str = r#"// Written by FoxGarden from this project's settings.
+def level = __LEVEL__
+def jdk = __JDK__
+def processing = __PROCESSING__
+def processorPath = __PROCESSOR_PATH__
+def processorOptions = __PROCESSOR_OPTIONS__
+
+allprojects { p ->
+    p.plugins.withId('java-base') {
+        p.afterEvaluate {
+            def java = p.extensions.getByName('java')
+            def compileFor = level
+            def toolchain = java.toolchain.languageVersion
+            def declared = toolchain.orNull?.asInt()
+            def wanted = jdk ?: (level != null && declared != null && level > declared ? level : declared)
+            if (declared != null && wanted != declared) {
+                if (compileFor == null) compileFor = java.targetCompatibility.majorVersion as int
+                toolchain.set(org.gradle.jvm.toolchain.JavaLanguageVersion.of(wanted))
+            }
+            if (compileFor != null) {
+                java.sourceCompatibility = JavaVersion.toVersion(compileFor)
+                java.targetCompatibility = JavaVersion.toVersion(compileFor)
+            }
+            p.tasks.withType(JavaCompile).configureEach {
+                if (compileFor != null && jdk != 8) options.release.set(compileFor)
+                if (processing == false) {
+                    options.compilerArgs.remove('-proc:full')
+                    options.compilerArgs.add('-proc:none')
+                } else {
+                    if (processing) options.compilerArgs.remove('-proc:none')
+                    if (processorPath) {
+                        options.annotationProcessorPath = p.files(options.annotationProcessorPath ?: [], processorPath)
+                    }
+                    options.compilerArgs.addAll(processorOptions)
+                }
+            }
+        }
+    }
+}
+
+if (level != null) {
+    gradle.projectsEvaluated {
+        allprojects { p ->
+            def containers = p.extensions.findByName('eclipse')?.classpath?.containers
+            def jre = containers?.findAll { it.startsWith('org.eclipse.jdt.launching.JRE_CONTAINER') }
+            if (jre) {
+                containers.removeAll(jre)
+                containers.add('org.eclipse.jdt.launching.JRE_CONTAINER/org.eclipse.jdt.internal.debug.ui.launcher.StandardVMType/' + (level <= 8 ? 'JavaSE-1.' : 'JavaSE-') + level + '/')
+            }
+        }
+    }
+}
+"#;
+
+/// `value` as a Groovy string literal that interpolates nothing.
+fn groovy_string(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('\'', "\\'").replace('\n', "\\n").replace('\r', "\\r");
+    format!("'{escaped}'")
+}
+
+/// A Maven settings file whose one profile sets `properties`. Profiles in a
+/// settings file win over the POM's own properties.
+fn maven_settings_file(properties: &[(&str, String)]) -> String {
+    let properties: String = properties
+        .iter()
+        .map(|(name, value)| format!("        <{name}>{value}</{name}>\n"))
+        .collect();
+    format!(
+        "<!-- Written by FoxGarden from this project's settings. -->
+<settings>
+  <profiles>
+    <profile>
+      <id>foxgarden</id>
+      <activation><activeByDefault>true</activeByDefault></activation>
+      <properties>
+{properties}      </properties>
+    </profile>
+  </profiles>
+  <activeProfiles><activeProfile>foxgarden</activeProfile></activeProfiles>
+</settings>
+"
+    )
+}
+
+/// The release the JDK at `home` says it is, from its `release` file: no
+/// process to start, unlike `java -version`.
+pub(crate) fn jdk_major(home: &Path) -> Option<u32> {
+    std::fs::read_to_string(home.join("release"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("JAVA_VERSION="))
+        .and_then(parse_release_token)
+}
+
+fn cache_dir() -> PathBuf {
+    directories::ProjectDirs::from("", "", "foxgarden")
+        .map(|dirs| dirs.cache_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("foxgarden"))
+        .join("java-settings")
+}
+
+/// A file in `dir` holding `content`, named after it, so that a command still
+/// to run keeps reading what it was given after the settings change. Written
+/// through a rename: no reader sees half of it. A failed write still returns
+/// the path (see `gradle_init_script_args`).
+fn cached_file(dir: &Path, extension: &str, content: &str) -> PathBuf {
+    let path = dir.join(format!("{:016x}.{extension}", hash(content)));
+    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == content) {
+        return path;
+    }
+    let staging = dir.join(format!("{:016x}.{}.tmp", hash(content), std::process::id()));
+    let written = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&staging, content))
+        .and_then(|()| std::fs::rename(&staging, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+    path
+}
+
+fn hash<T: Hash + ?Sized>(value: &T) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[cfg(test)]
+#[path = "java_settings_test.rs"]
+mod java_settings_test;

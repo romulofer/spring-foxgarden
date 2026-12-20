@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use fg_extension::{BuildProblem, BuildTask, BuildToolContribution, CommandSpec, ProblemSeverity};
 
 use crate::coverage;
+use crate::java_settings::JavaSettings;
 
 /// The build tool ids this extension registers. Public because a caller that
 /// needs to look one up by id should use these rather than a string literal.
@@ -110,7 +111,7 @@ pub(crate) fn gradle_program(project_root: &Path) -> PathBuf {
 /// a bare Maven plugin goal (see [`crate::coverage`]), which has no Gradle
 /// counterpart that works without editing the project's own build script.
 pub fn command(tool_id: &str, project_root: &Path, task: BuildTask) -> Option<CommandSpec> {
-    match (tool_id, task) {
+    let command = match (tool_id, task) {
         (MAVEN, BuildTask::Compile) => Some(
             CommandSpec::new(maven_program(project_root), project_root)
                 .arg("-B")
@@ -133,7 +134,8 @@ pub fn command(tool_id: &str, project_root: &Path, task: BuildTask) -> Option<Co
                 .arg("test"),
         ),
         _ => None,
-    }
+    };
+    command.map(|command| JavaSettings::load(project_root).apply(tool_id, command))
 }
 
 /// The process running only the tests `filter` names — `pkg.Class`, or
@@ -147,7 +149,7 @@ pub fn command(tool_id: &str, project_root: &Path, task: BuildTask) -> Option<Co
 /// a dot, and a build with a Kotlin Multiplatform JVM target has `jvmTest`
 /// where others have `test`.
 pub fn test_command(tool_id: &str, project_root: &Path, filter: &str) -> Option<CommandSpec> {
-    match tool_id {
+    let command = match tool_id {
         // Surefire's method patterns have no room for the spaces of a Kotlin
         // backtick name, and take `*` for any run of characters.
         MAVEN => Some(
@@ -169,7 +171,8 @@ pub fn test_command(tool_id: &str, project_root: &Path, filter: &str) -> Option<
             Some(command.arg(task).arg("--tests").arg(filter.replace('#', ".")))
         }
         _ => None,
-    }
+    };
+    command.map(|command| JavaSettings::load(project_root).apply(tool_id, command))
 }
 
 /// The Gradle task that compiles the main code: `compileJava`, except in a

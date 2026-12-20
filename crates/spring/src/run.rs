@@ -23,6 +23,7 @@ use fg_extension::{CommandSpec, RunSpec};
 
 use crate::build_tools::{classes_dir, GRADLE, MAVEN};
 use crate::gradle::{gradle_classpaths, GradleClasspath};
+use crate::java_settings::JavaSettings;
 use crate::maven::maven_classpath;
 
 /// Resolves `tool_id`'s own real classpath for `project_root` — every jar plus
@@ -137,7 +138,7 @@ fn launch_spec(project_root: &Path, run: &RunSpec, classpath: &[PathBuf]) -> Com
         .join(&separator.to_string());
 
     let cwd = run.working_dir.clone().unwrap_or_else(|| project_root.to_path_buf());
-    let mut spec = CommandSpec::new("java", cwd)
+    let mut spec = CommandSpec::new(JavaSettings::load(project_root).java_program(), cwd)
         .args(run.vm_arguments())
         .arg("-cp")
         .arg(classpath_str)
