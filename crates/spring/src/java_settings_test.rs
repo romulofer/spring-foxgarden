@@ -31,11 +31,30 @@ fn without_a_project_file_nothing_is_set_and_commands_are_left_alone() {
     assert!(settings.is_default());
     assert_eq!(settings.java_program(), PathBuf::from("java"));
     assert_eq!(settings.jdtls_settings(), None);
-    assert!(settings.jdtls_workspace_args(dir.path()).is_empty());
+    assert!(settings.jdtls_workspace_args(dir.path(), false).is_empty());
     for tool in [MAVEN, GRADLE] {
         let command = CommandSpec::new(tool, dir.path()).arg("compile");
         assert_eq!(settings.apply(tool, command.clone()), command);
     }
+}
+
+#[test]
+fn a_project_with_lombok_has_a_server_workspace_of_its_own() {
+    let dir = project("{}");
+    let plain = JavaSettings::default();
+    let args = plain.jdtls_workspace_args(dir.path(), true);
+    assert_eq!(args[0], "-data");
+    assert_eq!(args, plain.jdtls_workspace_args(dir.path(), true), "the same one each time");
+    let leveled = JavaSettings {
+        level: Some(17),
+        ..Default::default()
+    };
+    let workspaces = [
+        &args[1],
+        &leveled.jdtls_workspace_args(dir.path(), true)[1],
+        &leveled.jdtls_workspace_args(dir.path(), false)[1],
+    ];
+    assert_eq!(workspaces.iter().collect::<std::collections::HashSet<_>>().len(), 3, "{workspaces:?}");
 }
 
 #[test]

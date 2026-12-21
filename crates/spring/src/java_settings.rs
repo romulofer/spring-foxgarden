@@ -347,12 +347,19 @@ impl JavaSettings {
     /// It applies them only while it first imports a project, so in the
     /// workspace it already has they would change nothing. The project's
     /// Eclipse files are kept in that workspace too, not in the project.
-    pub fn jdtls_workspace_args(&self, project_root: &Path) -> Vec<String> {
-        if self.is_default() {
+    ///
+    /// A project with `lombok` has one of its own as well. Adding the
+    /// dependency restarts jdt.ls, for the Java agent, while it is still
+    /// reading the changed build file: it then saves a workspace that takes
+    /// the file for read but lacks the dependency, and the next server
+    /// restores that and goes on reporting `lombok` as unresolved.
+    pub fn jdtls_workspace_args(&self, project_root: &Path, lombok: bool) -> Vec<String> {
+        if self.is_default() && !lombok {
             return Vec::new();
         }
         let project = cache_dir().join("workspaces").join(format!("{:016x}", hash(project_root)));
-        let workspace = project.join(format!("{:016x}", hash(self)));
+        let key = if lombok { hash(&(self, "lombok")) } else { hash(self) };
+        let workspace = project.join(format!("{key:016x}"));
         // Settings changed back and forth would otherwise leave one behind
         // each time.
         for old in std::fs::read_dir(&project).into_iter().flatten().flatten() {

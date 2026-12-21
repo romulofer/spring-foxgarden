@@ -31,7 +31,7 @@ use fg_extension::{
     ArchiveKind, CompanionFile, Extension, ExtensionManifest, FileIcon, LatestVersionSource, ServerInstall, GrammarContribution, GrammarSource, DocStub, HttpRoute, ImportCandidate, ImportEdit, Snippet, InstalledRuntime, LanguageContribution,
     DebugAdapterContribution, DebugLaunch, HostRuntime, LanguageId, LanguageServerContribution, MemberView, NodeKinds, ProjectRelease, ReceiverType, ResolvedServerStart,
     RunSpec, RunTarget, ScaffoldSpec, ServerStartContext, TestCase, TestFailureLocation, TypeDeclaration, TypeFields,
-    TypeMember, VirtualDocuments, CURRENT_SCHEMA_VERSION, ProfileRequest,
+    ProjectFix, TypeMember, VirtualDocuments, CURRENT_SCHEMA_VERSION, ProfileRequest,
 };
 
 mod analyzers;
@@ -52,6 +52,7 @@ pub mod java_release;
 mod java_settings;
 mod kotlin_members;
 mod lombok;
+mod missing_dependency;
 pub mod main_entry;
 pub mod scaffold;
 pub mod maven;
@@ -459,6 +460,14 @@ impl Extension for SpringExtension {
         snippets::keywords(language_id)
     }
 
+    fn project_fixes(&self, language_id: &str, _project_root: &Path, file: &Path, source: &str, byte: usize) -> Vec<ProjectFix> {
+        missing_dependency::fixes(language_id, file, source, byte)
+    }
+
+    fn apply_project_fix(&self, fix: &ProjectFix, text: &str) -> Option<String> {
+        missing_dependency::apply(fix, text)
+    }
+
     fn annotation_candidates(&self, language_id: &str) -> Vec<ImportCandidate> {
         annotations::candidates(language_id)
     }
@@ -645,7 +654,7 @@ fn jdtls_start(
         args.push(format!("--jvm-arg=-javaagent:{}", jar.display()));
     }
     if let Some(root) = &ctx.project_root {
-        args.extend(settings.jdtls_workspace_args(root));
+        args.extend(settings.jdtls_workspace_args(root, lombok_jar.is_some()));
     }
     let lombok_key = lombok_jar.map(|jar| jar.display().to_string()).unwrap_or_default();
     ResolvedServerStart {
