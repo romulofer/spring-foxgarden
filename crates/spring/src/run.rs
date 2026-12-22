@@ -123,13 +123,24 @@ pub fn command(tool_id: &str, project_root: &Path, run: &RunSpec) -> Option<Resu
         Err(error) => return Some(Err(error)),
     };
 
-    Some(Ok(launch_spec(project_root, run, &classpath)))
+    Some(Ok(launch_spec(project_root, run, &classpath, None)))
+}
+
+/// [`command`], with the program waiting for a debugger on `port`.
+pub fn debug_command(
+    tool_id: &str,
+    project_root: &Path,
+    run: &RunSpec,
+    port: u16,
+) -> Option<Result<CommandSpec, String>> {
+    let classpath = runtime_classpath(tool_id, project_root)?;
+    Some(classpath.map(|classpath| launch_spec(project_root, run, &classpath, Some(port))))
 }
 
 /// The `java` launch itself, split from [`command`] so the argument/
 /// environment assembly is testable without a real `mvn`/`gradle` classpath
 /// resolution behind it.
-fn launch_spec(project_root: &Path, run: &RunSpec, classpath: &[PathBuf]) -> CommandSpec {
+fn launch_spec(project_root: &Path, run: &RunSpec, classpath: &[PathBuf], debug_port: Option<u16>) -> CommandSpec {
     let separator = if cfg!(windows) { ';' } else { ':' };
     let classpath_str = classpath
         .iter()
@@ -139,6 +150,7 @@ fn launch_spec(project_root: &Path, run: &RunSpec, classpath: &[PathBuf]) -> Com
 
     let cwd = run.working_dir.clone().unwrap_or_else(|| project_root.to_path_buf());
     let mut spec = CommandSpec::new(JavaSettings::load(project_root).java_program(), cwd)
+        .args(debug_port.map(crate::jdwp_agent))
         .args(run.vm_arguments())
         .arg("-cp")
         .arg(classpath_str)

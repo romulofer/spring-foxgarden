@@ -16,6 +16,7 @@ fn launch_carries_vm_args_classpath_entry_point_program_args_and_env() {
         Path::new("/project"),
         &run_spec("com.example.Main"),
         &[PathBuf::from("/fake/classes"), PathBuf::from("/fake/dep.jar")],
+        None,
     );
 
     let separator = if cfg!(windows) { ";" } else { ":" };
@@ -39,13 +40,13 @@ fn launch_carries_vm_args_classpath_entry_point_program_args_and_env() {
 fn launch_runs_in_the_project_root_unless_the_configuration_names_a_directory() {
     let mut spec = run_spec("com.example.Main");
     assert_eq!(
-        launch_spec(Path::new("/project"), &spec, &[]).cwd,
+        launch_spec(Path::new("/project"), &spec, &[], None).cwd,
         PathBuf::from("/project")
     );
 
     spec.working_dir = Some(PathBuf::from("/elsewhere"));
     assert_eq!(
-        launch_spec(Path::new("/project"), &spec, &[]).cwd,
+        launch_spec(Path::new("/project"), &spec, &[], None).cwd,
         PathBuf::from("/elsewhere")
     );
 }
@@ -110,8 +111,26 @@ fn a_quoted_argument_with_spaces_reaches_the_program_as_one_argument() {
     run.vm_args = r#"-Dgreeting="hello world""#.to_string();
     run.program_args = r#"--name 'Ada Lovelace'"#.to_string();
 
-    let spec = launch_spec(Path::new("/project"), &run, &[PathBuf::from("/fake/classes")]);
+    let spec = launch_spec(Path::new("/project"), &run, &[PathBuf::from("/fake/classes")], None);
 
     assert_eq!(spec.args[0], "-Dgreeting=hello world");
     assert_eq!(spec.args[spec.args.len() - 2..], ["--name".to_string(), "Ada Lovelace".to_string()]);
+}
+
+#[test]
+fn a_debugged_launch_dials_the_debugger_and_uses_the_projects_jdk() {
+    let project = tempfile::tempdir().unwrap();
+    let jdk = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.path().join(".foxgarden")).unwrap();
+    std::fs::write(
+        project.path().join(fg_extension::PROJECT_CONFIG_FILE),
+        serde_json::json!({ "settings": { "java.jdk": jdk.path() } }).to_string(),
+    )
+    .unwrap();
+
+    let spec = launch_spec(project.path(), &run_spec("com.example.Main"), &[PathBuf::from("/c")], Some(45871));
+
+    assert_eq!(spec.args[0], "-agentlib:jdwp=transport=dt_socket,server=n,suspend=y,address=127.0.0.1:45871");
+    assert_eq!(spec.args[1], "-Xmx128m");
+    assert_eq!(spec.program, jdk.path().join("bin").join("java"));
 }

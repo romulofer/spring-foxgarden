@@ -145,7 +145,7 @@ pub fn command(tool_id: &str, project_root: &Path, task: BuildTask) -> Option<Co
 /// Maven's `-Dtest` takes `Class#method`, and Surefire is told not to fail
 /// where a module has no match, since a multi-module run only matches in one of
 /// them. Gradle gets the same through an init script
-/// (`gradle::tolerate_no_match_script`); its `--tests` writes the method after
+/// (`gradle::test_run_script`); its `--tests` writes the method after
 /// a dot, and a build with a Kotlin Multiplatform JVM target has `jvmTest`
 /// where others have `test`.
 pub fn test_command(tool_id: &str, project_root: &Path, filter: &str) -> Option<CommandSpec> {
@@ -165,7 +165,7 @@ pub fn test_command(tool_id: &str, project_root: &Path, filter: &str) -> Option<
             let mut command = CommandSpec::new(gradle_program(project_root), project_root).arg("--console=plain");
             // Without it the run still works in a single-module build, so a
             // temp directory that cannot be written only costs multi-module.
-            if let Ok(script) = crate::gradle::tolerate_no_match_script() {
+            if let Ok(script) = crate::gradle::test_run_script() {
                 command = command.arg("--init-script").arg(script.to_string_lossy());
             }
             Some(command.arg(task).arg("--tests").arg(filter.replace('#', ".")))
@@ -173,6 +173,24 @@ pub fn test_command(tool_id: &str, project_root: &Path, filter: &str) -> Option<
         _ => None,
     };
     command.map(|command| JavaSettings::load(project_root).apply(tool_id, command))
+}
+
+/// [`test_command`], with every test JVM waiting for a debugger on `port`.
+/// `None` for a tool this extension does not own.
+///
+/// Surefire takes the agent as `maven.surefire.debug`, added to whatever
+/// `argLine` the POM has. Gradle has only `--debug-jvm`, tied to port 5005 and
+/// a listening JVM, so the init script adds the option instead; the port being
+/// new each time also keeps the test task from being up to date.
+pub fn debug_test_command(tool_id: &str, project_root: &Path, filter: &str, port: u16) -> Option<Result<CommandSpec, String>> {
+    let command = test_command(tool_id, project_root, filter)?;
+    Some(match tool_id {
+        MAVEN => Ok(command.arg(format!("-Dmaven.surefire.debug={}", crate::jdwp_agent(port)))),
+        _ => match crate::gradle::test_run_script() {
+            Ok(_) => Ok(command.arg(format!("-D{}={}", crate::gradle::TEST_JVM_OPTION_PROPERTY, crate::jdwp_agent(port)))),
+            Err(error) => Err(format!("could not write the Gradle init script: {error}")),
+        },
+    })
 }
 
 /// The Gradle task that compiles the main code: `compileJava`, except in a

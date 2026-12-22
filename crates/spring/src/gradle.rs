@@ -380,25 +380,35 @@ fn write_temp_script(label: &str, content: &str) -> std::io::Result<PathBuf> {
 /// for given includes"), so a multi-module build could never run one test.
 /// `failOnNoMatchingTests` has no command-line flag; an init script sets it
 /// without touching the user's build files. KMP's `jvmTest` is a `Test` too.
-const TOLERATE_NO_MATCH_SCRIPT: &str = "\
+///
+/// It also hands the test JVMs the option named by `TEST_JVM_OPTION_PROPERTY`,
+/// how a debug run attaches: Gradle has no command-line counterpart either.
+const TEST_RUN_SCRIPT: &str = "\
+def foxgardenJvmOption = System.getProperty('foxgarden.test.jvm.option')
 allprojects {
     tasks.withType(Test).configureEach {
         filter.failOnNoMatchingTests = false
+        if (foxgardenJvmOption) {
+            jvmArgs(foxgardenJvmOption)
+        }
     }
 }
 ";
 
-/// Writes `TOLERATE_NO_MATCH_SCRIPT` to a fixed path in the temp directory and
+/// The system property (`-D`) `TEST_RUN_SCRIPT` reads a JVM option from.
+pub(crate) const TEST_JVM_OPTION_PROPERTY: &str = "foxgarden.test.jvm.option";
+
+/// Writes `TEST_RUN_SCRIPT` to a fixed path in the temp directory and
 /// returns it. Fixed, not per call, because the command naming it runs after
 /// this returns, and whenever it finishes; the content never changes, and the
 /// write goes through a rename so a run reading it never sees a partial file.
-pub(crate) fn tolerate_no_match_script() -> std::io::Result<PathBuf> {
-    let path = std::env::temp_dir().join("foxgarden-gradle-tolerate-no-match.gradle");
-    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == TOLERATE_NO_MATCH_SCRIPT) {
+pub(crate) fn test_run_script() -> std::io::Result<PathBuf> {
+    let path = std::env::temp_dir().join("foxgarden-gradle-test-run.gradle");
+    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == TEST_RUN_SCRIPT) {
         return Ok(path);
     }
-    let staging = crate::temp_path::unique_temp_path("gradle-tolerate-no-match", "gradle");
-    std::fs::write(&staging, TOLERATE_NO_MATCH_SCRIPT)?;
+    let staging = crate::temp_path::unique_temp_path("gradle-test-run", "gradle");
+    std::fs::write(&staging, TEST_RUN_SCRIPT)?;
     std::fs::rename(&staging, &path).inspect_err(|_| {
         let _ = std::fs::remove_file(&staging);
     })?;

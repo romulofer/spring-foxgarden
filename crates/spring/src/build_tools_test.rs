@@ -306,4 +306,23 @@ fn gradle_uses_jvm_test_where_a_multiplatform_module_has_no_test_task() {
 fn a_filtered_test_run_is_not_offered_for_a_tool_it_does_not_own() {
     let dir = tempfile::tempdir().unwrap();
     assert!(test_command("bazel", dir.path(), "a.B").is_none());
+    assert!(debug_test_command("bazel", dir.path(), "a.B", 5005).is_none());
+}
+
+#[test]
+fn a_debugged_test_run_is_the_filtered_one_with_the_jvms_dialing_the_debugger() {
+    const AGENT: &str = "-agentlib:jdwp=transport=dt_socket,server=n,suspend=y,address=127.0.0.1:45871";
+    let dir = tempfile::tempdir().unwrap();
+
+    let plain = test_command(MAVEN, dir.path(), "a.B#c").unwrap();
+    let maven = debug_test_command(MAVEN, dir.path(), "a.B#c", 45871).unwrap().unwrap();
+    assert_eq!(maven.args[..plain.args.len()], plain.args);
+    assert_eq!(maven.args[plain.args.len()..], [format!("-Dmaven.surefire.debug={AGENT}")]);
+
+    let plain = test_command(GRADLE, dir.path(), "a.B#c").unwrap();
+    let gradle = debug_test_command(GRADLE, dir.path(), "a.B#c", 45871).unwrap().unwrap();
+    assert_eq!(gradle.args[..plain.args.len()], plain.args);
+    assert_eq!(gradle.args[plain.args.len()..], [format!("-Dfoxgarden.test.jvm.option={AGENT}")]);
+    let script = std::fs::read_to_string(&gradle.args[2]).unwrap();
+    assert!(script.contains("System.getProperty('foxgarden.test.jvm.option')"), "{script}");
 }

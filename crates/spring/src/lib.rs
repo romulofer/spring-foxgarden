@@ -29,7 +29,7 @@ use std::process::Command;
 use fg_extension::{
     AnalyzerFinding, Capability, CommentTokens, AnalyzerRun, BuildProblem, BuildTask, BuildToolHandle, CodeGeneration, CommandSpec, ConfigProperty, Contributions, CoverageReport,
     ArchiveKind, CompanionFile, Extension, ExtensionManifest, FileIcon, LatestVersionSource, ServerInstall, GrammarContribution, GrammarSource, DocStub, HttpRoute, ImportCandidate, ImportEdit, Snippet, InstalledRuntime, LanguageContribution,
-    DebugAdapterContribution, DebugLaunch, HostRuntime, LanguageId, LanguageServerContribution, MemberView, NodeKinds, ProjectRelease, ReceiverType, ResolvedServerStart,
+    DebugAdapterContribution, DebugAttach, DebugTarget, HostRuntime, LanguageId, LanguageServerContribution, MemberView, NodeKinds, ProjectRelease, ReceiverType, ResolvedServerStart,
     RunSpec, RunTarget, ScaffoldSpec, ServerStartContext, TestCase, TestFailureLocation, TypeDeclaration, TypeFields,
     ProjectFix, TypeMember, VirtualDocuments, CURRENT_SCHEMA_VERSION, ProfileRequest,
 };
@@ -323,6 +323,19 @@ impl Extension for SpringExtension {
         run::command(tool_id, project_root, run)
     }
 
+    fn debug_command(
+        &self,
+        tool_id: &str,
+        project_root: &Path,
+        target: DebugTarget<'_>,
+        port: u16,
+    ) -> Option<Result<CommandSpec, String>> {
+        match target {
+            DebugTarget::Program(run) => run::debug_command(tool_id, project_root, run, port),
+            DebugTarget::Tests(filter) => build_tools::debug_test_command(tool_id, project_root, filter, port),
+        }
+    }
+
     fn classes_dir(&self, tool_id: &str, project_root: &Path) -> Option<PathBuf> {
         build_tools::classes_dir(tool_id, project_root)
     }
@@ -486,8 +499,8 @@ impl Extension for SpringExtension {
         boilerplate::generate(language_id, project_root, file_path)
     }
 
-    fn debug_launch_arguments(&self, adapter_id: &str, launch: &DebugLaunch) -> Option<String> {
-        (adapter_id == "java").then(|| java_debug_launch_arguments(launch))
+    fn debug_attach_arguments(&self, adapter_id: &str, attach: &DebugAttach) -> Option<String> {
+        (adapter_id == "java").then(|| java_debug_attach_arguments(attach))
     }
 
     fn project_release(&self, project_root: &Path) -> Option<ProjectRelease> {
@@ -772,34 +785,27 @@ fn jdtls_restart_key(ctx: &ServerStartContext, debug_bundles: &[String]) -> Stri
     )
 }
 
-/// The `launch` arguments java-debug takes, carrying every field the real
-/// `vscode-java-debug` extension forwards. The classpath is the one the build
-/// tool resolved rather than the `"$Auto"` sentinel the extension supports
-/// for jdt.ls-side resolution: the app resolves it already, so there is no
-/// reason to ask jdt.ls to redo it.
-fn java_debug_launch_arguments(launch: &DebugLaunch) -> String {
-    let env: std::collections::HashMap<&str, &str> =
-        launch.run.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let mut arguments = serde_json::json!({
+/// The `attach` arguments java-debug takes. No `projectName`: the name jdt.ls
+/// gave a project is its artifact's or module's, which the editor does not
+/// know, and without one java-debug looks sources up in every project.
+fn java_debug_attach_arguments(attach: &DebugAttach) -> String {
+    serde_json::json!({
         "type": "java",
-        "request": "launch",
-        "name": launch.name,
-        "mainClass": launch.run.entry_point,
-        "projectName": launch.project_name,
-        "cwd": launch.working_dir.display().to_string(),
-        "classPaths": launch.classpath.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-        "modulePaths": Vec::<String>::new(),
-        "args": launch.run.program_args,
-        "vmArgs": launch.run.vm_args,
-        "env": env,
-        "console": "internalConsole",
-        "stopOnEntry": false,
-    });
-    let settings = java_settings::JavaSettings::load(&launch.project_root);
-    if settings.jdk.is_some() {
-        arguments["javaExec"] = serde_json::json!(settings.java_program().display().to_string());
-    }
-    arguments.to_string()
+        "request": "attach",
+        "name": "FoxGarden",
+        "hostName": attach.host,
+        "port": attach.port,
+    })
+    .to_string()
+}
+
+/// The JVM option that makes a program connect to a debugger on
+/// `127.0.0.1:port` before its first line and wait there to be resumed.
+/// `server=n` (the JVM dials out) because a listening JVM's port has to be
+/// guessed beforehand and says it is ready only on its own output, which
+/// Surefire holds back until the tests start.
+pub(crate) fn jdwp_agent(port: u16) -> String {
+    format!("-agentlib:jdwp=transport=dt_socket,server=n,suspend=y,address=127.0.0.1:{port}")
 }
 
 /// Checks that `java_home` (or auto-detected JVM) satisfies jdt.ls' Java 21

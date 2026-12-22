@@ -1,4 +1,4 @@
-use fg_extension::{DebugLaunch, Extension, GrammarSource, Registry};
+use fg_extension::{DebugAttach, Extension, GrammarSource, Registry};
 
 use super::{detect_major_version_at, find_debug_plugin_jar, java_debug_plugin_file_name, java_command, java_major_version, jdk_home_candidates, jdtls_start, version_hint, SpringExtension, JAVA, JDK, KOTLIN};
 
@@ -277,51 +277,19 @@ fn detecting_a_nonexistent_binary_is_an_error_not_a_panic() {
     assert!(detect_major_version_at(std::path::Path::new("/does/not/exist/bin/java")).is_err());
 }
 
-fn debug_launch(entry_point: &str) -> DebugLaunch {
-    DebugLaunch {
-        name: "test".to_string(),
-        project_name: "demo-app".to_string(),
-        project_root: std::path::PathBuf::from("/project"),
-        run: fg_extension::RunSpec {
-            entry_point: entry_point.to_string(),
-            vm_args: "-Xmx128m".to_string(),
-            program_args: "foo".to_string(),
-            env: vec![("MY_ENV".to_string(), "hello".to_string())],
-            working_dir: None,
-        },
-        working_dir: std::path::PathBuf::from("/projects/demo-app"),
-        classpath: vec![
-            std::path::PathBuf::from("/projects/demo-app/target/classes"),
-            std::path::PathBuf::from("/home/.m2/x.jar"),
-        ],
-    }
-}
-
 #[test]
-fn debug_launch_arguments_carry_every_field_the_real_extension_forwards() {
+fn java_debug_attaches_to_the_address_it_is_given_and_names_no_project() {
+    let attach = DebugAttach { host: "127.0.0.1".to_string(), port: 45871 };
     let json = SpringExtension
-        .debug_launch_arguments("java", &debug_launch("com.example.Main"))
+        .debug_attach_arguments("java", &attach)
         .expect("java is this extension's adapter");
     let args: serde_json::Value = serde_json::from_str(&json).unwrap();
 
-    assert_eq!(args["type"], "java");
-    assert_eq!(args["mainClass"], "com.example.Main");
-    assert_eq!(args["projectName"], "demo-app");
-    assert_eq!(args["cwd"], "/projects/demo-app");
-    assert_eq!(
-        args["classPaths"],
-        serde_json::json!(["/projects/demo-app/target/classes", "/home/.m2/x.jar"])
-    );
-    assert_eq!(args["modulePaths"], serde_json::json!([]));
-    assert_eq!(args["args"], "foo");
-    assert_eq!(args["vmArgs"], "-Xmx128m");
-    assert_eq!(args["env"]["MY_ENV"], "hello");
-    assert_eq!(args["console"], "internalConsole");
-}
-
-#[test]
-fn debug_launch_arguments_are_declined_for_another_adapter() {
-    assert!(SpringExtension.debug_launch_arguments("lldb", &debug_launch("x")).is_none());
+    assert_eq!(args["request"], "attach");
+    assert_eq!(args["hostName"], "127.0.0.1");
+    assert_eq!(args["port"], 45871);
+    assert!(args["projectName"].is_null(), "a wrong name would narrow the source lookup to nothing");
+    assert!(SpringExtension.debug_attach_arguments("lldb", &attach).is_none());
 }
 
 #[test]
@@ -409,27 +377,6 @@ fn project_settings_join_jdtls_own_without_replacing_them() {
         java,
         serde_json::json!({ "configuration": { "runtimes": [], "maven": 2 }, "completion": 1, "import": 3 })
     );
-}
-
-#[test]
-fn a_debug_session_launches_with_the_projects_jdk() {
-    let project = tempfile::tempdir().unwrap();
-    let jdk = tempfile::tempdir().unwrap();
-    let mut launch = debug_launch("com.example.Main");
-    launch.project_root = project.path().to_path_buf();
-    let java_exec = |launch: &DebugLaunch| {
-        let json = SpringExtension.debug_launch_arguments("java", launch).unwrap();
-        serde_json::from_str::<serde_json::Value>(&json).unwrap()["javaExec"].clone()
-    };
-    assert!(java_exec(&launch).is_null(), "java-debug picks one when the project names none");
-
-    std::fs::create_dir(project.path().join(".foxgarden")).unwrap();
-    std::fs::write(
-        project.path().join(fg_extension::PROJECT_CONFIG_FILE),
-        serde_json::json!({ "settings": { "java.jdk": jdk.path() } }).to_string(),
-    )
-    .unwrap();
-    assert_eq!(java_exec(&launch), jdk.path().join("bin").join("java").display().to_string());
 }
 
 #[test]
