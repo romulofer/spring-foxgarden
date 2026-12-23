@@ -233,6 +233,15 @@ fn another_extensions_fix_is_not_answered() {
 }
 
 #[test]
+fn a_fix_that_names_no_file_rewrites_nothing() {
+    let (_dir, mut fixes) = fixes_for(&[("pom.xml", &pom(""))], MAIN, LOMBOK_SOURCE, "lombok");
+    let mut fix = fixes.remove(0);
+    assert!(apply(&fix, &pom("")).is_some());
+    fix.file = None;
+    assert_eq!(apply(&fix, &pom("")), None);
+}
+
+#[test]
 fn a_well_known_annotation_used_without_an_import_is_imported_too() {
     let source = "package com.example;\n\n@Data\npublic class Task {}\n";
     for needle in ["@Data", "Data"] {
@@ -308,7 +317,7 @@ fn a_jakarta_name_is_imported_only_where_spring_boot_uses_that_package() {
 
 #[test]
 fn every_well_known_name_belongs_to_a_known_library_and_is_listed_once() {
-    let all = || [ANNOTATIONS, SHARED_ANNOTATIONS, STATIC_METHODS, TYPES].into_iter().flatten();
+    let all = || [lombok::ANNOTATIONS, ANNOTATIONS, SHARED_ANNOTATIONS, STATIC_METHODS, TYPES].into_iter().flatten();
     let mut names: Vec<&str> = all().map(|path| simple_name(path)).collect();
     for path in all() {
         assert!(library_providing(path).is_some(), "{path}");
@@ -385,9 +394,11 @@ fn a_test_library_declared_by_itself_is_not_missing() {
     let boot = pom(&format!(
         "{BOOT_4_PARENT}  <dependencies>\n    <dependency>\n      <groupId>org.mockito</groupId>\n      <artifactId>mockito-core</artifactId>\n    </dependency>\n  </dependencies>\n"
     ));
-    let source = "class T { void a() { mock(A.class); assertThat(1); } }";
+    let source = "class T { @Mock A a; void a() { mock(A.class); assertThat(1); } }";
     let offered = |needle: &str| dependencies_offered(&[("pom.xml", &boot)], source, needle);
-    assert_eq!((offered("mock"), offered("assertThat")), (0, 1));
+    assert_eq!((offered("mock("), offered("assertThat")), (0, 1));
+    let of_a_type = fixes_for(&[("pom.xml", &boot)], TEST, source, "@Mock").1;
+    assert!(of_a_type.is_empty(), "the language server imports types itself");
 }
 
 /// How many of the fixes `fixes_for` finds change the build file.

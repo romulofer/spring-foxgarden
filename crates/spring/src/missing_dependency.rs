@@ -17,7 +17,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 
 use crate::maven::parse_pom;
-use crate::{JAVA, KOTLIN, annotations, java_release};
+use crate::{JAVA, KOTLIN, annotations, java_release, lombok};
 
 const GRADLE_FILES: [&str; 2] = ["build.gradle", "build.gradle.kts"];
 
@@ -111,33 +111,9 @@ const fn starter(packages: &'static [&'static str], artifact: &'static str, usag
     }
 }
 
-/// Annotations recognized without an import. Spring's own come from
-/// `annotations::candidates`.
+/// Annotations recognized without an import. Lombok's are listed in `lombok`
+/// and Spring's own in `annotations`.
 const ANNOTATIONS: &[&str] = &[
-    "lombok.AllArgsConstructor",
-    "lombok.Builder",
-    "lombok.Cleanup",
-    "lombok.Data",
-    "lombok.EqualsAndHashCode",
-    "lombok.Getter",
-    "lombok.NoArgsConstructor",
-    "lombok.RequiredArgsConstructor",
-    "lombok.Setter",
-    "lombok.Singular",
-    "lombok.SneakyThrows",
-    "lombok.Synchronized",
-    "lombok.ToString",
-    "lombok.With",
-    "lombok.experimental.Accessors",
-    "lombok.experimental.FieldDefaults",
-    "lombok.experimental.FieldNameConstants",
-    "lombok.experimental.SuperBuilder",
-    "lombok.experimental.UtilityClass",
-    "lombok.extern.apachecommons.CommonsLog",
-    "lombok.extern.jackson.Jacksonized",
-    "lombok.extern.java.Log",
-    "lombok.extern.log4j.Log4j2",
-    "lombok.extern.slf4j.Slf4j",
     "jakarta.persistence.Embeddable",
     "jakarta.persistence.Entity",
     "jakarta.persistence.GeneratedValue",
@@ -192,20 +168,17 @@ const ANNOTATIONS: &[&str] = &[
     "org.springframework.test.context.TestPropertySource",
 ];
 
-/// Annotations other libraries have one of the same name of (Spring's
-/// `@Value`, Spring Data's `@Id`): the likeliest one, named in full in the
-/// fix's title. The editor lists an import the server knows of before it.
+/// Annotations other libraries have one of the same name of (Spring Data's
+/// `@Id`): the likeliest one, named in full in the fix's title, as
+/// `lombok::SHARED_ANNOTATIONS` are. The editor lists an import the server
+/// knows of before it.
 const SHARED_ANNOTATIONS: &[&str] = &[
-    LOMBOK_VALUE,
-    "lombok.NonNull",
     "jakarta.persistence.Column",
     "jakarta.persistence.Id",
     "jakarta.persistence.Table",
     "jakarta.persistence.Version",
     "org.springframework.data.jpa.repository.Query",
 ];
-
-const LOMBOK_VALUE: &str = "lombok.Value";
 
 /// Static methods recognized without an import, in Java: Kotlin has its own
 /// `when`, `assertEquals` and Mockito functions. JUnit's and AssertJ's `fail`
@@ -442,10 +415,11 @@ fn static_imports(language_id: &str, file: &Path, source: &str, byte: usize) -> 
 }
 
 /// `text`, the current text of `fix.file`, with the dependency added. `None`
-/// when it already has it, or cannot be edited safely.
+/// when it already has it, or cannot be edited safely. Also for a fix that
+/// names no file, which only imports: `text` is then no build file to touch.
 pub fn apply(fix: &ProjectFix, text: &str) -> Option<String> {
+    let file = fix.file.as_deref()?;
     let library = LIBRARIES.iter().find(|library| library.artifact == fix.id)?;
-    let file = fix.file.as_ref()?;
     let build = Build::around(file, text)?;
     let artifact = build.artifact_to_add(library)?;
     match build.tool {
@@ -484,11 +458,11 @@ fn well_known_name_at(language_id: &str, source: &str, byte: usize) -> Option<St
     // Kotlin's `@field:NotNull`.
     let before = before.strip_suffix(':').map_or(before, |before| before.trim_end_matches(char::is_alphanumeric));
     if source[byte..].starts_with('@') || before.ends_with('@') {
-        let shared = || named(SHARED_ANNOTATIONS).filter(|path| path != LOMBOK_VALUE || is_lombok_value(source, byte));
-        return named(ANNOTATIONS).or_else(shared).or_else(|| {
-            let spring = annotations::candidates(language_id).into_iter().find(|candidate| candidate.name == name)?;
-            Some(spring.qualified_name)
-        });
+        return named(lombok::ANNOTATIONS)
+            .filter(|path| path != lombok::VALUE || lombok::is_value(source, byte))
+            .or_else(|| named(ANNOTATIONS))
+            .or_else(|| named(SHARED_ANNOTATIONS))
+            .or_else(|| annotations::spring_annotation(name).map(str::to_string));
     }
     // Not a member, nor the end of a qualified name.
     if before.trim_end().ends_with('.') {
@@ -506,17 +480,10 @@ fn is_unqualified_call(source: &str, byte: usize) -> bool {
     is_name && source[byte + name.len()..].trim_start().starts_with('(')
 }
 
-/// Whether the `@Value` at `byte` is written like Lombok's, which marks a
-/// class; Spring's always says which value (`@Value("${port}")`).
-fn is_lombok_value(source: &str, byte: usize) -> bool {
-    let after = source[byte..].trim_start_matches('@').trim_start_matches("Value").trim_start();
-    after.strip_prefix('(').is_none_or(|arguments| arguments.trim_start().starts_with("staticConstructor"))
-}
-
 /// How the fix's title names what it imports: in full where the simple name
 /// does not say which one, and a static method with its class.
 fn name_in_title(path: &str) -> &str {
-    if SHARED_ANNOTATIONS.contains(&path) {
+    if SHARED_ANNOTATIONS.contains(&path) || lombok::SHARED_ANNOTATIONS.contains(&path) {
         return path;
     }
     if STATIC_METHODS.contains(&path) { class_and_method(path) } else { simple_name(path) }
@@ -528,7 +495,7 @@ fn class_and_method(path: &str) -> &str {
     &path[class.len() - simple_name(class).len()..]
 }
 
-fn simple_name(path: &str) -> &str {
+pub(crate) fn simple_name(path: &str) -> &str {
     path.rsplit('.').next().unwrap_or(path)
 }
 

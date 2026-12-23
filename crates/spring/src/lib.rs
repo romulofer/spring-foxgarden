@@ -513,6 +513,10 @@ impl Extension for SpringExtension {
         annotations::candidates(language_id)
     }
 
+    fn annotation_meant(&self, language_id: &str, source: &str, at: usize) -> Option<ImportCandidate> {
+        annotations::meant(language_id, source, at)
+    }
+
     fn import_edit(
         &self,
         language_id: &str,
