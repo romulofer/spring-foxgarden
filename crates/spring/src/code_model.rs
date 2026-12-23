@@ -1,6 +1,6 @@
 //! The two JVM languages' answers to the editor's type-model questions
 //! (`fg_extension::Extension::{enclosing_type, supertype, type_members,
-//! receiver_type, types_with_fields}`), assembled from the per-language
+//! receiver_type, member_type, types_with_fields}`), assembled from the per-language
 //! tree walks in `fields`, `methods`, `kotlin_members` and
 //! `identifier_type`.
 //!
@@ -9,7 +9,7 @@
 //! this is the one place that turns that into the editor's own
 //! `TypeMember`.
 
-use fg_extension::{MemberKind, MemberView, ReceiverType, TypeDeclaration, TypeFields, TypeMember};
+use fg_extension::{MemberKind, MemberStep, MemberView, ReceiverType, TypeDeclaration, TypeFields, TypeMember};
 use tree_sitter::Tree;
 
 use crate::fields::{FieldInfo, fields_in_type, java_classes_with_fields};
@@ -25,8 +25,10 @@ use crate::methods::{
     MethodSignature, all_methods_in_type, enclosing_class, inherited_methods, methods_in_type, methods_of_a_value,
     superclass_name,
 };
+use crate::imports::imported_paths;
+use crate::receiver_chain::{Link, chain_before, is_after_new};
 use crate::static_members::{nested_types, static_members};
-use crate::type_names::{JAVA_TYPES, KOTLIN_TYPES, qualifier, starts_with_a_capital, type_path};
+use crate::type_names::{JAVA_TYPES, KOTLIN_TYPES, TypeKinds, starts_with_a_capital, type_path};
 use crate::{JAVA, KOTLIN};
 
 pub fn enclosing_type(language_id: &str, tree: &Tree, source: &str, byte: usize) -> Option<TypeDeclaration> {
@@ -104,46 +106,197 @@ pub fn type_members(language_id: &str, tree: &Tree, source: &str, type_name: &st
         .collect()
 }
 
-/// `this` is the type the cursor sits in or, in a Kotlin extension, the one it
-/// extends; `super` is the type's supertype. Any other word is a variable whose
-/// declared type is looked up (parameter, then local, then field), else, with
-/// a capital, a type's own name. The types written before the word count:
-/// `Outer.this`, `Outer.Nested`, and Kotlin's `this@Outer`.
+/// What is written before a `.` at `byte`, as a type and the members to follow
+/// from it. The type comes from the first word that tells one: `this` is the
+/// type the cursor sits in or, in a Kotlin extension, the one it extends;
+/// `super` is the type's supertype; `Outer.this` and Kotlin's `this@Outer` name
+/// a type around. Any other word is a variable whose declared type is looked up
+/// (parameter, then local, then field), else, with a capital, a type's own
+/// name, else a member `this` inherits. A package before a type is skipped.
+/// `new Foo()`, Kotlin's `Foo()` and a cast in parentheses tell theirs too.
+///
+/// `receiver` alone is looked at when it is not what ends at `byte`.
 pub fn receiver_type(language_id: &str, tree: &Tree, source: &str, byte: usize, receiver: &str) -> Option<ReceiverType> {
-    let types = match language_id {
-        JAVA => &JAVA_TYPES,
-        KOTLIN => &KOTLIN_TYPES,
-        _ => return None,
+    let model = Model::of(language_id, tree, source)?;
+    let links = if source.get(..byte)?.ends_with(receiver) {
+        chain_before(tree, source, byte)?
+    } else {
+        vec![Link { name: receiver, start: byte, arguments: None }]
     };
-    let this_type = || match language_id {
-        JAVA => types.name_of(types.around(tree.root_node().named_descendant_for_byte_range(byte, byte)?)?, source),
-        _ => kotlin_enclosing_class(tree, source, byte),
-    };
-    let start = source.get(..byte).and_then(|before| before.strip_suffix(receiver)).map(str::len);
-    let outer = start.and_then(|start| qualifier(source, start));
-    let is_label = language_id == KOTLIN && start.is_some_and(|start| source[..start].ends_with("this@"));
+    let is_this = |link: &Link| link.arguments.is_none() && matches!(link.name, "this" | "super");
+    if let Some(at) = links.iter().rposition(is_this) {
+        let outer: Vec<&str> = links[..at].iter().map(|link| link.name).filter(|name| starts_with_a_capital(name)).collect();
+        let (type_name, view) = match links[at].name {
+            "this" if !outer.is_empty() => (outer.join("."), MemberView::Inside),
+            "this" => model.this_type(byte)?,
+            _ => (supertype(language_id, tree, source, &model.type_around(byte)?)?, MemberView::Inherited),
+        };
+        return Some(model.receiver(type_name, view, &links[at + 1..]));
+    }
+    let first = links[0];
+    if language_id == KOTLIN && source[..first.start].ends_with("this@") {
+        return Some(model.receiver(first.name.to_string(), MemberView::Inside, &links[1..]));
+    }
+    if first.name.is_empty() {
+        return Some(model.receiver(model.cast_type(first.start)?, MemberView::Outside, &links[1..]));
+    }
 
-    let (type_name, view) = match (receiver, outer) {
-        ("this", Some(outer)) => (outer.to_string(), MemberView::Inside),
-        ("this", None) => match extended_type(language_id, tree, source, byte) {
-            Some(extended) => (extended, MemberView::Outside),
-            None => (this_type()?, MemberView::Inside),
-        },
-        ("super", _) => (supertype(language_id, tree, source, &this_type()?)?, MemberView::Inherited),
-        (label, _) if is_label => (label.to_string(), MemberView::Inside),
-        (nested, Some(outer)) if starts_with_a_capital(nested) => (format!("{outer}.{nested}"), MemberView::Static),
-        (name, _) => match identifier_type(language_id, tree, source, byte, name) {
-            Some(declared) => (declared, MemberView::Outside),
-            None if starts_with_a_capital(name) => (name.to_string(), MemberView::Static),
-            None => return None,
-        },
+    let declared = |link: &Link| identifier_type(language_id, tree, source, byte, link.name).filter(|_| link.arguments.is_none());
+    if let Some(declared) = declared(&first) {
+        let around = model.type_around(byte).unwrap_or_default();
+        let declared = model.nearest_type(&around, &declared);
+        return Some(model.receiver(declared, MemberView::Outside, &links[1..]));
+    }
+    let is_type = |link: &Link| starts_with_a_capital(link.name);
+    // `com.example.` before a type.
+    let package = links.iter().position(is_type).filter(|types| links[..*types].iter().all(|link| link.arguments.is_none()));
+    let links = &links[package.unwrap_or(0)..];
+    // What is created: `Foo()` of `new Outer.Foo().bar()`.
+    let created = match language_id {
+        JAVA => links.iter().position(|link| link.arguments.is_some()).filter(|_| is_after_new(source, first.start)),
+        _ => links.iter().position(|link| !is_type(link) || link.arguments.is_some()).filter(|at| is_type(&links[*at])),
     };
-    Some(ReceiverType {
-        in_this_file: types.find(tree, source, &type_name).is_some(),
-        source_name: type_name.split('.').next().unwrap_or_default().to_string(),
-        type_name,
-        view,
-    })
+    if let Some(at) = created {
+        let path: Vec<&str> = links[..=at].iter().map(|link| link.name).collect();
+        return Some(model.receiver(path.join("."), MemberView::Outside, &links[at + 1..]));
+    }
+    if is_type(&links[0]) && links[0].arguments.is_none() {
+        return Some(model.receiver(links[0].name.to_string(), MemberView::Static, &links[1..]));
+    }
+    let (type_name, view) = model.this_type(byte)?;
+    Some(model.receiver(type_name, view, links))
+}
+
+/// The type of the member `step` declared in `type_name`'s own body. Between
+/// overloads the number of arguments decides, and `None` if that leaves types
+/// that differ.
+pub fn member_type(language_id: &str, tree: &Tree, source: &str, type_name: &str, step: &MemberStep) -> Option<ReceiverType> {
+    let model = Model::of(language_id, tree, source)?;
+    let kind = if step.arguments.is_some() { MemberKind::Method } else { MemberKind::Field };
+    let mut members: Vec<TypeMember> = [MemberView::Static, MemberView::Inside]
+        .into_iter()
+        .flat_map(|view| type_members(language_id, tree, source, type_name, view))
+        .filter(|member| member.kind == kind && member.name == step.name)
+        .collect();
+    if members.iter().any(|member| Some(member.params.len()) == step.arguments) {
+        members.retain(|member| Some(member.params.len()) == step.arguments);
+    }
+    if let Some(member) = members.first() {
+        let is_told = !member.type_text.is_empty() && members.iter().all(|other| other.type_text == member.type_text);
+        let written = is_told.then(|| type_path(&member.type_text.replace(['(', ')'], "")))?;
+        return Some(model.receiver(model.nearest_type(type_name, &written), MemberView::Outside, &[]));
+    }
+    let nested = format!("{type_name}.{}", step.name);
+    // Kotlin calls a type to create one.
+    let view = if step.arguments.is_some() { MemberView::Outside } else { MemberView::Static };
+    model.types.find(tree, source, &nested)?;
+    Some(model.receiver(nested, view, &[]))
+}
+
+/// One source and the types its language declares.
+struct Model<'a> {
+    language_id: &'a str,
+    types: &'static TypeKinds,
+    tree: &'a Tree,
+    source: &'a str,
+}
+
+impl<'a> Model<'a> {
+    fn of(language_id: &'a str, tree: &'a Tree, source: &'a str) -> Option<Self> {
+        let types = match language_id {
+            JAVA => &JAVA_TYPES,
+            KOTLIN => &KOTLIN_TYPES,
+            _ => return None,
+        };
+        Some(Self { language_id, types, tree, source })
+    }
+
+    /// The type `byte` sits in.
+    fn type_around(&self, byte: usize) -> Option<String> {
+        match self.language_id {
+            JAVA => {
+                let node = self.tree.root_node().named_descendant_for_byte_range(byte, byte)?;
+                self.types.name_of(self.types.around(node)?, self.source)
+            }
+            _ => kotlin_enclosing_class(self.tree, self.source, byte),
+        }
+    }
+
+    /// What `this` is at `byte`.
+    fn this_type(&self, byte: usize) -> Option<(String, MemberView)> {
+        match extended_type(self.language_id, self.tree, self.source, byte) {
+            Some(extended) => Some((extended, MemberView::Outside)),
+            None => Some((self.type_around(byte)?, MemberView::Inside)),
+        }
+    }
+
+    /// The type of `((Foo) bar)` or `(bar as Foo)`, whose `(` is at `start`.
+    fn cast_type(&self, start: usize) -> Option<String> {
+        let mut node = self.tree.root_node().descendant_for_byte_range(start, start + 1)?.parent()?;
+        while node.kind() == "parenthesized_expression" {
+            node = node.named_child(0)?;
+        }
+        let written = match node.kind() {
+            "cast_expression" => node.child_by_field_name("type")?,
+            "as_expression" => node.named_child(1)?,
+            _ => return None,
+        };
+        Some(type_path(&self.source[written.byte_range()]))
+    }
+
+    /// `written` in the body of `type_name`: a type declared there or in one
+    /// around it, else just what it says.
+    fn nearest_type(&self, type_name: &str, written: &str) -> String {
+        let mut outer = Some(type_name);
+        while let Some(path) = outer {
+            let nested = format!("{path}.{written}");
+            if self.types.find(self.tree, self.source, &nested).is_some() {
+                return nested;
+            }
+            outer = path.rsplit_once('.').map(|(outer, _)| outer);
+        }
+        written.to_string()
+    }
+
+    fn receiver(&self, type_name: String, view: MemberView, links: &[Link]) -> ReceiverType {
+        let mut steps: Vec<MemberStep> = links.iter().map(member_step).collect();
+        let found = self.types.find(self.tree, self.source, &type_name);
+        let in_this_file = found.is_some();
+        let whole_name = found.and_then(|node| self.types.name_of(node, self.source));
+        let mut type_name = whole_name.unwrap_or_else(|| self.imported(&type_name));
+        // A constant can be imported by its own name as well as a type.
+        if view == MemberView::Static
+            && !in_this_file
+            && let Some((first, rest)) = type_name.split_once('.')
+        {
+            let rest = rest.split('.').map(|name| MemberStep { name: name.to_string(), arguments: None });
+            steps.splice(0..0, rest.collect::<Vec<_>>());
+            type_name = first.to_string();
+        }
+        ReceiverType {
+            source_name: type_name.split('.').next().unwrap_or_default().to_string(),
+            type_name,
+            view,
+            in_this_file,
+            steps,
+        }
+    }
+
+    /// `type_name` with the types its first one is imported through:
+    /// `Foo.Builder` for `Builder` after `import com.example.Foo.Builder`.
+    fn imported(&self, type_name: &str) -> String {
+        let (first, rest) = type_name.split_at(type_name.find('.').unwrap_or(type_name.len()));
+        let paths = imported_paths(self.tree, self.source, self.language_id);
+        let import = paths.iter().find(|path| path.rsplit('.').next() == Some(first));
+        import.map_or_else(|| type_name.to_string(), |path| type_path(path) + rest)
+    }
+}
+
+fn member_step(link: &Link) -> MemberStep {
+    MemberStep {
+        name: link.name.to_string(),
+        arguments: link.arguments,
+    }
 }
 
 /// The type the Kotlin extension function or property around `byte` extends.

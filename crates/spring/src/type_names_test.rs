@@ -15,26 +15,9 @@ fn a_type_path_keeps_the_types_a_nested_one_sits_in() {
         ("com.example.Foo.Builder<String>", "Foo.Builder"),
         ("java.util.List<a.B.C>", "List"),
         ("Foo.Bar?", "Foo.Bar"),
+        ("Foo<String>[]", "Foo<String>[]"),
     ] {
         assert_eq!(type_path(written), path, "{written}");
-    }
-}
-
-#[test]
-fn a_qualifier_is_the_types_before_a_name() {
-    for (before, expected) in [
-        ("return Foo.", Some("Foo")),
-        ("(A.B.", Some("A.B")),
-        ("com.example.Foo.", Some("Foo")),
-        ("order.", None),
-        ("Foo.order.", None),
-        ("Foo().", None),
-        ("Foo ", None),
-        (".", None),
-        ("", None),
-        ("é.Éa.", Some("Éa")),
-    ] {
-        assert_eq!(qualifier(before, before.len()), expected, "{before:?}");
     }
 }
 

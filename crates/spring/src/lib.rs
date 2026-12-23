@@ -29,7 +29,7 @@ use std::process::Command;
 use fg_extension::{
     AnalyzerFinding, Capability, CommentTokens, AnalyzerRun, BuildProblem, BuildTask, BuildToolHandle, CodeGeneration, CommandSpec, ConfigProperty, Contributions, CoverageReport,
     ArchiveKind, CompanionFile, Extension, ExtensionManifest, FileIcon, LatestVersionSource, ServerInstall, GrammarContribution, GrammarSource, DocStub, HttpRoute, ImportCandidate, ImportEdit, Snippet, InstalledRuntime, LanguageContribution,
-    DebugAdapterContribution, DebugAttach, DebugTarget, HostRuntime, LanguageId, LanguageServerContribution, MemberView, NodeKinds, ProjectRelease, ReceiverType, ResolvedServerStart,
+    DebugAdapterContribution, DebugAttach, DebugTarget, HostRuntime, LanguageId, LanguageServerContribution, MemberStep, MemberView, NodeKinds, ProjectRelease, ReceiverType, ResolvedServerStart,
     RunSpec, RunTarget, ScaffoldSpec, ServerStartContext, TestCase, TestFailureLocation, TypeDeclaration, TypeFields,
     ProjectFix, TypeMember, VirtualDocuments, CURRENT_SCHEMA_VERSION, ProfileRequest,
 };
@@ -65,6 +65,7 @@ mod type_names;
 mod unchecked;
 pub mod run;
 mod profiler;
+mod receiver_chain;
 pub mod test_entry;
 pub mod test_report;
 mod xml;
@@ -442,6 +443,17 @@ impl Extension for SpringExtension {
         receiver: &str,
     ) -> Option<ReceiverType> {
         code_model::receiver_type(language_id, tree, source, byte, receiver)
+    }
+
+    fn member_type(
+        &self,
+        language_id: &str,
+        tree: &tree_sitter::Tree,
+        source: &str,
+        type_name: &str,
+        step: &MemberStep,
+    ) -> Option<ReceiverType> {
+        code_model::member_type(language_id, tree, source, type_name, step)
     }
 
     fn debug_variable_path(

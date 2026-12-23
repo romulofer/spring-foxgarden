@@ -120,7 +120,11 @@ pub(crate) fn declared_name(declaration: Node, source: &str) -> Option<String> {
 
 /// A written type without its type arguments, package and `?`: `Foo.Builder`
 /// of `com.example.Foo.Builder<String>`. A part with a capital is a type.
+/// An array is none, so it stays as written.
 pub(crate) fn type_path(written: &str) -> String {
+    if written.trim_end().ends_with(']') {
+        return written.to_string();
+    }
     let no_generics = written.split('<').next().unwrap_or(written);
     let mut parts: Vec<&str> = no_generics.trim().trim_end_matches('?').split('.').map(str::trim).collect();
     let last = parts.pop().unwrap_or_default();
@@ -128,16 +132,6 @@ pub(crate) fn type_path(written: &str) -> String {
     parts.drain(..types);
     parts.push(last);
     parts.join(".")
-}
-
-/// The types written before `start`, as in `Foo.` before `Builder`: `Foo`.
-pub(crate) fn qualifier(source: &str, start: usize) -> Option<&str> {
-    let before = source[..start].strip_suffix('.')?;
-    let is_part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.');
-    let written = &before[before.trim_end_matches(is_part).len()..];
-    let types = written.rsplit('.').take_while(|part| starts_with_a_capital(part));
-    let len = types.map(|part| part.len() + 1).sum::<usize>().checked_sub(1)?;
-    Some(&written[written.len() - len..])
 }
 
 pub(crate) fn starts_with_a_capital(name: &str) -> bool {

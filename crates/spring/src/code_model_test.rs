@@ -1,4 +1,5 @@
 use super::*;
+use crate::receiver_chain::is_identifier_char;
 
 fn parse(language: tree_sitter::Language, source: &str) -> Tree {
     let mut parser = tree_sitter::Parser::new();
@@ -71,7 +72,10 @@ fn java_receivers_resolve_this_super_and_variables() {
     let param = receiver_type(JAVA, &tree, source, byte, "baz").unwrap();
     assert_eq!(param.type_name, "Baz");
 
-    assert_eq!(receiver_type(JAVA, &tree, source, byte, "nowhere"), None);
+    // No variable, so a member `Foo` may inherit.
+    let unknown = receiver_type(JAVA, &tree, source, byte, "nowhere").unwrap();
+    assert_eq!((unknown.type_name.as_str(), unknown.steps.len()), ("Foo", 1));
+    assert_eq!(member_type(JAVA, &tree, source, "Foo", &unknown.steps[0]), None);
 }
 
 #[test]
@@ -214,7 +218,9 @@ fn a_kotlin_variable_is_looked_up_from_the_inside_out() {
     let source = "class Foo(val repo: Repo, val own: Outer) {\n    fun run(param: Param) {\n        val o = object : Base {\n            val own: Inner = x\n            fun on(event: Event) { inside }\n        }\n    }\n    companion object {\n        val shared: Shared = x\n        fun create() { companion }\n    }\n}\n";
     let tree = kotlin(source);
     let type_at = |needle: &str, name: &str| {
-        receiver_type(KOTLIN, &tree, source, source.rfind(needle).unwrap(), name).map(|r| r.type_name)
+        let found = receiver_type(KOTLIN, &tree, source, source.rfind(needle).unwrap(), name)?;
+        // One with steps left was not found as a variable.
+        found.steps.is_empty().then_some(found.type_name)
     };
     for (name, expected) in [("event", "Event"), ("own", "Inner"), ("param", "Param"), ("repo", "Repo")] {
         assert_eq!(type_at("inside", name).as_deref(), Some(expected), "{name}");
@@ -303,7 +309,7 @@ fn this_in_a_java_enum_is_the_enum_or_the_constant() {
     assert_eq!(java_this_members(source, "whole"), ["hex", "show"]);
     assert_eq!(java_this_members(source, "constant"), ["only"]);
     assert_eq!(java_super(source, "whole").as_deref(), Some("Named"));
-    assert_eq!(java_super(source, "constant").as_deref(), Some("Color"));
+    assert_eq!(java_super(source, "constant").as_deref(), Some("Shop.Color"));
 }
 
 #[test]
@@ -339,7 +345,11 @@ fn this_in_a_java_anonymous_class_is_the_object() {
 fn a_java_variable_is_looked_up_from_the_inside_out() {
     let source = "class Foo {\n    Repo repo; Outer own;\n    void run(Param param) {\n        Local local = null;\n        listen(new Base() {\n            Inner own;\n            void other() { Hidden hidden = null; }\n            void on(Event event) { inside; }\n        });\n    }\n}\n";
     let tree = java(source);
-    let type_of = |name: &str| receiver_type(JAVA, &tree, source, source.find("inside").unwrap(), name).map(|r| r.type_name);
+    let type_of = |name: &str| {
+        let found = receiver_type(JAVA, &tree, source, source.find("inside").unwrap(), name)?;
+        // One with steps left was not found as a variable.
+        found.steps.is_empty().then_some(found.type_name)
+    };
     for (name, expected) in [("event", "Event"), ("own", "Inner"), ("param", "Param"), ("local", "Local"), ("repo", "Repo")] {
         assert_eq!(type_of(name).as_deref(), Some(expected), "{name}");
     }
@@ -366,14 +376,27 @@ fn java_variables_of_every_kind_of_scope_resolve() {
     }
 }
 
-/// What `written`, up to its last `.`, resolves to: the type, the name its
-/// file goes by, the view, and whether it is in this file.
+/// What `written`, up to its last `.`, resolves to in this file, its members
+/// followed: the type, the name its file goes by, the view, and whether it is
+/// in this file. The members that are not in it stay on the type's name.
 fn qualified(language_id: &str, source: &str, written: &str) -> Option<(String, String, MemberView, bool)> {
     let tree = if language_id == JAVA { java(source) } else { kotlin(source) };
     let byte = source.find(written).unwrap() + written.len() - 1;
-    let receiver = written[..written.len() - 1].rsplit(['.', '@']).next().unwrap();
-    let found = receiver_type(language_id, &tree, source, byte, receiver)?;
+    let receiver = written[..written.len() - 1].rsplit(|c: char| !is_identifier_char(c)).next().unwrap();
+    let mut found = receiver_type(language_id, &tree, source, byte, receiver)?;
+    for step in std::mem::take(&mut found.steps) {
+        if found.in_this_file {
+            found = member_type(language_id, &tree, source, &found.type_name, &step)?;
+        } else {
+            found.type_name = format!("{}.{}", found.type_name, step.name);
+        }
+    }
     Some((found.type_name, found.source_name, found.view, found.in_this_file))
+}
+
+/// The name of the type `written` resolves to.
+fn followed(language_id: &str, source: &str, written: &str) -> Option<String> {
+    qualified(language_id, source, written).map(|(name, ..)| name)
 }
 
 #[test]
@@ -444,4 +467,83 @@ fn a_kotlin_enum_entry_extends_its_enum() {
     let source = "enum class Color {\n    RED {\n        fun only() { inside }\n    };\n\n    fun show() {}\n}\n";
     let expected = ("Color".to_string(), MemberView::Inherited, true);
     assert_eq!(kotlin_receiver(source, "inside", "super"), Some(expected));
+}
+
+const JAVA_CHAINS: &str = "import static com.example.Paint.MATTE;\nimport com.example.Crate.Lid;\nclass Shop {\n    enum Color { RED; Shade shade; }\n    static class Shade { Shop owner() { return null; } Shade[] all; }\n    Color color;\n    Lid lid;\n    Shade find(int id) { return null; }\n    Color find(int id, String name) { return null; }\n    Shade mix(int a) { return null; }\n    Color mix(String a) { return null; }\n    class Item {\n        Shop shop;\n        void run(Object any) {\n            RUN\n        }\n    }\n}\n";
+
+#[test]
+fn a_java_receiver_is_followed_through_its_members() {
+    for (written, expected) in [
+        ("shop.color.", Some("Shop.Color")),
+        ("this.shop.color.shade.", Some("Shop.Shade")),
+        ("Color.RED.", Some("Shop.Color")),
+        ("Shop.Color.RED.shade.owner().", Some("Shop")),
+        ("Shop.this.color.", Some("Shop.Color")),
+        ("shop.find(1).", Some("Shop.Shade")),
+        ("shop.find(1, \"a\").", Some("Shop.Color")),
+        ("shop.find().", None),
+        ("shop.mix(1).", None),
+        ("shop.color().", None),
+        // No file is called that.
+        ("shop.color.shade.all.", Some("Shade[]")),
+        ("shop.nothing.", None),
+        ("new Shop().color.", Some("Shop.Color")),
+        ("new com.example.Shop.Shade().owner().", Some("Shop")),
+        ("((Shop) any).color.", Some("Shop.Color")),
+        ("(any).", None),
+    ] {
+        let source = JAVA_CHAINS.replace("RUN", &format!("{written}x;"));
+        assert_eq!(followed(JAVA, &source, written).as_deref(), expected, "{written}");
+    }
+}
+
+/// The types are in other files, so the steps are left to whoever reads those.
+#[test]
+fn what_is_imported_by_its_own_name_is_looked_for_in_the_outer_types_file() {
+    let source = JAVA_CHAINS.replace("RUN", "shop.lid.x; Lid.OPEN.x; MATTE.x;");
+    let (name, file, view, here) = qualified(JAVA, &source, "shop.lid.").unwrap();
+    assert_eq!((name.as_str(), file.as_str(), view, here), ("Crate.Lid", "Crate", MemberView::Outside, false));
+    assert_eq!(followed(JAVA, &source, "Lid.OPEN.").as_deref(), Some("Crate.Lid.OPEN"));
+    assert_eq!(followed(JAVA, &source, "MATTE.").as_deref(), Some("Paint.MATTE"));
+}
+
+#[test]
+fn a_kotlin_receiver_is_followed_through_its_members() {
+    let source = "class Shop(val color: Color?) {\n    enum class Color {\n        RED;\n        val shade = Shade()\n    }\n    class Shade {\n        fun owner(): Shop = TODO()\n    }\n    object Main {\n        val shop = Shop(null)\n    }\n    val unknown = compute()\n    fun find(id: Int): Shade? = null\n    companion object { val first = Shade() }\n}\nclass Item(val shop: Shop) {\n    fun run(any: Any) {\n        RUN\n    }\n}\n";
+    for (written, expected) in [
+        ("shop.color?.", Some("Shop.Color")),
+        ("shop.color!!.shade.", Some("Shop.Shade")),
+        ("Shop.Color.RED.", Some("Shop.Color")),
+        ("Shop.Main.shop.", Some("Shop")),
+        ("Shop.first.owner().", Some("Shop")),
+        ("this.shop.find(1)?.", Some("Shop.Shade")),
+        ("this@Item.shop.", Some("Shop")),
+        ("Shop(null).color.", Some("Shop.Color")),
+        ("Shop.Shade().", Some("Shop.Shade")),
+        ("(any as Shop).color.", Some("Shop.Color")),
+        ("shop.unknown.", None),
+        ("run(1).", Some("Unit")),
+    ] {
+        let source = source.replace("RUN", &format!("{written}x"));
+        assert_eq!(followed(KOTLIN, &source, written).as_deref(), expected, "{written}");
+    }
+}
+
+/// Each type's own `Builder`, not the first one of the file.
+#[test]
+fn a_members_type_is_the_one_nearest_to_it() {
+    let source = "class Order {\n    static class Builder { }\n    static class Line {\n        static class Builder { }\n        static Builder start() { return null; }\n    }\n    static Builder start() { return null; }\n    void run() { Order.start().x; Line.start().x; }\n}\n";
+    assert_eq!(followed(JAVA, source, "Order.start().").as_deref(), Some("Order.Builder"));
+    assert_eq!(followed(JAVA, source, "Line.start().").as_deref(), Some("Order.Line.Builder"));
+}
+
+/// It may be one a supertype hands down.
+#[test]
+fn a_name_the_file_does_not_declare_is_a_member_of_this() {
+    let source = "class Shop extends Base {\n    void run() { stock.count().x; }\n}\n";
+    let tree = java(source);
+    let found = receiver_type(JAVA, &tree, source, source.find(".x").unwrap(), "").unwrap();
+    assert_eq!((found.type_name.as_str(), found.view), ("Shop", MemberView::Inside));
+    let steps: Vec<_> = found.steps.iter().map(|step| (step.name.as_str(), step.arguments)).collect();
+    assert_eq!(steps, [("stock", None), ("count", Some(0))]);
 }

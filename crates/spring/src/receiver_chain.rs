@@ -1,0 +1,163 @@
+//! What is written before a `.`, link by link: `foo`, `bar` and `baz(1)` of
+//! `foo.bar.baz(1).`.
+//!
+//! Read backwards from the text rather than off the tree: a `.` still being
+//! typed often leaves the tree around it broken. The tree only tells which
+//! characters are in a comment or a string.
+
+use tree_sitter::{Node, Tree};
+
+/// One link of a chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Link<'a> {
+    /// Empty for an expression in parentheses.
+    pub name: &'a str,
+    pub start: usize,
+    /// How many arguments follow the name; `None` when it is not called.
+    pub arguments: Option<usize>,
+}
+
+/// The links of the chain that ends at `end`, first to last. `None` when one
+/// of them is something else, such as a literal or `items[0]`.
+pub(crate) fn chain_before<'a>(tree: &Tree, source: &'a str, end: usize) -> Option<Vec<Link<'a>>> {
+    let text = Text { tree, source };
+    let mut links = vec![text.link(end)?];
+    while let Some(dot) = text.dot_before(links[links.len() - 1].start) {
+        links.push(text.link(dot)?);
+    }
+    links.reverse();
+    Some(links)
+}
+
+/// Whether the word `new` comes right before `start`.
+pub(crate) fn is_after_new(source: &str, start: usize) -> bool {
+    let before = source[..start].trim_end();
+    before.len() < start
+        && before
+            .strip_suffix("new")
+            .is_some_and(|before| !before.ends_with(is_identifier_char))
+}
+
+pub(crate) fn is_identifier_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$')
+}
+
+struct Text<'t, 'a> {
+    tree: &'t Tree,
+    source: &'a str,
+}
+
+impl<'a> Text<'_, 'a> {
+    /// The link that ends at `end`, blanks and Kotlin's `?` or `!!` aside.
+    fn link(&self, end: usize) -> Option<Link<'a>> {
+        let end = self.skip_blanks(end);
+        let written = self.source[..end].trim_end_matches(['?', '!']);
+        let (name_end, arguments) = match self.open_parenthesis(written.len()) {
+            Some((open, count)) => (before_type_arguments(&self.source[..open]), Some(count)),
+            None => (written.len(), None),
+        };
+        let start = self.source[..name_end].trim_end_matches(is_identifier_char).len();
+        let name = &self.source[start..name_end];
+        let is_name = !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit());
+        // The start of a string or a comment's last word is not a name.
+        let is_code = self.text_node_at(start).is_none();
+        let is_group = name.is_empty() && arguments.is_some();
+        ((is_name || is_group) && is_code).then_some(Link { name, start, arguments })
+    }
+
+    /// Where the `.` that joins the link at `start` to one before it is.
+    fn dot_before(&self, start: usize) -> Option<usize> {
+        let before = self.source[..self.skip_blanks(start)].strip_suffix('.')?;
+        // `1..count` is a range.
+        (!before.ends_with('.')).then_some(before.len())
+    }
+
+    /// `end` moved before the blanks and comments that end there.
+    fn skip_blanks(&self, end: usize) -> usize {
+        let mut end = end;
+        loop {
+            end = self.source[..end].trim_end().len();
+            match self.node_before(end) {
+                Some(node) if is_comment(node.kind()) && node.start_byte() < end => end = node.start_byte(),
+                _ => return end,
+            }
+        }
+    }
+
+    /// The `(` of the arguments that end at `end`, and how many there are.
+    fn open_parenthesis(&self, end: usize) -> Option<(usize, usize)> {
+        if !self.source[..end].ends_with(')') || self.text_node_at(end - 1).is_some() {
+            return None;
+        }
+        let (mut depth, mut commas, mut at) = (0usize, 0, end);
+        while let Some(c) = self.source[..at].chars().next_back() {
+            let start = at - c.len_utf8();
+            if matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',')
+                && let Some(text) = self.text_node_at(start)
+            {
+                at = text.start_byte();
+                continue;
+            }
+            match c {
+                ')' | ']' | '}' => depth += 1,
+                '(' | '[' | '{' => depth -= 1,
+                ',' if depth == 1 => commas += 1,
+                _ => {}
+            }
+            if depth == 0 {
+                let is_empty = self.source[start + 1..end - 1].trim().is_empty();
+                return (c == '(').then_some((start, if is_empty { 0 } else { commas + 1 }));
+            }
+            at = start;
+        }
+        None
+    }
+
+    /// The whole string or comment the character at `byte` is in.
+    fn text_node_at(&self, byte: usize) -> Option<Node<'_>> {
+        let mut node = self.tree.root_node().descendant_for_byte_range(byte, byte + 1)?;
+        if !is_text_node(node.kind()) {
+            return None;
+        }
+        while let Some(parent) = node.parent().filter(|parent| is_text_node(parent.kind())) {
+            node = parent;
+        }
+        Some(node)
+    }
+
+    fn node_before(&self, end: usize) -> Option<Node<'_>> {
+        let start = end - self.source[..end].chars().next_back()?.len_utf8();
+        self.tree.root_node().descendant_for_byte_range(start, end)
+    }
+}
+
+fn is_comment(kind: &str) -> bool {
+    kind.contains("comment")
+}
+
+fn is_text_node(kind: &str) -> bool {
+    is_comment(kind) || kind.contains("string") || kind.contains("character") || kind.contains("escape")
+}
+
+/// The end of the name before a call's type arguments: of `Box` in
+/// `new Box<Foo>(`. The whole of `before` when it has none.
+fn before_type_arguments(before: &str) -> usize {
+    if !before.ends_with('>') || before.ends_with("->") {
+        return before.len();
+    }
+    let mut depth = 0usize;
+    for (start, c) in before.char_indices().rev() {
+        match c {
+            '>' => depth += 1,
+            '<' if depth == 1 => return start,
+            '<' => depth -= 1,
+            c if is_identifier_char(c) || c.is_whitespace() || matches!(c, '.' | ',' | '?' | '&' | '[' | ']' | '*') => {}
+            _ => break,
+        }
+    }
+    before.len()
+}
+
+#[cfg(test)]
+#[path = "receiver_chain_test.rs"]
+mod receiver_chain_test;
