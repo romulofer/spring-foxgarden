@@ -42,6 +42,7 @@ mod code_model;
 mod codegen;
 pub mod config_metadata;
 pub mod coverage;
+mod debug_variables;
 mod fields;
 pub mod gradle;
 pub mod http_routes;
@@ -439,6 +440,17 @@ impl Extension for SpringExtension {
         receiver: &str,
     ) -> Option<ReceiverType> {
         code_model::receiver_type(language_id, tree, source, byte, receiver)
+    }
+
+    fn debug_variable_path(
+        &self,
+        language_id: &str,
+        tree: &tree_sitter::Tree,
+        source: &str,
+        byte: usize,
+        paused_byte: usize,
+    ) -> Option<Vec<String>> {
+        debug_variables::debug_variable_path(language_id, tree, source, byte, paused_byte)
     }
 
     fn generates_code(&self, language_id: &str) -> bool {
