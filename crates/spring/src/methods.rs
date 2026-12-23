@@ -87,7 +87,7 @@ pub fn superclass_name(tree: &Tree, source: &str, class_name: &str) -> Option<St
 /// every method is included regardless of modifiers — completion's
 /// `this.`/`super.` case, where code inside the same class can call any of
 /// its own members.
-fn method_signature(node: Node, source: &str, unfiltered: bool) -> Option<MethodSignature> {
+pub(crate) fn method_signature(node: Node, source: &str, unfiltered: bool) -> Option<MethodSignature> {
     if node.kind() != "method_declaration" {
         return None;
     }

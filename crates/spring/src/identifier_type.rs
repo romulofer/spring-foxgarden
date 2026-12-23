@@ -163,9 +163,46 @@ pub(crate) fn enclosing_class_kotlin(node: Node) -> Option<Node> {
     }
 }
 
+/// The nodes whose body is a type without a name to find it by.
+pub(crate) const UNNAMED_TYPES_KOTLIN: &[&str] = &["companion_object", "object_literal", "enum_entry"];
+
+/// The body of a Kotlin type, an `enum class` included.
+pub(crate) fn type_body_kotlin(node: Node) -> Option<Node> {
+    child_by_kind(node, "class_body").or_else(|| child_by_kind(node, "enum_class_body"))
+}
+
+/// The type `declaration` extends, when it is an extension function or
+/// property (`fun Foo.bar()`).
+pub(crate) fn receiver_type_node(declaration: Node) -> Option<Node> {
+    if !matches!(declaration.kind(), "function_declaration" | "anonymous_function" | "property_declaration") {
+        return None;
+    }
+    let mut cursor = declaration.walk();
+    // Past the name or the parameters, a type is the one returned.
+    declaration
+        .named_children(&mut cursor)
+        .take_while(|c| !matches!(c.kind(), "identifier" | "variable_declaration" | "function_value_parameters"))
+        .find(|c| matches!(c.kind(), "user_type" | "nullable_type" | "parenthesized_type"))
+}
+
+/// The type the extension around `node` extends, which is what `this` is
+/// there, unless a type is nearer.
+pub(crate) fn extension_receiver_kotlin(node: Node) -> Option<Node> {
+    let this_type = this_type_kotlin(node);
+    let mut node = node;
+    while this_type != Some(node) {
+        if let Some(receiver) = receiver_type_node(node) {
+            return Some(receiver);
+        }
+        node = node.parent()?;
+    }
+    None
+}
+
 /// What `this` means at `node`: the class or named `object` around it, or the
-/// `companion object` or object expression whose body it is in. (The arguments
-/// of `object : Base(this)` are still the outer type's.)
+/// `companion object`, object expression or enum entry whose body it is in.
+/// (The arguments of `object : Base(this)` are still the outer type's.) An
+/// extension's receiver comes before it: `extension_receiver_kotlin`.
 pub(crate) fn this_type_kotlin(node: Node) -> Option<Node> {
     let mut node = node;
     loop {
@@ -173,7 +210,7 @@ pub(crate) fn this_type_kotlin(node: Node) -> Option<Node> {
             return Some(node);
         }
         let parent = node.parent()?;
-        if node.kind() == "class_body" && matches!(parent.kind(), "companion_object" | "object_literal") {
+        if node.kind() == "class_body" && UNNAMED_TYPES_KOTLIN.contains(&parent.kind()) {
             return Some(parent);
         }
         node = parent;
@@ -335,7 +372,7 @@ fn type_in_scope_kotlin(scope: Node, source: &str, cursor_byte: usize, name: &st
             .or_else(|| local_property_type(scope, source, name, cursor_byte)),
         "class_declaration" | "object_declaration" | "companion_object" | "object_literal" => {
             primary_constructor_class_parameter_type(scope, source, name)
-                .or_else(|| class_body_property_type(child_by_kind(scope, "class_body")?, source, name))
+                .or_else(|| class_body_property_type(type_body_kotlin(scope)?, source, name))
         }
         _ => None,
     }
@@ -357,7 +394,7 @@ pub fn type_of_identifier_kotlin(tree: &Tree, source: &str, cursor_byte: usize, 
         }
         let parent = scope.parent()?;
         let is_type = matches!(scope.kind(), "class_declaration" | "object_declaration" | "companion_object");
-        if is_type && matches!(parent.kind(), "class_body" | "source_file") {
+        if is_type && matches!(parent.kind(), "class_body" | "enum_class_body" | "source_file") {
             return None;
         }
         scope = parent;

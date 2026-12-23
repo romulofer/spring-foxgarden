@@ -14,13 +14,15 @@ use tree_sitter::Tree;
 
 use crate::fields::{FieldInfo, fields_in_type, java_classes_with_fields};
 use crate::identifier_type::{
-    child_by_kind, enclosing_class_kotlin, type_of_identifier_java, type_of_identifier_kotlin,
+    enclosing_class_kotlin, extension_receiver_kotlin, type_body_kotlin, type_of_identifier_java,
+    type_of_identifier_kotlin,
 };
 use crate::kotlin_members::{
-    all_kotlin_functions_in_type, kotlin_enclosing_class, kotlin_functions_in_type, kotlin_properties_in_type,
-    kotlin_superclass_name,
+    all_kotlin_functions_in_type, kotlin_declares_type, kotlin_enclosing_class, kotlin_functions_in_type,
+    kotlin_properties_in_type, kotlin_static_members, kotlin_superclass_name,
 };
-use crate::methods::{MethodSignature, all_methods_in_type, enclosing_class, methods_in_type, superclass_name};
+use crate::methods::{MethodSignature, all_methods_in_type, enclosing_class, methods_in_type, simple_name, superclass_name};
+use crate::static_members::{find_type_node, static_members};
 use crate::{JAVA, KOTLIN};
 
 pub fn enclosing_type(language_id: &str, tree: &Tree, source: &str, byte: usize) -> Option<TypeDeclaration> {
@@ -35,7 +37,7 @@ pub fn enclosing_type(language_id: &str, tree: &Tree, source: &str, byte: usize)
             let name = class_node.child_by_field_name("name")?;
             // A Kotlin class may have no body at all (`class Id(val v: Int)`),
             // and then there is nowhere to put a generated member.
-            let insertion_byte = child_by_kind(class_node, "class_body").map(|body| body.end_byte().saturating_sub(1));
+            let insertion_byte = type_body_kotlin(class_node).map(|body| body.end_byte().saturating_sub(1));
             Some(TypeDeclaration {
                 name: source[name.byte_range()].to_string(),
                 insertion_byte,
@@ -69,6 +71,8 @@ pub fn type_members(language_id: &str, tree: &Tree, source: &str, type_name: &st
             fields_in_type(tree, source, type_name, false, false),
             methods_in_type(tree, source, type_name),
         ),
+        (JAVA, MemberView::Static) => static_members(tree, source, type_name),
+        (KOTLIN, MemberView::Static) => kotlin_static_members(tree, source, type_name),
         (JAVA, MemberView::Overridable) => (Vec::new(), methods_in_type(tree, source, type_name)),
         (KOTLIN, MemberView::Inside) => (
             kotlin_properties_in_type(tree, source, type_name, true),
@@ -87,26 +91,48 @@ pub fn type_members(language_id: &str, tree: &Tree, source: &str, type_name: &st
         .collect()
 }
 
-/// `this` is the type the cursor sits in, `super` the one it extends, and
-/// any other word a variable whose declared type is looked up — parameter,
-/// then local, then field. Outside any type nothing resolves, `this` or
-/// not.
+/// `this` is the type the cursor sits in or, in a Kotlin extension, the one it
+/// extends; `super` is the type's supertype. Any other word is a variable whose
+/// declared type is looked up (parameter, then local, then field), else, with
+/// a capital, a type's own name.
 pub fn receiver_type(language_id: &str, tree: &Tree, source: &str, byte: usize, receiver: &str) -> Option<ReceiverType> {
-    let class_name = match language_id {
-        JAVA => enclosing_class(tree, source, byte)?.0,
-        KOTLIN => kotlin_enclosing_class(tree, source, byte)?,
-        _ => return None,
+    let this_type = || match language_id {
+        JAVA => enclosing_class(tree, source, byte).map(|(name, _)| name),
+        _ => kotlin_enclosing_class(tree, source, byte),
     };
-    let (type_name, view, in_this_file) = match receiver {
-        "this" => (class_name, MemberView::Inside, true),
-        "super" => (supertype(language_id, tree, source, &class_name)?, MemberView::Inside, false),
-        name => (identifier_type(language_id, tree, source, byte, name)?, MemberView::Outside, false),
+    if !matches!(language_id, JAVA | KOTLIN) {
+        return None;
+    }
+    let (type_name, view) = match receiver {
+        "this" => match extended_type(language_id, tree, source, byte) {
+            Some(extended) => (extended, MemberView::Outside),
+            None => (this_type()?, MemberView::Inside),
+        },
+        "super" => (supertype(language_id, tree, source, &this_type()?)?, MemberView::Inside),
+        name => match identifier_type(language_id, tree, source, byte, name) {
+            Some(declared) => (declared, MemberView::Outside),
+            None if name.starts_with(char::is_uppercase) => (name.to_string(), MemberView::Static),
+            None => return None,
+        },
+    };
+    let in_this_file = match language_id {
+        JAVA => find_type_node(tree, source, &type_name).is_some(),
+        _ => kotlin_declares_type(tree, source, &type_name),
     };
     Some(ReceiverType {
         type_name,
         view,
         in_this_file,
     })
+}
+
+/// The type the Kotlin extension function or property around `byte` extends.
+fn extended_type(language_id: &str, tree: &Tree, source: &str, byte: usize) -> Option<String> {
+    if language_id != KOTLIN {
+        return None;
+    }
+    let receiver = extension_receiver_kotlin(tree.root_node().named_descendant_for_byte_range(byte, byte)?)?;
+    Some(simple_name(&source[receiver.byte_range()].replace(['(', ')', '?'], "")))
 }
 
 /// A variable's declared type at `byte`: parameter, then local, then field.

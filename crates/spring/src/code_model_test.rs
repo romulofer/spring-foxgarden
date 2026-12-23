@@ -127,6 +127,81 @@ fn this_in_a_kotlin_object_expression_is_the_object() {
     assert_eq!(super_at("deepest"), None);
 }
 
+#[test]
+fn this_in_a_kotlin_enum_is_the_enum_or_the_entry() {
+    let source = "enum class Color(val hex: Int) {\n    RED(1) {\n        fun only() { entry }\n    },\n    GREEN(2);\n\n    val label = \"\"\n    fun show() { whole }\n}\n";
+    assert_eq!(kotlin_this_members(source, "entry"), ["only"]);
+    assert_eq!(kotlin_this_members(source, "whole"), ["hex", "label", "show"]);
+}
+
+/// The type, view and place `receiver` resolves to where `needle` is.
+fn kotlin_receiver(source: &str, needle: &str, receiver: &str) -> Option<(String, MemberView, bool)> {
+    let tree = kotlin(source);
+    let found = receiver_type(KOTLIN, &tree, source, source.find(needle).unwrap(), receiver)?;
+    Some((found.type_name, found.view, found.in_this_file))
+}
+
+#[test]
+fn this_in_a_kotlin_extension_is_what_it_extends() {
+    for declaration in [
+        "fun Foo.bar(): Int { inside }",
+        "fun <T> Foo<T>.bar() { inside }",
+        "fun a.b.Foo?.bar() { inside }",
+        "fun (Foo).bar() { run { inside } }",
+        "val Foo.bar: Int get() { inside }",
+        "val bar = fun Foo.(): Int { inside }",
+    ] {
+        for (source, in_this_file) in [
+            (declaration.to_string(), false),
+            (format!("class Other {{\n    {declaration}\n}}\nclass Foo\n"), true),
+        ] {
+            let expected = ("Foo".to_string(), MemberView::Outside, in_this_file);
+            assert_eq!(kotlin_receiver(&source, "inside", "this"), Some(expected), "{source}");
+        }
+    }
+}
+
+/// The return type is no receiver, and a type inside the function is nearer.
+#[test]
+fn this_in_other_kotlin_functions_is_not_a_type_they_mention() {
+    let own = |source: &str| kotlin_receiver(source, "inside", "this").map(|(name, view, _)| (name, view));
+    let foo = Some(("Foo".to_string(), MemberView::Inside));
+    assert_eq!(own("class Foo { fun bar(): Bar { inside } }"), foo);
+    assert_eq!(own("class Foo { val f = fun(): Bar { inside } }"), foo);
+    assert_eq!(own("fun Bar.x() { class Foo { fun y() { inside } } }"), foo);
+    assert_eq!(own("fun bar(): Bar { inside }"), None);
+}
+
+#[test]
+fn a_kotlin_type_name_lists_what_it_has_without_a_value() {
+    let source = "class Foo(val id: Int) {\n    fun run() {}\n    companion object {\n        const val MAX = 1\n        private val hidden = 2\n        fun create() = Foo(1)\n    }\n}\nenum class Color {\n    RED, GREEN;\n    fun show() {}\n    companion object {\n        fun any() = RED\n    }\n}\nobject Registry {\n    val size = 0\n    private fun hide() {}\n}\nclass Plain\nfun top(foo: Foo) { inside }\n";
+    let tree = kotlin(source);
+    let listed = |name: &str| {
+        assert_eq!(kotlin_receiver(source, "inside", name), Some((name.to_string(), MemberView::Static, true)));
+        names(&type_members(KOTLIN, &tree, source, name, MemberView::Static)).join(" ")
+    };
+    assert_eq!(listed("Foo"), "MAX create");
+    assert_eq!(listed("Color"), "RED GREEN any");
+    assert_eq!(listed("Registry"), "size");
+    assert_eq!(listed("Plain"), "");
+
+    let foo = Some(("Foo".to_string(), MemberView::Outside, true));
+    assert_eq!(kotlin_receiver(source, "inside", "foo"), foo, "a top-level function's parameter");
+    assert_eq!(kotlin_receiver(source, "inside", "unknown"), None);
+}
+
+#[test]
+fn a_java_type_name_lists_its_static_members() {
+    let source = "class Foo {\n    static int count;\n    int own;\n    void run(Bar Shadow) { inside }\n}\n";
+    let tree = java(source);
+    let byte = source.find("inside").unwrap();
+    let receiver = |name: &str| receiver_type(JAVA, &tree, source, byte, name).map(|r| (r.type_name, r.view, r.in_this_file));
+    assert_eq!(receiver("Foo"), Some(("Foo".to_string(), MemberView::Static, true)));
+    assert_eq!(receiver("Elsewhere"), Some(("Elsewhere".to_string(), MemberView::Static, false)));
+    assert_eq!(receiver("Shadow"), Some(("Bar".to_string(), MemberView::Outside, false)));
+    assert_eq!(names(&type_members(JAVA, &tree, source, "Foo", MemberView::Static)), ["count"]);
+}
+
 /// Outside any class there is an object to be in all the same.
 #[test]
 fn a_kotlin_object_expression_of_a_top_level_function_has_members() {
@@ -205,4 +280,5 @@ fn another_extensions_language_gets_no_answers() {
     assert_eq!(supertype("python", &tree, JAVA_CLASS, "Foo"), None);
     assert!(type_members("python", &tree, JAVA_CLASS, "Foo", MemberView::Inside).is_empty());
     assert_eq!(receiver_type("python", &tree, JAVA_CLASS, 20, "this"), None);
+    assert_eq!(receiver_type("python", &tree, JAVA_CLASS, 20, "Foo"), None);
 }

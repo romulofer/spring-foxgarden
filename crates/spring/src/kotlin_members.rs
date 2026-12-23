@@ -8,7 +8,7 @@ use tree_sitter::{Node, Tree};
 
 use crate::identifier_type::{
     child_by_kind, expression_after_equals, expression_type_kotlin, identifier_and_type_children,
-    property_declaration_type, this_type_kotlin,
+    property_declaration_type, receiver_type_node, this_type_kotlin, type_body_kotlin, UNNAMED_TYPES_KOTLIN,
 };
 use crate::fields::FieldInfo;
 use crate::methods::{MethodSignature, simple_name};
@@ -46,7 +46,7 @@ fn find_class_node<'a>(root: Node<'a>, source: &str, class_name: &str) -> Option
 
 /// The node kind and start of a type named by its place (`object_literal@120`).
 fn unnamed_type(name: &str) -> Option<(&'static str, usize)> {
-    ["companion_object", "object_literal"].into_iter().find_map(|kind| {
+    UNNAMED_TYPES_KOTLIN.iter().copied().find_map(|kind| {
         let start = name.strip_prefix(kind)?.strip_prefix('@')?;
         Some((kind, start.parse().ok()?))
     })
@@ -54,18 +54,55 @@ fn unnamed_type(name: &str) -> Option<(&'static str, usize)> {
 
 /// Name of the class the cursor sits in — callers re-look-up members by
 /// name afterward, mirroring `java_dot_completion_candidates`. A `companion
-/// object` or an object expression has no name to be found by, so it gets its
+/// object`, an object expression or an enum entry has no name to be found by, so it gets its
 /// kind and place, good for this `source` alone.
 pub fn kotlin_enclosing_class(tree: &Tree, source: &str, cursor_byte: usize) -> Option<String> {
     let start = tree
         .root_node()
         .named_descendant_for_byte_range(cursor_byte, cursor_byte)?;
     let class_node = this_type_kotlin(start)?;
-    if matches!(class_node.kind(), "companion_object" | "object_literal") {
+    if UNNAMED_TYPES_KOTLIN.contains(&class_node.kind()) {
         return Some(format!("{}@{}", class_node.kind(), class_node.start_byte()));
     }
     let name = class_node.child_by_field_name("name")?;
     Some(source[name.byte_range()].to_string())
+}
+
+/// Whether `source` declares a class or named `object` called `type_name`.
+pub fn kotlin_declares_type(tree: &Tree, source: &str, type_name: &str) -> bool {
+    find_class_node(tree.root_node(), source, type_name).is_some()
+}
+
+/// What `Foo.` lists: an enum's entries and the members of the companion, or
+/// a named `object`'s own members, `private` ones left out.
+pub fn kotlin_static_members(tree: &Tree, source: &str, type_name: &str) -> (Vec<FieldInfo>, Vec<MethodSignature>) {
+    let (mut fields, mut functions) = (Vec::new(), Vec::new());
+    let class_node = find_class_node(tree.root_node(), source, type_name);
+    let Some((class_node, body)) = class_node.and_then(|node| Some((node, type_body_kotlin(node)?))) else {
+        return (fields, functions);
+    };
+    let mut add_members_of = |body: Node| {
+        fields.extend(kotlin_properties_in_class_body(body, source, false));
+        functions.extend(kotlin_functions_in_class_body(body, source, false));
+    };
+    if class_node.kind() == "object_declaration" {
+        add_members_of(body);
+        return (fields, functions);
+    }
+    let mut cursor = body.walk();
+    let companion = body.named_children(&mut cursor).find(|member| member.kind() == "companion_object");
+    if let Some(companion_body) = companion.and_then(type_body_kotlin) {
+        add_members_of(companion_body);
+    }
+    let mut cursor = body.walk();
+    let entries = body.named_children(&mut cursor).filter(|member| member.kind() == "enum_entry");
+    let entries = entries.filter_map(|entry| child_by_kind(entry, "identifier")).map(|name| FieldInfo {
+        name: source[name.byte_range()].to_string(),
+        java_type: type_name.to_string(),
+        is_final: true,
+    });
+    fields.splice(0..0, entries);
+    (fields, functions)
 }
 
 /// Simple name of the first type `class_name` delegates to (superclass or
@@ -92,7 +129,8 @@ pub fn kotlin_properties_in_class_body(body: Node, source: &str, unfiltered: boo
     let mut out = Vec::new();
     let mut cursor = body.walk();
     for member in body.named_children(&mut cursor) {
-        if member.kind() != "property_declaration" {
+        // An extension declared here is a member of the type it extends.
+        if member.kind() != "property_declaration" || receiver_type_node(member).is_some() {
             continue;
         }
         if !unfiltered && has_private_modifier(member, source) {
@@ -161,7 +199,7 @@ pub fn kotlin_properties_in_type(tree: &Tree, source: &str, type_name: &str, unf
         return Vec::new();
     };
     let mut out = kotlin_constructor_properties(class_node, source, unfiltered);
-    if let Some(body) = child_by_kind(class_node, "class_body") {
+    if let Some(body) = type_body_kotlin(class_node) {
         out.extend(kotlin_properties_in_class_body(body, source, unfiltered));
     }
     out
@@ -255,17 +293,18 @@ fn collect_kotlin_functions(tree: &Tree, source: &str, type_name: &str, unfilter
     let Some(class_node) = find_class_node(tree.root_node(), source, type_name) else {
         return Vec::new();
     };
-    let Some(body) = child_by_kind(class_node, "class_body") else {
+    let Some(body) = type_body_kotlin(class_node) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    kotlin_functions_in_class_body(body, source, unfiltered)
+}
+
+fn kotlin_functions_in_class_body(body: Node, source: &str, unfiltered: bool) -> Vec<MethodSignature> {
     let mut cursor = body.walk();
-    for member in body.named_children(&mut cursor) {
-        if let Some(sig) = kotlin_function_signature(member, source, unfiltered) {
-            out.push(sig);
-        }
-    }
-    out
+    body.named_children(&mut cursor)
+        .filter(|member| receiver_type_node(*member).is_none())
+        .filter_map(|member| kotlin_function_signature(member, source, unfiltered))
+        .collect()
 }
 
 /// Every function in `type_name`'s body, excluding `private` — an

@@ -59,6 +59,7 @@ pub mod scaffold;
 pub mod maven;
 mod methods;
 mod snippets;
+mod static_members;
 mod temp_path;
 mod unchecked;
 pub mod run;

@@ -38,34 +38,36 @@ pub(crate) fn fields_in_class_body(body: Node, source: &str, include_static: boo
     let mut fields = Vec::new();
     let mut body_cursor = body.walk();
     for field_decl in body.children(&mut body_cursor) {
-        if !matches!(field_decl.kind(), "field_declaration" | "constant_declaration") {
-            continue;
-        }
-        let Some(type_node) = field_decl.child_by_field_name("type") else {
-            continue;
-        };
         if has_modifier(field_decl, "static") && !include_static {
             continue;
         }
         if has_modifier(field_decl, "private") && !include_private {
             continue;
         }
-        let is_final = has_modifier(field_decl, "final");
-        let java_type = source[type_node.byte_range()].to_string();
-
-        let mut declarator_cursor = field_decl.walk();
-        for declarator in field_decl.children_by_field_name("declarator", &mut declarator_cursor) {
-            let Some(name_node) = declarator.child_by_field_name("name") else {
-                continue;
-            };
-            fields.push(FieldInfo {
-                name: source[name_node.byte_range()].to_string(),
-                java_type: java_type.clone(),
-                is_final,
-            });
-        }
+        fields.extend(fields_of_declaration(field_decl, source));
     }
     fields
+}
+
+/// The fields `declaration` declares, one per variable. Empty when it is not a
+/// field declaration.
+pub(crate) fn fields_of_declaration(declaration: Node, source: &str) -> Vec<FieldInfo> {
+    if !matches!(declaration.kind(), "field_declaration" | "constant_declaration") {
+        return Vec::new();
+    }
+    let Some(type_node) = declaration.child_by_field_name("type") else {
+        return Vec::new();
+    };
+    let mut cursor = declaration.walk();
+    declaration
+        .children_by_field_name("declarator", &mut cursor)
+        .filter_map(|declarator| declarator.child_by_field_name("name"))
+        .map(|name| FieldInfo {
+            name: source[name.byte_range()].to_string(),
+            java_type: source[type_node.byte_range()].to_string(),
+            is_final: has_modifier(declaration, "final"),
+        })
+        .collect()
 }
 
 /// Whether `declaration`'s own `modifiers` child carries the `keyword`

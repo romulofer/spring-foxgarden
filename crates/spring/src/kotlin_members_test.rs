@@ -222,11 +222,21 @@ fn kotlin_functions_in_type_defaults_to_unit_with_no_explicit_return_type() {
 /// the name; the return type is the one after the parameter list.
 #[test]
 fn an_extension_functions_return_type_is_not_its_receiver() {
-    let source = "class Foo {\n    fun String.shout(): Int = 1\n    fun quiet() /* note */ { }\n}\n";
+    for (source, expected) in [("fun String.shout(): Int = 1\n", "Int"), ("fun quiet() /* note */ { }\n", "Unit")] {
+        let tree = parsed(source);
+        let function = child_by_kind(tree.root_node(), "function_declaration").unwrap();
+        assert_eq!(kotlin_function_signature(function, source, true).unwrap().return_type, expected);
+    }
+}
+
+/// `this.shout()` does not compile in `Foo`: a `String` has it.
+#[test]
+fn an_extension_is_not_a_member_of_the_type_it_is_declared_in() {
+    let source = "class Foo {\n    fun String.shout() {}\n    val String.size: Int get() = 1\n    fun run(): String = \"\"\n    val own: String = \"\"\n}\n";
     let tree = parsed(source);
-    let functions = kotlin_functions_in_type(&tree, source, "Foo");
-    let signatures: Vec<(&str, &str)> = functions.iter().map(|f| (f.name.as_str(), f.return_type.as_str())).collect();
-    assert_eq!(signatures, [("shout", "Int"), ("quiet", "Unit")]);
+    let functions: Vec<_> = all_kotlin_functions_in_type(&tree, source, "Foo").into_iter().map(|f| f.name).collect();
+    let properties: Vec<_> = kotlin_properties_in_type(&tree, source, "Foo", true).into_iter().map(|p| p.name).collect();
+    assert_eq!((functions, properties), (vec!["run".to_string()], vec!["own".to_string()]));
 }
 
 #[test]
