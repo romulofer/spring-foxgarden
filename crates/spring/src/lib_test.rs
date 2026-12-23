@@ -293,6 +293,17 @@ fn java_debug_attaches_to_the_address_it_is_given_and_names_no_project() {
 }
 
 #[test]
+fn a_log_points_text_is_escaped_for_java_debug_and_its_expressions_are_not() {
+    let sent = |message| SpringExtension.debug_log_message("java", message).unwrap();
+
+    assert_eq!(sent(r#"say "{a + "b"}" at 5% in C:\new"#), r#"say \"{a + "b"}\" at 5%% in C:\\new"#);
+    assert_eq!(sent("{a % 2}{b}"), "{a % 2}{b}");
+    // Without an expression it is no format string.
+    assert_eq!(sent(r#"5% "done" {"#), r#"5% \"done\" {"#);
+    assert!(SpringExtension.debug_log_message("lldb", "x").is_none());
+}
+
+#[test]
 fn jdtls_loads_the_projects_lombok_as_a_java_agent() {
     let ctx = fg_extension::ServerStartContext {
         configured_binary: "/opt/jdtls/bin/jdtls".to_string(),

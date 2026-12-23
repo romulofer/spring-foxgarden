@@ -503,6 +503,10 @@ impl Extension for SpringExtension {
         (adapter_id == "java").then(|| java_debug_attach_arguments(attach))
     }
 
+    fn debug_log_message(&self, adapter_id: &str, message: &str) -> Option<String> {
+        (adapter_id == "java").then(|| java_debug_log_message(message))
+    }
+
     fn project_release(&self, project_root: &Path) -> Option<ProjectRelease> {
         java_release::detect(project_root)
     }
@@ -783,6 +787,28 @@ fn jdtls_restart_key(ctx: &ServerStartContext, debug_bundles: &[String]) -> Stri
         java_home = ctx.runtime_home,
         java_release = ctx.runtime_release,
     )
+}
+
+/// `message` with the text around its `{expression}`s escaped: java-debug
+/// pastes it unescaped into a Java string literal, and into a format string
+/// when it has any expression (`String.format("i is %s",(i))`).
+fn java_debug_log_message(message: &str) -> String {
+    let text = |text: &str, formatted: bool| {
+        let text = text.replace('\\', "\\\\").replace('"', "\\\"");
+        if formatted { text.replace('%', "%%") } else { text }
+    };
+    let mut sent = String::new();
+    let mut rest = message;
+    // An expression ends at the first `}`, as in java-debug's own pattern.
+    while let Some((before, expression, after)) = rest.split_once('{').and_then(|(before, inside)| {
+        let (expression, after) = inside.split_once('}')?;
+        Some((before, expression, after))
+    }) {
+        sent += &format!("{}{{{expression}}}", text(before, true));
+        rest = after;
+    }
+    let has_expression = !sent.is_empty();
+    sent + &text(rest, has_expression)
 }
 
 /// The `attach` arguments java-debug takes. No `projectName`: the name jdt.ls
