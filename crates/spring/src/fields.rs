@@ -1,6 +1,9 @@
 use fg_extension::{Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
+use crate::methods::formal_parameter;
+use crate::type_names::JAVA_TYPES;
+
 /// One field found in a class body, with what's needed to generate a
 /// getter/setter for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,8 +39,7 @@ pub struct ClassFields {
 /// as fields too.
 pub(crate) fn fields_in_class_body(body: Node, source: &str, include_static: bool, include_private: bool) -> Vec<FieldInfo> {
     let mut fields = Vec::new();
-    let mut body_cursor = body.walk();
-    for field_decl in body.children(&mut body_cursor) {
+    for field_decl in body_members(body) {
         if has_modifier(field_decl, "static") && !include_static {
             continue;
         }
@@ -116,12 +118,53 @@ fn collect_classes_with_fields(root: Node, source: &str, out: &mut Vec<ClassFiel
     });
 }
 
+/// The declarations directly in a type's `body`, those an enum has after its
+/// constants included.
+pub(crate) fn body_members(body: Node) -> Vec<Node> {
+    let mut cursor = body.walk();
+    let mut members = Vec::new();
+    for member in body.named_children(&mut cursor) {
+        if member.kind() == "enum_body_declarations" {
+            members.extend(member.named_children(&mut member.walk()));
+        } else {
+            members.push(member);
+        }
+    }
+    members
+}
+
+/// The body of a Java type, one without a name included.
+pub(crate) fn type_body_java(type_node: Node) -> Option<Node> {
+    let mut cursor = type_node.walk();
+    type_node
+        .child_by_field_name("body")
+        .or_else(|| type_node.named_children(&mut cursor).find(|child| child.kind() == "class_body"))
+}
+
+/// A record's components, each the private final field it declares. Empty for
+/// any other type.
+pub(crate) fn record_components(type_node: Node, source: &str) -> Vec<FieldInfo> {
+    if type_node.kind() != "record_declaration" {
+        return Vec::new();
+    }
+    let Some(components) = type_node.child_by_field_name("parameters") else {
+        return Vec::new();
+    };
+    let mut cursor = components.walk();
+    components
+        .named_children(&mut cursor)
+        .filter_map(|component| formal_parameter(component, source))
+        .map(|(java_type, name)| FieldInfo { name, java_type, is_final: true })
+        .collect()
+}
+
 /// Every field declared directly in `type_name`'s class body, anywhere in
 /// `tree` — analogous to `methods::methods_in_type` but for fields, and
 /// completion's entry point for "what fields does this
 /// type have," as opposed to `java_classes_with_fields`'s "every class
 /// that has fields" whole-file listing. `include_static` and
 /// `include_private` are threaded straight through to `fields_in_class_body`.
+/// A record's components count as private.
 pub fn fields_in_type(
     tree: &Tree,
     source: &str,
@@ -129,32 +172,17 @@ pub fn fields_in_type(
     include_static: bool,
     include_private: bool,
 ) -> Vec<FieldInfo> {
-    let mut out = Vec::new();
-    collect_fields_in_type(tree.root_node(), source, type_name, include_static, include_private, &mut out);
-    out
-}
-
-fn collect_fields_in_type(
-    root: Node,
-    source: &str,
-    type_name: &str,
-    include_static: bool,
-    include_private: bool,
-    out: &mut Vec<FieldInfo>,
-) {
-    walk_tree(root, |node, _| {
-        if !matches!(node.kind(), "class_declaration" | "interface_declaration")
-            || !node
-                .child_by_field_name("name")
-                .is_some_and(|n| &source[n.byte_range()] == type_name)
-        {
-            return Walk::Descend;
-        }
-        if let Some(body) = node.child_by_field_name("body") {
-            out.extend(fields_in_class_body(body, source, include_static, include_private));
-        }
-        Walk::Skip
-    });
+    let Some(type_node) = JAVA_TYPES.find(tree, source, type_name) else {
+        return Vec::new();
+    };
+    let mut fields = Vec::new();
+    if include_private {
+        fields.extend(record_components(type_node, source));
+    }
+    if let Some(body) = type_body_java(type_node) {
+        fields.extend(fields_in_class_body(body, source, include_static, include_private));
+    }
+    fields
 }
 
 #[cfg(test)]

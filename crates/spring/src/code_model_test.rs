@@ -181,7 +181,7 @@ fn a_kotlin_type_name_lists_what_it_has_without_a_value() {
         names(&type_members(KOTLIN, &tree, source, name, MemberView::Static)).join(" ")
     };
     assert_eq!(listed("Foo"), "MAX create");
-    assert_eq!(listed("Color"), "RED GREEN any");
+    assert_eq!(listed("Color"), "RED GREEN entries any values valueOf");
     assert_eq!(listed("Registry"), "size");
     assert_eq!(listed("Plain"), "");
 
@@ -281,4 +281,142 @@ fn another_extensions_language_gets_no_answers() {
     assert!(type_members("python", &tree, JAVA_CLASS, "Foo", MemberView::Inside).is_empty());
     assert_eq!(receiver_type("python", &tree, JAVA_CLASS, 20, "this"), None);
     assert_eq!(receiver_type("python", &tree, JAVA_CLASS, 20, "Foo"), None);
+}
+
+/// The names `this.` lists where `needle` is in `source`.
+fn java_this_members(source: &str, needle: &str) -> Vec<String> {
+    let tree = java(source);
+    let this = receiver_type(JAVA, &tree, source, source.find(needle).unwrap(), "this").unwrap();
+    assert!(this.in_this_file);
+    let members = type_members(JAVA, &tree, source, &this.type_name, this.view);
+    members.into_iter().map(|m| m.name).collect()
+}
+
+fn java_super(source: &str, needle: &str) -> Option<String> {
+    let tree = java(source);
+    receiver_type(JAVA, &tree, source, source.find(needle).unwrap(), "super").map(|r| r.type_name)
+}
+
+#[test]
+fn this_in_a_java_enum_is_the_enum_or_the_constant() {
+    let source = "class Shop {\n    int stock;\n    enum Color implements Named {\n        RED(1) {\n            void only() { constant; }\n        }, GREEN(2);\n        private final int hex;\n        void show() { whole; }\n    }\n}\n";
+    assert_eq!(java_this_members(source, "whole"), ["hex", "show"]);
+    assert_eq!(java_this_members(source, "constant"), ["only"]);
+    assert_eq!(java_super(source, "whole").as_deref(), Some("Named"));
+    assert_eq!(java_super(source, "constant").as_deref(), Some("Color"));
+}
+
+#[test]
+fn this_in_a_java_record_has_its_components_and_accessors() {
+    let source = "record Point(int x, List<String> tags) implements Shape {\n    static int count;\n    public int x() { return 0; }\n    void show() { inside; }\n}\n";
+    assert_eq!(java_this_members(source, "inside"), ["x", "tags", "count", "tags", "x", "show"]);
+    assert_eq!(java_super(source, "inside").as_deref(), Some("Shape"));
+
+    let tree = java(source);
+    let outside = type_members(JAVA, &tree, source, "Point", MemberView::Outside);
+    assert_eq!(names(&outside), ["tags", "x", "show"], "the components are private");
+    assert!(outside.iter().all(|member| member.kind == MemberKind::Method));
+    assert_eq!(outside[0].type_text, "List<String>");
+}
+
+#[test]
+fn this_in_a_java_interface_is_the_interface() {
+    let source = "class Shop { int stock; interface Base extends Root, Other { int K = 1; default void run() { inside; } } }\n";
+    assert_eq!(java_this_members(source, "inside"), ["K", "run"]);
+    assert_eq!(java_super(source, "inside").as_deref(), Some("Root"));
+}
+
+#[test]
+fn this_in_a_java_anonymous_class_is_the_object() {
+    let source = "class Foo {\n    void run() {\n        listen(new a.Base<String>(argument) {\n            int count;\n            void on() { inside; }\n        });\n    }\n}\n";
+    assert_eq!(java_this_members(source, "inside"), ["count", "on"]);
+    assert_eq!(java_this_members(source, "argument"), ["run"], "the object does not exist yet");
+    assert_eq!(java_super(source, "inside").as_deref(), Some("Base"));
+    assert_eq!(java_super(source, "argument"), None);
+}
+
+#[test]
+fn a_java_variable_is_looked_up_from_the_inside_out() {
+    let source = "class Foo {\n    Repo repo; Outer own;\n    void run(Param param) {\n        Local local = null;\n        listen(new Base() {\n            Inner own;\n            void other() { Hidden hidden = null; }\n            void on(Event event) { inside; }\n        });\n    }\n}\n";
+    let tree = java(source);
+    let type_of = |name: &str| receiver_type(JAVA, &tree, source, source.find("inside").unwrap(), name).map(|r| r.type_name);
+    for (name, expected) in [("event", "Event"), ("own", "Inner"), ("param", "Param"), ("local", "Local"), ("repo", "Repo")] {
+        assert_eq!(type_of(name).as_deref(), Some(expected), "{name}");
+    }
+    assert_eq!(type_of("hidden"), None, "another method's local");
+}
+
+#[test]
+fn java_variables_of_every_kind_of_scope_resolve() {
+    for (source, expected) in [
+        ("record R(Foo it) { R { inside; } }", "Foo"),
+        ("enum E { A; Foo it; void run() { inside; } }", "Foo"),
+        ("enum E { it; void run() { inside; } }", "E"),
+        ("interface I { Foo it = null; default void run() { inside; } }", "Foo"),
+        ("class C { static { Foo it = null; inside; } }", "Foo"),
+        ("class C { Bar it; void run() { for (Foo it : all) { inside; } } }", "Foo"),
+        ("class C { Foo it; void run() { for (Bar it : all) { } inside; } }", "Foo"),
+        ("class C { void run() { var it = new Foo(); inside; } }", "Foo"),
+        ("class C { void run() { var it = new a.Foo.Builder<>(); inside; } }", "Foo.Builder"),
+        ("class C { void run(a.Foo.Builder it) { inside; } }", "Foo.Builder"),
+    ] {
+        let tree = java(source);
+        let found = receiver_type(JAVA, &tree, source, source.find("inside").unwrap(), "it").unwrap();
+        assert_eq!((found.type_name.as_str(), found.view), (expected, MemberView::Outside), "{source}");
+    }
+}
+
+/// What `written`, up to its last `.`, resolves to: the type, the name its
+/// file goes by, the view, and whether it is in this file.
+fn qualified(language_id: &str, source: &str, written: &str) -> Option<(String, String, MemberView, bool)> {
+    let tree = if language_id == JAVA { java(source) } else { kotlin(source) };
+    let byte = source.find(written).unwrap() + written.len() - 1;
+    let receiver = written[..written.len() - 1].rsplit(['.', '@']).next().unwrap();
+    let found = receiver_type(language_id, &tree, source, byte, receiver)?;
+    Some((found.type_name, found.source_name, found.view, found.in_this_file))
+}
+
+#[test]
+fn a_nested_type_is_found_through_the_types_before_it() {
+    let source = "class Shop {\n    int stock;\n    class Item { void run() { Order.Line.x; a.b.Order.Line.Kind.x; Shop.Item.x; Shop.this.x; Shop.item.x; } }\n}\n";
+    let resolved = |written: &str| qualified(JAVA, source, written);
+    let answer = |name: &str, file: &str, view, here| Some((name.to_string(), file.to_string(), view, here));
+    assert_eq!(resolved("Order.Line."), answer("Order.Line", "Order", MemberView::Static, false));
+    assert_eq!(resolved("a.b.Order.Line.Kind."), answer("Order.Line.Kind", "Order", MemberView::Static, false));
+    assert_eq!(resolved("Shop.Item."), answer("Shop.Item", "Shop", MemberView::Static, true));
+    assert_eq!(resolved("Shop.this."), answer("Shop", "Shop", MemberView::Inside, true));
+    assert_eq!(resolved("Shop.item."), None);
+}
+
+#[test]
+fn a_label_after_this_names_the_kotlin_type_around() {
+    let source = "class Shop {\n    val stock = 1\n    inner class Item { fun run() { this@Shop.x; Shop.Item.x } }\n}\n";
+    let shop = ("Shop".to_string(), "Shop".to_string(), MemberView::Inside, true);
+    assert_eq!(qualified(KOTLIN, source, "this@Shop."), Some(shop));
+    let item = ("Shop.Item".to_string(), "Shop".to_string(), MemberView::Static, true);
+    assert_eq!(qualified(KOTLIN, source, "Shop.Item."), Some(item));
+}
+
+/// `Loading` is declared twice, once in each sealed type.
+#[test]
+fn this_in_a_kotlin_nested_type_is_that_very_one() {
+    let source = "sealed class A {\n    object Loading : A() {\n        val first = 1\n    }\n}\nsealed class B {\n    object Loading : B() {\n        val second = 1\n        fun run() { inside }\n    }\n}\n";
+    assert_eq!(kotlin_this_members(source, "inside"), ["second", "run"]);
+}
+
+#[test]
+fn a_type_name_lists_the_types_declared_in_it() {
+    let source = "sealed interface State {\n    object Loading : State\n    class Done(val v: Int) : State\n    interface Part\n    enum class Kind { A }\n    private class Hidden\n    companion object { val first = 1 }\n}\n";
+    let tree = kotlin(source);
+    let members = type_members(KOTLIN, &tree, source, "State", MemberView::Static);
+    assert_eq!(names(&members), ["first", "Loading", "Done", "Part", "Kind"]);
+    let types: Vec<&str> = members.iter().filter(|m| m.kind == MemberKind::Type).map(|m| m.type_text.as_str()).collect();
+    assert_eq!(types, ["object", "class", "interface", "class"]);
+
+    let source = "class Foo { static int n; static class Builder {} }\n";
+    let tree = java(source);
+    let members = type_members(JAVA, &tree, source, "Foo", MemberView::Static);
+    assert_eq!(names(&members), ["n", "Builder"]);
+    assert_eq!((members[1].kind, members[1].type_text.as_str()), (MemberKind::Type, "class"));
+    assert_eq!(names(&type_members(JAVA, &tree, source, "Foo", MemberView::Inside)), ["n"]);
 }

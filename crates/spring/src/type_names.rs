@@ -1,0 +1,149 @@
+//! How this extension names a type to the editor and finds it again: by its
+//! name (`Foo`), by its path when it sits in another (`Foo.Builder`), or, for
+//! one without a name, by its node kind and place (`object_literal@120`),
+//! which is good for the same source alone.
+
+use fg_extension::{Walk, walk_tree};
+use tree_sitter::{Node, Tree};
+
+/// The node kinds that declare a type in one language.
+pub(crate) struct TypeKinds {
+    pub named: &'static [&'static str],
+    /// The nodes whose body is a type without a name.
+    pub unnamed: &'static [&'static str],
+}
+
+pub(crate) const JAVA_TYPES: TypeKinds = TypeKinds {
+    named: &[
+        "class_declaration",
+        "interface_declaration",
+        "enum_declaration",
+        "record_declaration",
+        "annotation_type_declaration",
+    ],
+    unnamed: &["object_creation_expression", "enum_constant"],
+};
+
+pub(crate) const KOTLIN_TYPES: TypeKinds = TypeKinds {
+    named: &["class_declaration", "object_declaration"],
+    unnamed: &["companion_object", "object_literal", "enum_entry"],
+};
+
+impl TypeKinds {
+    fn is_named(&self, node: Node) -> bool {
+        self.named.contains(&node.kind())
+    }
+
+    /// What `this` means at `node`: the named type around it, or the unnamed
+    /// one whose body it is in. (The arguments of `new Base(this) { }` are
+    /// still the outer type's.)
+    pub fn around<'a>(&self, node: Node<'a>) -> Option<Node<'a>> {
+        let mut node = node;
+        loop {
+            if self.is_named(node) {
+                return Some(node);
+            }
+            let parent = node.parent()?;
+            if node.kind() == "class_body" && self.unnamed.contains(&parent.kind()) {
+                return Some(parent);
+            }
+            node = parent;
+        }
+    }
+
+    /// `type_node`'s path of names, or its kind and place when it has none.
+    pub fn name_of(&self, type_node: Node, source: &str) -> Option<String> {
+        if !self.is_named(type_node) {
+            return Some(format!("{}@{}", type_node.kind(), type_node.start_byte()));
+        }
+        let mut names = vec![declared_name(type_node, source)?];
+        let mut node = type_node;
+        while let Some(outer) = self.named_around(node) {
+            names.push(declared_name(outer, source)?);
+            node = outer;
+        }
+        names.reverse();
+        Some(names.join("."))
+    }
+
+    /// The type `name` stands for. A path may leave out its outermost types.
+    pub fn find<'a>(&self, tree: &'a Tree, source: &str, name: &str) -> Option<Node<'a>> {
+        let place = self.place(name);
+        let mut found = None;
+        walk_tree(tree.root_node(), |node, _| {
+            let is_it = match place {
+                Some((_, start)) if node.start_byte() > start || node.end_byte() <= start => return Walk::Skip,
+                Some((kind, start)) => node.kind() == kind && node.start_byte() == start,
+                None => self.is_named(node) && self.is_at_path(node, source, name),
+            };
+            if is_it {
+                found = Some(node);
+                return Walk::Stop;
+            }
+            Walk::Descend
+        });
+        found
+    }
+
+    /// The node kind and start of a type named by its place.
+    fn place(&self, name: &str) -> Option<(&'static str, usize)> {
+        let (kind, start) = name.split_once('@')?;
+        let kind = self.unnamed.iter().copied().find(|unnamed| *unnamed == kind)?;
+        Some((kind, start.parse().ok()?))
+    }
+
+    fn is_at_path(&self, type_node: Node, source: &str, path: &str) -> bool {
+        let mut type_node = Some(type_node);
+        path.rsplit('.').all(|name| {
+            let Some(node) = type_node else {
+                return false;
+            };
+            type_node = self.named_around(node);
+            declared_name(node, source).as_deref() == Some(name)
+        })
+    }
+
+    /// The nearest named type around `node`, itself left out.
+    fn named_around<'a>(&self, node: Node<'a>) -> Option<Node<'a>> {
+        let mut node = node.parent()?;
+        while !self.is_named(node) {
+            node = node.parent()?;
+        }
+        Some(node)
+    }
+}
+
+pub(crate) fn declared_name(declaration: Node, source: &str) -> Option<String> {
+    let name = declaration.child_by_field_name("name")?;
+    Some(source[name.byte_range()].to_string())
+}
+
+/// A written type without its type arguments, package and `?`: `Foo.Builder`
+/// of `com.example.Foo.Builder<String>`. A part with a capital is a type.
+pub(crate) fn type_path(written: &str) -> String {
+    let no_generics = written.split('<').next().unwrap_or(written);
+    let mut parts: Vec<&str> = no_generics.trim().trim_end_matches('?').split('.').map(str::trim).collect();
+    let last = parts.pop().unwrap_or_default();
+    let types = parts.iter().rposition(|part| !starts_with_a_capital(part)).map_or(0, |package| package + 1);
+    parts.drain(..types);
+    parts.push(last);
+    parts.join(".")
+}
+
+/// The types written before `start`, as in `Foo.` before `Builder`: `Foo`.
+pub(crate) fn qualifier(source: &str, start: usize) -> Option<&str> {
+    let before = source[..start].strip_suffix('.')?;
+    let is_part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.');
+    let written = &before[before.trim_end_matches(is_part).len()..];
+    let types = written.rsplit('.').take_while(|part| starts_with_a_capital(part));
+    let len = types.map(|part| part.len() + 1).sum::<usize>().checked_sub(1)?;
+    Some(&written[written.len() - len..])
+}
+
+pub(crate) fn starts_with_a_capital(name: &str) -> bool {
+    name.starts_with(char::is_uppercase)
+}
+
+#[cfg(test)]
+#[path = "type_names_test.rs"]
+mod type_names_test;

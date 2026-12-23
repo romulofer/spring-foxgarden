@@ -63,7 +63,7 @@ fn kotlin_superclass_name_is_none_with_no_delegation_specifiers() {
 fn kotlin_properties_in_class_body_finds_explicit_and_inferred_typed_properties() {
     let source = "class Foo {\n    val x: Int = 0\n    var y = Bar()\n}\n";
     let tree = parsed(source);
-    let class_node = find_class_node(tree.root_node(), source, "Foo").unwrap();
+    let class_node = KOTLIN_TYPES.find(&tree, source, "Foo").unwrap();
     let body = child_by_kind(class_node, "class_body").unwrap();
 
     let mut props = kotlin_properties_in_class_body(body, source, true);
@@ -147,7 +147,7 @@ fn an_object_has_members_of_its_own() {
     let source = "class Foo {\n    object Registry {\n        val size: Int = 0\n        fun clear() {}\n    }\n}\n";
     let tree = parsed(source);
     let cursor = source.find("clear").unwrap();
-    assert_eq!(kotlin_enclosing_class(&tree, source, cursor), Some("Registry".to_string()));
+    assert_eq!(kotlin_enclosing_class(&tree, source, cursor), Some("Foo.Registry".to_string()));
     assert_eq!(kotlin_properties_in_type(&tree, source, "Registry", true).len(), 1);
     assert_eq!(kotlin_functions_in_type(&tree, source, "Registry").len(), 1);
 }

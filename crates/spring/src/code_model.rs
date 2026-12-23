@@ -18,11 +18,12 @@ use crate::identifier_type::{
     type_of_identifier_kotlin,
 };
 use crate::kotlin_members::{
-    all_kotlin_functions_in_type, kotlin_declares_type, kotlin_enclosing_class, kotlin_functions_in_type,
+    all_kotlin_functions_in_type, kotlin_enclosing_class, kotlin_functions_in_type, kotlin_nested_types,
     kotlin_properties_in_type, kotlin_static_members, kotlin_superclass_name,
 };
-use crate::methods::{MethodSignature, all_methods_in_type, enclosing_class, methods_in_type, simple_name, superclass_name};
-use crate::static_members::{find_type_node, static_members};
+use crate::methods::{MethodSignature, all_methods_in_type, enclosing_class, methods_in_type, superclass_name};
+use crate::static_members::{nested_types, static_members};
+use crate::type_names::{JAVA_TYPES, KOTLIN_TYPES, qualifier, starts_with_a_capital, type_path};
 use crate::{JAVA, KOTLIN};
 
 pub fn enclosing_type(language_id: &str, tree: &Tree, source: &str, byte: usize) -> Option<TypeDeclaration> {
@@ -84,45 +85,58 @@ pub fn type_members(language_id: &str, tree: &Tree, source: &str, type_name: &st
         ),
         _ => return Vec::new(),
     };
+    let types = match (language_id, view) {
+        (JAVA, MemberView::Static) => nested_types(tree, source, type_name),
+        (KOTLIN, MemberView::Static) => kotlin_nested_types(tree, source, type_name),
+        _ => Vec::new(),
+    };
     fields
         .into_iter()
         .map(field_member)
         .chain(methods.into_iter().map(method_member))
+        .chain(types.into_iter().map(type_member))
         .collect()
 }
 
 /// `this` is the type the cursor sits in or, in a Kotlin extension, the one it
 /// extends; `super` is the type's supertype. Any other word is a variable whose
 /// declared type is looked up (parameter, then local, then field), else, with
-/// a capital, a type's own name.
+/// a capital, a type's own name. The types written before the word count:
+/// `Outer.this`, `Outer.Nested`, and Kotlin's `this@Outer`.
 pub fn receiver_type(language_id: &str, tree: &Tree, source: &str, byte: usize, receiver: &str) -> Option<ReceiverType> {
+    let types = match language_id {
+        JAVA => &JAVA_TYPES,
+        KOTLIN => &KOTLIN_TYPES,
+        _ => return None,
+    };
     let this_type = || match language_id {
-        JAVA => enclosing_class(tree, source, byte).map(|(name, _)| name),
+        JAVA => types.name_of(types.around(tree.root_node().named_descendant_for_byte_range(byte, byte)?)?, source),
         _ => kotlin_enclosing_class(tree, source, byte),
     };
-    if !matches!(language_id, JAVA | KOTLIN) {
-        return None;
-    }
-    let (type_name, view) = match receiver {
-        "this" => match extended_type(language_id, tree, source, byte) {
+    let start = source.get(..byte).and_then(|before| before.strip_suffix(receiver)).map(str::len);
+    let outer = start.and_then(|start| qualifier(source, start));
+    let is_label = language_id == KOTLIN && start.is_some_and(|start| source[..start].ends_with("this@"));
+
+    let (type_name, view) = match (receiver, outer) {
+        ("this", Some(outer)) => (outer.to_string(), MemberView::Inside),
+        ("this", None) => match extended_type(language_id, tree, source, byte) {
             Some(extended) => (extended, MemberView::Outside),
             None => (this_type()?, MemberView::Inside),
         },
-        "super" => (supertype(language_id, tree, source, &this_type()?)?, MemberView::Inside),
-        name => match identifier_type(language_id, tree, source, byte, name) {
+        ("super", _) => (supertype(language_id, tree, source, &this_type()?)?, MemberView::Inside),
+        (label, _) if is_label => (label.to_string(), MemberView::Inside),
+        (nested, Some(outer)) if starts_with_a_capital(nested) => (format!("{outer}.{nested}"), MemberView::Static),
+        (name, _) => match identifier_type(language_id, tree, source, byte, name) {
             Some(declared) => (declared, MemberView::Outside),
-            None if name.starts_with(char::is_uppercase) => (name.to_string(), MemberView::Static),
+            None if starts_with_a_capital(name) => (name.to_string(), MemberView::Static),
             None => return None,
         },
     };
-    let in_this_file = match language_id {
-        JAVA => find_type_node(tree, source, &type_name).is_some(),
-        _ => kotlin_declares_type(tree, source, &type_name),
-    };
     Some(ReceiverType {
+        in_this_file: types.find(tree, source, &type_name).is_some(),
+        source_name: type_name.split('.').next().unwrap_or_default().to_string(),
         type_name,
         view,
-        in_this_file,
     })
 }
 
@@ -132,7 +146,7 @@ fn extended_type(language_id: &str, tree: &Tree, source: &str, byte: usize) -> O
         return None;
     }
     let receiver = extension_receiver_kotlin(tree.root_node().named_descendant_for_byte_range(byte, byte)?)?;
-    Some(simple_name(&source[receiver.byte_range()].replace(['(', ')', '?'], "")))
+    Some(type_path(&source[receiver.byte_range()].replace(['(', ')', '?'], "")))
 }
 
 /// A variable's declared type at `byte`: parameter, then local, then field.
@@ -169,6 +183,16 @@ fn field_member(field: FieldInfo) -> TypeMember {
         type_text: field.java_type,
         params: Vec::new(),
         read_only: field.is_final,
+    }
+}
+
+fn type_member((name, keyword): (String, &str)) -> TypeMember {
+    TypeMember {
+        name,
+        kind: MemberKind::Type,
+        type_text: keyword.to_string(),
+        params: Vec::new(),
+        read_only: false,
     }
 }
 

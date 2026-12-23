@@ -16,28 +16,9 @@
 use fg_extension::{Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
-use crate::fields::fields_in_class_body;
-use crate::methods::simple_name;
-
-fn enclosing_function(node: Node) -> Option<Node> {
-    let mut node = node;
-    loop {
-        if matches!(node.kind(), "method_declaration" | "constructor_declaration") {
-            return Some(node);
-        }
-        node = node.parent()?;
-    }
-}
-
-fn enclosing_class_body(node: Node) -> Option<Node> {
-    let mut node = node;
-    loop {
-        if node.kind() == "class_declaration" {
-            return node.child_by_field_name("body");
-        }
-        node = node.parent()?;
-    }
-}
+use crate::fields::{fields_in_class_body, record_components, type_body_java};
+use crate::static_members::enum_constants;
+use crate::type_names::{KOTLIN_TYPES, type_path};
 
 fn parameter_type(function: Node, source: &str, name: &str) -> Option<String> {
     let params = function.child_by_field_name("parameters")?;
@@ -66,7 +47,9 @@ fn local_variable_type(node: Node, source: &str, name: &str, cursor_byte: usize)
 fn nearest_local_variable(root: Node, source: &str, name: &str, cursor_byte: usize) -> Option<(usize, String)> {
     let mut best: Option<(usize, String)> = None;
     walk_tree(root, |node, _| {
-        if node.start_byte() > cursor_byte {
+        // What another method declares, in a class inside this one, is its own.
+        let is_elsewhere = node != root && node.kind() == "method_declaration" && node.end_byte() <= cursor_byte;
+        if node.start_byte() > cursor_byte || is_elsewhere {
             return Walk::Skip;
         }
         if node.kind() == "local_variable_declaration"
@@ -78,7 +61,7 @@ fn nearest_local_variable(root: Node, source: &str, name: &str, cursor_byte: usi
                 if let Some(decl_name) = declarator.child_by_field_name("name")
                     && &source[decl_name.byte_range()] == name
                 {
-                    best = Some((node.start_byte(), source[type_node.byte_range()].to_string()));
+                    best = Some((node.start_byte(), variable_type(type_node, declarator, source)));
                 }
             }
         }
@@ -87,32 +70,58 @@ fn nearest_local_variable(root: Node, source: &str, name: &str, cursor_byte: usi
     best
 }
 
-/// Resolves a bare identifier `name`'s declared type at `cursor_byte`:
-/// the innermost enclosing method/constructor's parameters, then its local
-/// variables, then the enclosing class's own fields — nearest scope wins.
+/// The type a local is declared with, or for `var x = new Foo()` the one it is
+/// created with. Any other `var` stays `var`, which names no type.
+fn variable_type(type_node: Node, declarator: Node, source: &str) -> String {
+    let created = declarator
+        .child_by_field_name("value")
+        .filter(|value| &source[type_node.byte_range()] == "var" && value.kind() == "object_creation_expression")
+        .and_then(|creation| creation.child_by_field_name("type"));
+    source[created.unwrap_or(type_node).byte_range()].to_string()
+}
+
+/// The type a scope around the cursor (a loop, a method or a type) declares
+/// `name` with, as written. `None` for any other node.
+fn type_in_scope_java(scope: Node, source: &str, cursor_byte: usize, name: &str) -> Option<String> {
+    match scope.kind() {
+        // `for (Foo foo : foos)`
+        "enhanced_for_statement" => {
+            let variable = scope.child_by_field_name("name")?;
+            let type_node = scope.child_by_field_name("type")?;
+            (&source[variable.byte_range()] == name).then(|| source[type_node.byte_range()].to_string())
+        }
+        "method_declaration" | "constructor_declaration" | "compact_constructor_declaration" | "static_initializer" => {
+            parameter_type(scope, source, name).or_else(|| local_variable_type(scope, source, name, cursor_byte))
+        }
+        "class_declaration" | "interface_declaration" | "enum_declaration" | "record_declaration"
+        | "object_creation_expression" | "enum_constant" => {
+            // Statics too: a type's own code names them bare.
+            let fields = type_body_java(scope).map(|body| fields_in_class_body(body, source, true, true));
+            record_components(scope, source)
+                .into_iter()
+                .chain(enum_constants(scope, source))
+                .chain(fields.unwrap_or_default())
+                .find(|field| field.name == name)
+                .map(|field| field.java_type)
+        }
+        _ => None,
+    }
+}
+
+/// Resolves a bare identifier `name`'s declared type at `cursor_byte`,
+/// nearest scope first: a method's parameters, then its local variables, then
+/// the fields of the type around it, then whatever is around that type.
 /// `None` if nothing in scope declares `name`.
 pub fn type_of_identifier_java(tree: &Tree, source: &str, cursor_byte: usize, name: &str) -> Option<String> {
-    let start = tree
+    let mut scope = tree
         .root_node()
         .named_descendant_for_byte_range(cursor_byte, cursor_byte)?;
-
-    if let Some(function) = enclosing_function(start) {
-        if let Some(raw_type) = parameter_type(function, source, name) {
-            return Some(simple_name(&raw_type));
+    loop {
+        if let Some(written) = type_in_scope_java(scope, source, cursor_byte, name) {
+            return Some(type_path(&written));
         }
-        if let Some(raw_type) = local_variable_type(function, source, name, cursor_byte) {
-            return Some(simple_name(&raw_type));
-        }
+        scope = scope.parent()?;
     }
-
-    let body = enclosing_class_body(start)?;
-    // `include_static: true` — a bare identifier referring to one of the
-    // enclosing class's own static fields is legitimate, unlike
-    // `fields_in_type`'s external-listing call sites which skip statics.
-    let field = fields_in_class_body(body, source, true, true)
-        .into_iter()
-        .find(|f| f.name == name)?;
-    Some(simple_name(&field.java_type))
 }
 
 // --- Kotlin ---
@@ -163,9 +172,6 @@ pub(crate) fn enclosing_class_kotlin(node: Node) -> Option<Node> {
     }
 }
 
-/// The nodes whose body is a type without a name to find it by.
-pub(crate) const UNNAMED_TYPES_KOTLIN: &[&str] = &["companion_object", "object_literal", "enum_entry"];
-
 /// The body of a Kotlin type, an `enum class` included.
 pub(crate) fn type_body_kotlin(node: Node) -> Option<Node> {
     child_by_kind(node, "class_body").or_else(|| child_by_kind(node, "enum_class_body"))
@@ -188,7 +194,7 @@ pub(crate) fn receiver_type_node(declaration: Node) -> Option<Node> {
 /// The type the extension around `node` extends, which is what `this` is
 /// there, unless a type is nearer.
 pub(crate) fn extension_receiver_kotlin(node: Node) -> Option<Node> {
-    let this_type = this_type_kotlin(node);
+    let this_type = KOTLIN_TYPES.around(node);
     let mut node = node;
     while this_type != Some(node) {
         if let Some(receiver) = receiver_type_node(node) {
@@ -197,24 +203,6 @@ pub(crate) fn extension_receiver_kotlin(node: Node) -> Option<Node> {
         node = node.parent()?;
     }
     None
-}
-
-/// What `this` means at `node`: the class or named `object` around it, or the
-/// `companion object`, object expression or enum entry whose body it is in.
-/// (The arguments of `object : Base(this)` are still the outer type's.) An
-/// extension's receiver comes before it: `extension_receiver_kotlin`.
-pub(crate) fn this_type_kotlin(node: Node) -> Option<Node> {
-    let mut node = node;
-    loop {
-        if matches!(node.kind(), "class_declaration" | "object_declaration") {
-            return Some(node);
-        }
-        let parent = node.parent()?;
-        if node.kind() == "class_body" && UNNAMED_TYPES_KOTLIN.contains(&parent.kind()) {
-            return Some(parent);
-        }
-        node = parent;
-    }
 }
 
 fn parameter_type_kotlin(function: Node, source: &str, name: &str) -> Option<String> {
@@ -390,7 +378,7 @@ pub fn type_of_identifier_kotlin(tree: &Tree, source: &str, cursor_byte: usize, 
         .named_descendant_for_byte_range(cursor_byte, cursor_byte)?;
     loop {
         if let Some(raw_type) = type_in_scope_kotlin(scope, source, cursor_byte, name) {
-            return Some(simple_name(&raw_type));
+            return Some(type_path(&raw_type));
         }
         let parent = scope.parent()?;
         let is_type = matches!(scope.kind(), "class_declaration" | "object_declaration" | "companion_object");

@@ -61,6 +61,7 @@ mod methods;
 mod snippets;
 mod static_members;
 mod temp_path;
+mod type_names;
 mod unchecked;
 pub mod run;
 mod profiler;

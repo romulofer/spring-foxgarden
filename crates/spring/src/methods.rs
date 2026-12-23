@@ -1,6 +1,9 @@
 use fg_extension::{Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
+use crate::fields::{body_members, record_components, type_body_java};
+use crate::type_names::{JAVA_TYPES, declared_name};
+
 /// One overridable method found by `methods_in_type` — enough to render a
 /// picker entry and generate an `@Override` stub from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,14 +69,27 @@ pub(crate) fn find_class_node<'a>(root: Node<'a>, source: &str, class_name: &str
 /// first one — full multi-interface merging is out of scope for this
 /// first cut.
 pub fn superclass_name(tree: &Tree, source: &str, class_name: &str) -> Option<String> {
-    let class_node = find_class_node(tree.root_node(), source, class_name)?;
+    let class_node = JAVA_TYPES.find(tree, source, class_name)?;
+    match class_node.kind() {
+        // `new Base() { }`
+        "object_creation_expression" => {
+            let base = class_node.child_by_field_name("type")?;
+            return Some(simple_name(&source[base.byte_range()]));
+        }
+        // A constant with a body extends its enum.
+        "enum_constant" => return declared_name(class_node.parent()?.parent()?, source),
+        _ => {}
+    }
 
     if let Some(superclass) = class_node.child_by_field_name("superclass") {
         let type_node = superclass.named_child(0)?;
         return Some(simple_name(&source[type_node.byte_range()]));
     }
 
-    let interfaces = class_node.child_by_field_name("interfaces")?;
+    let mut cursor = class_node.walk();
+    let interfaces = class_node
+        .child_by_field_name("interfaces")
+        .or_else(|| class_node.named_children(&mut cursor).find(|child| child.kind() == "extends_interfaces"))?;
     let type_list = interfaces.named_child(0)?;
     let first_type = type_list.named_child(0)?;
     Some(simple_name(&source[first_type.byte_range()]))
@@ -116,7 +132,7 @@ pub(crate) fn method_signature(node: Node, source: &str, unfiltered: bool) -> Op
     })
 }
 
-fn formal_parameter(param: Node, source: &str) -> Option<(String, String)> {
+pub(crate) fn formal_parameter(param: Node, source: &str) -> Option<(String, String)> {
     let ptype = param.child_by_field_name("type")?;
     let pname = param.child_by_field_name("name")?;
     Some((source[ptype.byte_range()].to_string(), source[pname.byte_range()].to_string()))
@@ -138,16 +154,14 @@ fn spread_parameter(param: Node, source: &str) -> Option<(String, String)> {
 }
 
 /// Every overridable method declared directly in `type_name`'s class or
-/// interface body — the candidate list `Override Method` offers, before
+/// interface body, and a record's accessors — the candidate list `Override Method` offers, before
 /// the caller excludes whatever the current class already overrides.
 /// Constructors aren't included: they're a distinct `constructor_
 /// declaration` node kind in tree-sitter-java's grammar, never a
 /// `method_declaration`, so `method_signature`'s own node-kind check
 /// already excludes them without needing a name-based check.
 pub fn methods_in_type(tree: &Tree, source: &str, type_name: &str) -> Vec<MethodSignature> {
-    let mut out = Vec::new();
-    collect_methods(tree.root_node(), source, type_name, false, &mut out);
-    out
+    collect_methods(tree, source, type_name, false)
 }
 
 /// Every method declared directly in `type_name`'s class or interface
@@ -155,30 +169,30 @@ pub fn methods_in_type(tree: &Tree, source: &str, type_name: &str) -> Vec<Method
 /// `this.`/`super.` listing, as opposed to
 /// `methods_in_type`'s "what's overridable" filtering.
 pub fn all_methods_in_type(tree: &Tree, source: &str, type_name: &str) -> Vec<MethodSignature> {
-    let mut out = Vec::new();
-    collect_methods(tree.root_node(), source, type_name, true, &mut out);
-    out
+    collect_methods(tree, source, type_name, true)
 }
 
-fn collect_methods(root: Node, source: &str, type_name: &str, unfiltered: bool, out: &mut Vec<MethodSignature>) {
-    walk_tree(root, |node, _| {
-        let is_target = matches!(node.kind(), "class_declaration" | "interface_declaration")
-            && node
-                .child_by_field_name("name")
-                .is_some_and(|n| &source[n.byte_range()] == type_name);
-        if !is_target {
-            return Walk::Descend;
-        }
-        if let Some(body) = node.child_by_field_name("body") {
-            let mut cursor = body.walk();
-            for child in body.children(&mut cursor) {
-                if let Some(sig) = method_signature(child, source, unfiltered) {
-                    out.push(sig);
-                }
-            }
-        }
-        Walk::Skip
-    });
+fn collect_methods(tree: &Tree, source: &str, type_name: &str, unfiltered: bool) -> Vec<MethodSignature> {
+    let Some(type_node) = JAVA_TYPES.find(tree, source, type_name) else {
+        return Vec::new();
+    };
+    let declared: Vec<MethodSignature> = type_body_java(type_node)
+        .into_iter()
+        .flat_map(body_members)
+        .filter_map(|member| method_signature(member, source, unfiltered))
+        .collect();
+    let is_declared = |name: &str| declared.iter().any(|method| method.name == name && method.params.is_empty());
+    let mut methods: Vec<MethodSignature> = record_components(type_node, source)
+        .into_iter()
+        .filter(|component| !is_declared(&component.name))
+        .map(|component| MethodSignature {
+            name: component.name,
+            return_type: component.java_type,
+            params: Vec::new(),
+        })
+        .collect();
+    methods.extend(declared);
+    methods
 }
 
 #[cfg(test)]
