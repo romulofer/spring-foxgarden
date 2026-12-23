@@ -152,16 +152,6 @@ pub(crate) fn identifier_and_type_children<'a>(node: Node<'a>) -> (Option<Node<'
     (identifier, type_node)
 }
 
-fn enclosing_function_kotlin(node: Node) -> Option<Node> {
-    let mut node = node;
-    loop {
-        if node.kind() == "function_declaration" {
-            return Some(node);
-        }
-        node = node.parent()?;
-    }
-}
-
 /// The class or named `object` around `node`.
 pub(crate) fn enclosing_class_kotlin(node: Node) -> Option<Node> {
     let mut node = node;
@@ -170,6 +160,23 @@ pub(crate) fn enclosing_class_kotlin(node: Node) -> Option<Node> {
             return Some(node);
         }
         node = node.parent()?;
+    }
+}
+
+/// What `this` means at `node`: the class or named `object` around it, or the
+/// `companion object` or object expression whose body it is in. (The arguments
+/// of `object : Base(this)` are still the outer type's.)
+pub(crate) fn this_type_kotlin(node: Node) -> Option<Node> {
+    let mut node = node;
+    loop {
+        if matches!(node.kind(), "class_declaration" | "object_declaration") {
+            return Some(node);
+        }
+        let parent = node.parent()?;
+        if node.kind() == "class_body" && matches!(parent.kind(), "companion_object" | "object_literal") {
+            return Some(parent);
+        }
+        node = parent;
     }
 }
 
@@ -319,35 +326,42 @@ fn class_body_property_type(class_body: Node, source: &str, name: &str) -> Optio
     None
 }
 
+/// The type a scope around the cursor (a function or a type) declares `name`
+/// with, as written. A type's constructor `val`/`var`s come before its body's
+/// properties. `None` for any other node.
+fn type_in_scope_kotlin(scope: Node, source: &str, cursor_byte: usize, name: &str) -> Option<String> {
+    match scope.kind() {
+        "function_declaration" => parameter_type_kotlin(scope, source, name)
+            .or_else(|| local_property_type(scope, source, name, cursor_byte)),
+        "class_declaration" | "object_declaration" | "companion_object" | "object_literal" => {
+            primary_constructor_class_parameter_type(scope, source, name)
+                .or_else(|| class_body_property_type(child_by_kind(scope, "class_body")?, source, name))
+        }
+        _ => None,
+    }
+}
+
 /// Resolves a bare identifier `name`'s declared type at `cursor_byte` for
-/// Kotlin, same nearest-scope-wins order as `type_of_identifier_java`:
-/// the innermost enclosing function's parameters, then local properties in
-/// that function, then the enclosing class's primary-constructor
-/// `val`/`var` parameters, then the enclosing class's own properties. Both
-/// function scopes come before both class scopes, so a local `val repo`
-/// shadows a constructor's `val repo`.
+/// Kotlin, nearest scope first: a function's parameters, then its local
+/// properties, then the members of the type around it, so a local `val repo`
+/// shadows a constructor's `val repo`. An object expression or a local class
+/// also sees what is around it; the search ends at a type that is a member of
+/// another or of the file.
 pub fn type_of_identifier_kotlin(tree: &Tree, source: &str, cursor_byte: usize, name: &str) -> Option<String> {
-    let start = tree
+    let mut scope = tree
         .root_node()
         .named_descendant_for_byte_range(cursor_byte, cursor_byte)?;
-
-    if let Some(function) = enclosing_function_kotlin(start)
-        && let Some(raw_type) = parameter_type_kotlin(function, source, name)
-            .or_else(|| local_property_type(function, source, name, cursor_byte))
-    {
-        return Some(simple_name(&raw_type));
+    loop {
+        if let Some(raw_type) = type_in_scope_kotlin(scope, source, cursor_byte, name) {
+            return Some(simple_name(&raw_type));
+        }
+        let parent = scope.parent()?;
+        let is_type = matches!(scope.kind(), "class_declaration" | "object_declaration" | "companion_object");
+        if is_type && matches!(parent.kind(), "class_body" | "source_file") {
+            return None;
+        }
+        scope = parent;
     }
-
-    if let Some(class_node) = enclosing_class_kotlin(start)
-        && let Some(raw_type) = primary_constructor_class_parameter_type(class_node, source, name)
-    {
-        return Some(simple_name(&raw_type));
-    }
-
-    let class_node = enclosing_class_kotlin(start)?;
-    let class_body = child_by_kind(class_node, "class_body")?;
-    let raw_type = class_body_property_type(class_body, source, name)?;
-    Some(simple_name(&raw_type))
 }
 
 #[cfg(test)]

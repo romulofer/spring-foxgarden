@@ -94,6 +94,60 @@ fn kotlin_receivers_resolve_like_javas() {
     assert_eq!((param.type_name.as_str(), param.view), ("Bar", MemberView::Outside));
 }
 
+/// The names `this.` lists where `needle` is in `source`.
+fn kotlin_this_members(source: &str, needle: &str) -> Vec<String> {
+    let tree = kotlin(source);
+    let this = receiver_type(KOTLIN, &tree, source, source.find(needle).unwrap(), "this").unwrap();
+    assert!(this.in_this_file);
+    let members = type_members(KOTLIN, &tree, source, &this.type_name, this.view);
+    members.into_iter().map(|m| m.name).collect()
+}
+
+#[test]
+fn this_in_a_kotlin_companion_object_is_the_companion() {
+    for companion in ["companion object", "companion object Factory", "private companion object : Base()"] {
+        let source = format!(
+            "class Foo(val id: Int) {{\n    fun run() {{ outside }}\n    {companion} {{\n        private val MAX = 1\n        fun create() {{ inside }}\n    }}\n}}\n"
+        );
+        assert_eq!(kotlin_this_members(&source, "inside"), ["MAX", "create"], "{companion}");
+        assert_eq!(kotlin_this_members(&source, "outside"), ["id", "run"], "{companion}");
+    }
+}
+
+#[test]
+fn this_in_a_kotlin_object_expression_is_the_object() {
+    let source = "class Foo {\n    fun run() {\n        listen(object : Base(argument), Other {\n            val count = 1\n            fun on() { val o = object { fun inner() { deepest } } ; inside }\n        })\n    }\n}\n";
+    assert_eq!(kotlin_this_members(source, "inside"), ["count", "on"]);
+    assert_eq!(kotlin_this_members(source, "deepest"), ["inner"]);
+    assert_eq!(kotlin_this_members(source, "argument"), ["run"], "the object does not exist yet");
+
+    let tree = kotlin(source);
+    let super_at = |needle: &str| receiver_type(KOTLIN, &tree, source, source.find(needle).unwrap(), "super");
+    assert_eq!(super_at("inside").unwrap().type_name, "Base");
+    assert_eq!(super_at("deepest"), None);
+}
+
+/// Outside any class there is an object to be in all the same.
+#[test]
+fn a_kotlin_object_expression_of_a_top_level_function_has_members() {
+    let source = "fun make() = object : Runnable {\n    override fun run() { inside }\n}\n";
+    assert_eq!(kotlin_this_members(source, "inside"), ["run"]);
+}
+
+#[test]
+fn a_kotlin_variable_is_looked_up_from_the_inside_out() {
+    let source = "class Foo(val repo: Repo, val own: Outer) {\n    fun run(param: Param) {\n        val o = object : Base {\n            val own: Inner = x\n            fun on(event: Event) { inside }\n        }\n    }\n    companion object {\n        val shared: Shared = x\n        fun create() { companion }\n    }\n}\n";
+    let tree = kotlin(source);
+    let type_at = |needle: &str, name: &str| {
+        receiver_type(KOTLIN, &tree, source, source.rfind(needle).unwrap(), name).map(|r| r.type_name)
+    };
+    for (name, expected) in [("event", "Event"), ("own", "Inner"), ("param", "Param"), ("repo", "Repo")] {
+        assert_eq!(type_at("inside", name).as_deref(), Some(expected), "{name}");
+    }
+    assert_eq!(type_at("companion }", "shared").as_deref(), Some("Shared"));
+    assert_eq!(type_at("companion }", "repo"), None, "a companion has no instance around it");
+}
+
 #[test]
 fn kotlin_outside_view_hides_private_functions_but_not_properties() {
     let source = "class Foo(val id: Int) {\n    var name: String = \"\"\n    fun run() {}\n    private fun hidden() {}\n}\n";

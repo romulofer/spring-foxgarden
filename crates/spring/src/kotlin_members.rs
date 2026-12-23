@@ -7,14 +7,29 @@ use fg_extension::{Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
 use crate::identifier_type::{
-    child_by_kind, enclosing_class_kotlin, expression_after_equals, expression_type_kotlin,
-    identifier_and_type_children, property_declaration_type,
+    child_by_kind, expression_after_equals, expression_type_kotlin, identifier_and_type_children,
+    property_declaration_type, this_type_kotlin,
 };
 use crate::fields::FieldInfo;
 use crate::methods::{MethodSignature, simple_name};
 
+/// The type called `class_name`, or the one `kotlin_enclosing_class` named by
+/// its place.
 fn find_class_node<'a>(root: Node<'a>, source: &str, class_name: &str) -> Option<Node<'a>> {
     let mut found = None;
+    if let Some((kind, start)) = unnamed_type(class_name) {
+        walk_tree(root, |node, _| {
+            if node.start_byte() > start || node.end_byte() <= start {
+                return Walk::Skip;
+            }
+            if node.kind() == kind && node.start_byte() == start {
+                found = Some(node);
+                return Walk::Stop;
+            }
+            Walk::Descend
+        });
+        return found;
+    }
     walk_tree(root, |node, _| {
         if matches!(node.kind(), "class_declaration" | "object_declaration")
             && node
@@ -29,13 +44,26 @@ fn find_class_node<'a>(root: Node<'a>, source: &str, class_name: &str) -> Option
     found
 }
 
+/// The node kind and start of a type named by its place (`object_literal@120`).
+fn unnamed_type(name: &str) -> Option<(&'static str, usize)> {
+    ["companion_object", "object_literal"].into_iter().find_map(|kind| {
+        let start = name.strip_prefix(kind)?.strip_prefix('@')?;
+        Some((kind, start.parse().ok()?))
+    })
+}
+
 /// Name of the class the cursor sits in — callers re-look-up members by
-/// name afterward, mirroring `java_dot_completion_candidates`.
+/// name afterward, mirroring `java_dot_completion_candidates`. A `companion
+/// object` or an object expression has no name to be found by, so it gets its
+/// kind and place, good for this `source` alone.
 pub fn kotlin_enclosing_class(tree: &Tree, source: &str, cursor_byte: usize) -> Option<String> {
     let start = tree
         .root_node()
         .named_descendant_for_byte_range(cursor_byte, cursor_byte)?;
-    let class_node = enclosing_class_kotlin(start)?;
+    let class_node = this_type_kotlin(start)?;
+    if matches!(class_node.kind(), "companion_object" | "object_literal") {
+        return Some(format!("{}@{}", class_node.kind(), class_node.start_byte()));
+    }
     let name = class_node.child_by_field_name("name")?;
     Some(source[name.byte_range()].to_string())
 }
