@@ -240,3 +240,28 @@ fn static_imports_and_the_others_keep_to_their_own_blocks() {
     assert_eq!(imported(&format!("{statics}\n{types}{class}"), JAVA, "a.A"), format!("{statics}\n{with_a}{class}"));
     assert_eq!(imported(&format!("{statics}{class}"), JAVA, "a.A"), format!("{statics}\nimport a.A;\n{class}"));
 }
+
+#[test]
+fn a_wildcard_covers_its_own_package_only() {
+    let name = "org.springframework.stereotype.Component";
+    for (language_id, end) in [(JAVA, ";"), (KOTLIN, "")] {
+        let own = format!("import org.springframework.stereotype.*{end}\n\nclass T {{}}\n");
+        assert!(import_edit(&parsed(language_id, &own), &own, language_id, name).is_none());
+        let parent = format!("import org.springframework.*{end}\n\nclass T {{}}\n");
+        assert!(import_edit(&parsed(language_id, &parent), &parent, language_id, name).is_some());
+    }
+    let methods = "import static m.M.*;\n\nclass T {}\n";
+    assert!(import_edit(&parsed(JAVA, methods), methods, JAVA, "m.M.m").is_none());
+}
+
+/// Two types of one name cannot both be imported; two methods can.
+#[test]
+fn a_type_is_not_imported_over_another_of_its_name() {
+    let source = "import lombok.Value;\n\nclass T {}\n";
+    let spring = "org.springframework.beans.factory.annotation.Value";
+    assert!(import_edit(&parsed(JAVA, source), source, JAVA, spring).is_none());
+    let aliased = "import lombok.Value as LombokValue\n\nclass T\n";
+    assert!(import_edit(&parsed(KOTLIN, aliased), aliased, KOTLIN, spring).is_some());
+    let method = "import static a.A.get;\n\nclass T {}\n";
+    assert!(import_edit(&parsed(JAVA, method), method, JAVA, "b.B.get").is_some());
+}

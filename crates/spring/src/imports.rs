@@ -95,7 +95,9 @@ fn strip_keyword<'a>(text: &'a str, keyword: &str) -> &'a str {
 /// without re-sorting the file's existing imports, which isn't its job).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ImportInsertion {
-    /// `path` is already imported exactly — nothing to insert.
+    /// `path` is already imported, by itself or with its whole package, or
+    /// another type of its name is and the two could not both be — nothing
+    /// to insert.
     AlreadyImported,
     /// Insert immediately before this existing import's start byte — the
     /// first one (in document order) whose own path sorts after `path`.
@@ -106,12 +108,18 @@ enum ImportInsertion {
     AfterLast(usize),
 }
 
-/// Pure string comparison — no package-relative shortening or
-/// wildcard-import awareness (an existing `import org.springframework.
-/// stereotype.*;` covering `path` isn't detected as "already imported," a
-/// known, disclosed simplification).
+/// Pure string comparison: a wildcard covers `path` when it is of the same
+/// package (or class, for a static one).
 fn import_insertion(existing: &[ExistingImport], path: &str) -> ImportInsertion {
-    if existing.iter().any(|e| e.path == path) {
+    let (package, name) = path.rsplit_once('.').unwrap_or(("", path));
+    // Methods of one name may come from several classes, types may not.
+    let is_type = name.starts_with(char::is_uppercase);
+    let covers = |import: &ExistingImport| match import.path.rsplit_once(['.', ' ']) {
+        Some((of, "*")) => of == package,
+        Some((_, imported)) if is_type => imported == name,
+        _ => import.path == path,
+    };
+    if existing.iter().any(covers) {
         return ImportInsertion::AlreadyImported;
     }
     match existing.iter().find(|e| e.path.as_str() > path) {
