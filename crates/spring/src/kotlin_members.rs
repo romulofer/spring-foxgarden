@@ -3,11 +3,12 @@
 //! `MethodSignature` as-is rather than forking them: `is_final` maps to
 //! `val`/`var`, `java_type` to Kotlin's declared type.
 
+use fg_extension::MemberStep;
 use tree_sitter::{Node, Tree};
 
 use crate::identifier_type::{
     child_by_kind, expression_after_equals, expression_type_kotlin, identifier_and_type_children,
-    property_declaration_type, receiver_type_node, type_body_kotlin,
+    is_property_named, property_declaration_type, property_value, receiver_type_node, type_body_kotlin,
 };
 use crate::fields::FieldInfo;
 use crate::methods::{MethodSignature, simple_name};
@@ -130,7 +131,7 @@ pub fn kotlin_properties_in_class_body(body: Node, source: &str, unfiltered: boo
         let raw_type = property_declaration_type(member, source).unwrap_or_default();
         out.push(FieldInfo {
             name: source[ident.byte_range()].to_string(),
-            java_type: simple_name(&raw_type),
+            java_type: raw_type,
             is_final: child_by_kind(member, "val").is_some(),
         });
     }
@@ -169,7 +170,7 @@ fn kotlin_constructor_properties(class_node: Node, source: &str, unfiltered: boo
         };
         out.push(FieldInfo {
             name: source[ident.byte_range()].to_string(),
-            java_type: simple_name(&source[ty.byte_range()]),
+            java_type: source[ty.byte_range()].to_string(),
             is_final,
         });
     }
@@ -216,6 +217,36 @@ fn return_type(node: Node, source: &str) -> String {
         Some(expression) => expression_type_kotlin(expression, source).unwrap_or_default(),
         None => "Unit".to_string(),
     }
+}
+
+/// The value that tells the type of a member declared without one: what the
+/// property `step` names is set to, or the function returns after its `=`.
+/// The companion's members count too.
+pub(crate) fn kotlin_member_value<'a>(tree: &'a Tree, source: &str, type_name: &str, step: &MemberStep) -> Option<Node<'a>> {
+    let body = type_body_kotlin(KOTLIN_TYPES.find(tree, source, type_name)?)?;
+    let mut cursor = body.walk();
+    let companion = body.named_children(&mut cursor).find(|member| member.kind() == "companion_object");
+    [Some(body), companion.and_then(type_body_kotlin)].into_iter().flatten().find_map(|body| {
+        let mut cursor = body.walk();
+        body.named_children(&mut cursor).find_map(|member| {
+            if step.arguments.is_none() {
+                return is_property_named(member, source, &step.name).then(|| property_value(member, source))?;
+            }
+            let signature = kotlin_function_signature(member, source, true)?;
+            let is_it = signature.name == step.name && Some(signature.params.len()) == step.arguments;
+            is_it.then(|| expression_after_equals(child_by_kind(member, "function_body")?))?
+        })
+    })
+}
+
+/// The type of what `val (a, b) = value` gives the `index`th name, `value`
+/// being of the data class `type_name`: its constructor's parameter there.
+pub(crate) fn kotlin_component_type(tree: &Tree, source: &str, type_name: &str, index: usize) -> Option<String> {
+    let constructor = child_by_kind(KOTLIN_TYPES.find(tree, source, type_name)?, "primary_constructor")?;
+    let parameters = child_by_kind(constructor, "class_parameters")?;
+    let mut cursor = parameters.walk();
+    let parameter = parameters.named_children(&mut cursor).filter(|child| child.kind() == "class_parameter").nth(index)?;
+    Some(source[identifier_and_type_children(parameter).1?.byte_range()].to_string())
 }
 
 /// Whether `modifiers` declares `private` visibility — read from its

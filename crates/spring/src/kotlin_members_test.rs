@@ -112,8 +112,25 @@ fn a_property_without_a_declared_type_takes_its_literals() {
         ("\"text\"", "String"),
         ("\"\"\"text\"\"\"", "String"),
         ("/* why */ 1", "Int"),
+        ("Box<Foo>()", "Box<Foo>"),
+        ("Box<Foo>(1)", "Box<Foo>"),
+        ("listOf<Foo>()", "List<Foo>"),
+        ("mutableMapOf<Int, Foo>()", "MutableMap<Int, Foo>"),
     ] {
         assert_eq!(property_types(&format!("val x = {initializer}")), [("x".into(), expected.into())], "{initializer}");
+    }
+}
+
+#[test]
+fn a_lazy_property_and_one_with_a_getter_have_their_values_type() {
+    for declaration in [
+        "val x by lazy { 1 }",
+        "val x by lazy(LOCK) {\n        other()\n        1 // one\n    }",
+        "val x get() = 1",
+        "val x\n        get() = 1",
+        "val x get() { return 1 }",
+    ] {
+        assert_eq!(property_types(declaration), [("x".into(), "Int".into())], "{declaration}");
     }
 }
 
@@ -125,8 +142,13 @@ fn a_property_whose_type_is_not_told_is_listed_without_one() {
         "val x = 1u",
         "val x = 1 + y",
         "val x = -y",
-        "val x by lazy { 1 }",
-        "val x get() = 1",
+        "val x by lazy { y }",
+        "val x by lazy { }",
+        "val x by observed { 1 }",
+        "val x by lazyish { 1 }",
+        "val x = Box<Foo>(1).other()",
+        "val x = Box<Foo>(1) + (2)",
+        "val x get() = y",
         "lateinit var x",
     ] {
         assert_eq!(property_types(declaration), [("x".into(), String::new())], "{declaration}");

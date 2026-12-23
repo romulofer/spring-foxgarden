@@ -13,12 +13,25 @@
 //! the member lookup's job, where the resolved name fails to find a matching
 //! project source file and the caller falls back to word-completion.
 
-use fg_extension::{Walk, walk_tree};
+use fg_extension::{MemberStep, Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
 use crate::fields::{fields_in_class_body, record_components, type_body_java};
+use crate::library_types::{component, created_by, has_no_it, steps_to_element, steps_to_lambda_parameter};
 use crate::static_members::enum_constants;
-use crate::type_names::{KOTLIN_TYPES, type_path};
+use crate::type_names::KOTLIN_TYPES;
+
+/// What the declaration of a variable tells of its type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Declared<'a> {
+    /// The type as written, or as the form of its value alone tells it.
+    Type(String),
+    /// No type is written: the value it comes from, and the members to follow
+    /// from that value's type to its own, none when it is set to the value.
+    Value(Node<'a>, Vec<MemberStep>),
+    /// Neither, so nothing further out by the same name is meant.
+    Unknown,
+}
 
 fn parameter_type(function: Node, source: &str, name: &str) -> Option<String> {
     let params = function.child_by_field_name("parameters")?;
@@ -36,62 +49,124 @@ fn parameter_type(function: Node, source: &str, name: &str) -> Option<String> {
     None
 }
 
-/// The nearest declaration of local `name` at or before `cursor_byte` in
-/// the subtree: a variable declared after the cursor is not in scope yet,
-/// and of two same-named locals the later preceding one wins. Subtrees that
-/// begin after the cursor are not walked. Block scoping is not modelled.
-fn local_variable_type(node: Node, source: &str, name: &str, cursor_byte: usize) -> Option<String> {
-    nearest_local_variable(node, source, name, cursor_byte).map(|(_, raw_type)| raw_type)
-}
-
-fn nearest_local_variable(root: Node, source: &str, name: &str, cursor_byte: usize) -> Option<(usize, String)> {
-    let mut best: Option<(usize, String)> = None;
+/// The nearest declaration of local `name` that ends before `cursor_byte` in
+/// the subtree: a variable is not in scope before its declaration nor in its
+/// own value, and of two same-named locals the later preceding one wins.
+/// Subtrees that begin after the cursor are not walked. Block scoping is not
+/// modelled.
+fn local_variable<'a>(root: Node<'a>, source: &str, name: &str, cursor_byte: usize) -> Option<Declared<'a>> {
+    let mut best: Option<(usize, Declared<'a>)> = None;
     walk_tree(root, |node, _| {
         // What another method declares, in a class inside this one, is its own.
         let is_elsewhere = node != root && node.kind() == "method_declaration" && node.end_byte() <= cursor_byte;
         if node.start_byte() > cursor_byte || is_elsewhere {
             return Walk::Skip;
         }
-        if node.kind() == "local_variable_declaration"
-            && let Some(type_node) = node.child_by_field_name("type")
+        if node.end_byte() < cursor_byte
             && best.as_ref().is_none_or(|(start, _)| node.start_byte() >= *start)
+            && let Some(declared) = declared_by(node, source, name)
         {
-            let mut declarator_cursor = node.walk();
-            for declarator in node.children_by_field_name("declarator", &mut declarator_cursor) {
-                if let Some(decl_name) = declarator.child_by_field_name("name")
-                    && &source[decl_name.byte_range()] == name
-                {
-                    best = Some((node.start_byte(), variable_type(type_node, declarator, source)));
-                }
-            }
+            best = Some((node.start_byte(), declared));
         }
         Walk::Descend
     });
-    best
+    best.map(|(_, declared)| declared)
 }
 
-/// The type a local is declared with, or for `var x = new Foo()` the one it is
-/// created with. Any other `var` stays `var`, which names no type.
-fn variable_type(type_node: Node, declarator: Node, source: &str) -> String {
-    let created = declarator
-        .child_by_field_name("value")
-        .filter(|value| &source[type_node.byte_range()] == "var" && value.kind() == "object_creation_expression")
-        .and_then(|creation| creation.child_by_field_name("type"));
-    source[created.unwrap_or(type_node).byte_range()].to_string()
+/// What `node` declares `name` with, if it is a statement or a pattern that
+/// declares a local of that name.
+fn declared_by<'a>(node: Node<'a>, source: &str, name: &str) -> Option<Declared<'a>> {
+    let is_named = |node: &Node| &source[node.byte_range()] == name;
+    match node.kind() {
+        "local_variable_declaration" => {
+            let mut cursor = node.walk();
+            let declarator = node
+                .children_by_field_name("declarator", &mut cursor)
+                .find(|declarator| declarator.child_by_field_name("name").as_ref().is_some_and(is_named))?;
+            Some(variable_type(node.child_by_field_name("type")?, declarator.child_by_field_name("value"), source))
+        }
+        // `try (Foo foo = ...)`
+        "resource" => {
+            node.child_by_field_name("name").filter(is_named)?;
+            Some(variable_type(node.child_by_field_name("type")?, node.child_by_field_name("value"), source))
+        }
+        // `foo instanceof Foo name`
+        "instanceof_expression" => {
+            node.child_by_field_name("name").filter(is_named)?;
+            Some(variable_type(node.child_by_field_name("right")?, None, source))
+        }
+        // `catch (Foo name)`, `case Foo name`, `Point(Foo name)`
+        "catch_formal_parameter" | "type_pattern" | "record_pattern_component" => {
+            let mut cursor = node.walk();
+            let parts: Vec<Node> = node.named_children(&mut cursor).filter(|part| part.kind() != "modifiers").collect();
+            let [type_node, variable] = parts[..] else {
+                return None;
+            };
+            is_named(&variable).then(|| variable_type(type_node, None, source))
+        }
+        _ => None,
+    }
 }
 
-/// The type a scope around the cursor (a loop, a method or a type) declares
-/// `name` with, as written. `None` for any other node.
-fn type_in_scope_java(scope: Node, source: &str, cursor_byte: usize, name: &str) -> Option<String> {
+/// The type a local is declared with. For a `var` it is the one its value is
+/// created with (`new Foo()`), else its value tells it.
+fn variable_type<'a>(type_node: Node, value: Option<Node<'a>>, source: &str) -> Declared<'a> {
+    let written = |node: Node| Declared::Type(source[node.byte_range()].to_string());
+    if &source[type_node.byte_range()] != "var" {
+        return written(type_node);
+    }
+    let Some(value) = value else {
+        return Declared::Unknown;
+    };
+    let created = value.child_by_field_name("type").filter(|_| value.kind() == "object_creation_expression");
+    created.map_or(Declared::Value(value, Vec::new()), written)
+}
+
+/// What the parameter `name` of `lambda` is: its written type, else a part of
+/// what the method given the lambda is called on.
+fn lambda_parameter_java<'a>(lambda: Node<'a>, source: &str, name: &str) -> Option<Declared<'a>> {
+    if let Some(written) = parameter_type(lambda, source, name).filter(|written| written != "var") {
+        return Some(Declared::Type(written));
+    }
+    let parameters = lambda.child_by_field_name("parameters")?;
+    let mut cursor = parameters.walk();
+    let names: Vec<Node> = match parameters.kind() {
+        "identifier" => vec![parameters],
+        "formal_parameters" => {
+            parameters.named_children(&mut cursor).filter_map(|parameter| parameter.child_by_field_name("name")).collect()
+        }
+        _ => parameters.named_children(&mut cursor).filter(|parameter| parameter.kind() == "identifier").collect(),
+    };
+    let index = names.iter().position(|parameter| &source[parameter.byte_range()] == name)?;
+    let call = lambda.parent().and_then(|arguments| arguments.parent()).filter(|call| call.kind() == "method_invocation");
+    let part = call.and_then(|call| {
+        let method = &source[call.child_by_field_name("name")?.byte_range()];
+        let steps = steps_to_lambda_parameter(method, index, names.len())?;
+        Some(Declared::Value(call.child_by_field_name("object")?, steps))
+    });
+    Some(part.unwrap_or(Declared::Unknown))
+}
+
+/// What a scope around the cursor (a loop, a lambda, a method or a type)
+/// declares `name` with. `None` for any other node.
+fn declared_in_scope_java<'a>(scope: Node<'a>, source: &str, cursor_byte: usize, name: &str) -> Option<Declared<'a>> {
     match scope.kind() {
         // `for (Foo foo : foos)`
         "enhanced_for_statement" => {
             let variable = scope.child_by_field_name("name")?;
             let type_node = scope.child_by_field_name("type")?;
-            (&source[variable.byte_range()] == name).then(|| source[type_node.byte_range()].to_string())
+            let values = scope.child_by_field_name("value")?;
+            let is_it = &source[variable.byte_range()] == name && cursor_byte > values.end_byte();
+            is_it.then(|| match variable_type(type_node, Some(values), source) {
+                Declared::Value(values, _) => Declared::Value(values, steps_to_element()),
+                written => written,
+            })
         }
+        "lambda_expression" => lambda_parameter_java(scope, source, name),
         "method_declaration" | "constructor_declaration" | "compact_constructor_declaration" | "static_initializer" => {
-            parameter_type(scope, source, name).or_else(|| local_variable_type(scope, source, name, cursor_byte))
+            parameter_type(scope, source, name)
+                .map(Declared::Type)
+                .or_else(|| local_variable(scope, source, name, cursor_byte))
         }
         "class_declaration" | "interface_declaration" | "enum_declaration" | "record_declaration"
         | "object_creation_expression" | "enum_constant" => {
@@ -102,23 +177,23 @@ fn type_in_scope_java(scope: Node, source: &str, cursor_byte: usize, name: &str)
                 .chain(enum_constants(scope, source))
                 .chain(fields.unwrap_or_default())
                 .find(|field| field.name == name)
-                .map(|field| field.java_type)
+                .map(|field| Declared::Type(field.java_type))
         }
         _ => None,
     }
 }
 
-/// Resolves a bare identifier `name`'s declared type at `cursor_byte`,
-/// nearest scope first: a method's parameters, then its local variables, then
-/// the fields of the type around it, then whatever is around that type.
-/// `None` if nothing in scope declares `name`.
-pub fn type_of_identifier_java(tree: &Tree, source: &str, cursor_byte: usize, name: &str) -> Option<String> {
+/// What the variable `name` is declared with at `cursor_byte`, nearest scope
+/// first: a loop's variable or a lambda's parameters, a method's parameters,
+/// then its local variables, then the fields of the type around it, then whatever is around that type. `None` if nothing in
+/// scope declares `name`.
+pub(crate) fn declared_java<'a>(tree: &'a Tree, source: &str, cursor_byte: usize, name: &str) -> Option<Declared<'a>> {
     let mut scope = tree
         .root_node()
         .named_descendant_for_byte_range(cursor_byte, cursor_byte)?;
     loop {
-        if let Some(written) = type_in_scope_java(scope, source, cursor_byte, name) {
-            return Some(type_path(&written));
+        if let Some(declared) = declared_in_scope_java(scope, source, cursor_byte, name) {
+            return Some(declared);
         }
         scope = scope.parent()?;
     }
@@ -247,7 +322,31 @@ pub(crate) fn property_declaration_type(property: Node, source: &str) -> Option<
         return Some(source[explicit_type.byte_range()].to_string());
     }
 
-    expression_type_kotlin(expression_after_equals(property)?, source)
+    expression_type_kotlin(property_value(property, source)?, source)
+}
+
+/// The expression a property's value comes from: the one after its `=`, the
+/// last of its `by lazy { }`, or what its `get()` returns.
+pub(crate) fn property_value<'a>(property: Node<'a>, source: &str) -> Option<Node<'a>> {
+    if let Some(value) = expression_after_equals(property) {
+        return Some(value);
+    }
+    if let Some(delegate) = child_by_kind(property, "property_delegate") {
+        let is_lazy = |call: &Node| source[call.byte_range()].split(['(', '{', '<', ' ']).next() == Some("lazy");
+        let call = delegate.named_child(0).filter(is_lazy)?;
+        return last_child(child_by_kind(child_by_kind(call, "annotated_lambda")?, "lambda_literal")?);
+    }
+    let body = child_by_kind(child_by_kind(property, "getter")?, "function_body")?;
+    expression_after_equals(body).or_else(|| {
+        let last = last_child(child_by_kind(body, "block")?)?;
+        last_child(Some(last).filter(|last| last.kind() == "return_expression")?)
+    })
+}
+
+/// The last child of `node` that is not a comment.
+fn last_child(node: Node) -> Option<Node> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).filter(|child| !child.is_extra()).last()
 }
 
 /// The expression after `node`'s own `=`: a property's initializer, or the
@@ -261,7 +360,8 @@ pub(crate) fn expression_after_equals(node: Node) -> Option<Node> {
 }
 
 /// The type `expression` has by its form alone: a literal's, or the class of
-/// what looks like a constructor call (a bare, uppercase-leading callee). This
+/// what looks like a constructor call (a bare, uppercase-leading callee), its
+/// type arguments included, or the one `listOf<Foo>()` and its like create. This
 /// is not real type inference — anything else (another function call, an
 /// existing variable) is `None` rather than a wrong guess.
 pub(crate) fn expression_type_kotlin(expression: Node, source: &str) -> Option<String> {
@@ -280,14 +380,34 @@ pub(crate) fn expression_type_kotlin(expression: Node, source: &str) -> Option<S
             return matches!(number.kind(), "number_literal" | "float_literal")
                 .then(|| expression_type_kotlin(number, source))?;
         }
-        "call_expression" => {
-            let callee = expression.named_child(0).filter(|callee| callee.kind() == "identifier")?;
-            let name = &source[callee.byte_range()];
-            name.starts_with(char::is_uppercase).then_some(name)?
-        }
+        // The grammar takes `Box<Foo>(1)` for two comparisons.
+        "call_expression" | "binary_expression" => return called_type_kotlin(expression, text),
         _ => return None,
     };
     Some(type_name.to_string())
+}
+
+/// The type `text`, the source of `call`, creates: `Box<Foo>` of `Box<Foo>(1)`.
+fn called_type_kotlin(call: Node, text: &str) -> Option<String> {
+    let is_type_char = |c: char| c.is_alphanumeric() || c.is_whitespace() || "_.,<>?*".contains(c);
+    let callee = match call.kind() {
+        "call_expression" => {
+            let name = call.named_child(0).filter(|callee| callee.kind() == "identifier")?;
+            let end = child_by_kind(call, "type_arguments").unwrap_or(name).end_byte();
+            &text[..end - call.start_byte()]
+        }
+        _ => {
+            let arguments = call.child_by_field_name("right").filter(|right| right.kind() == "parenthesized_expression")?;
+            let callee = text[..arguments.start_byte() - call.start_byte()].trim_end();
+            Some(callee).filter(|callee| callee.ends_with('>') && callee.chars().all(is_type_char))?
+        }
+    };
+    let (name, arguments) = callee.split_at(callee.find('<').unwrap_or(callee.len()));
+    if name.starts_with(char::is_uppercase) {
+        return Some(callee.to_string());
+    }
+    let created = created_by(name.trim_end()).filter(|_| !arguments.is_empty())?;
+    Some(format!("{created}{arguments}"))
 }
 
 /// `Int`, or `Long` with an `L` or when the value does not fit. An unsigned
@@ -306,79 +426,164 @@ fn number_type_kotlin(literal: &str) -> Option<&'static str> {
     Some(if value <= i32::MAX as u64 { "Int" } else { "Long" })
 }
 
-/// Kotlin's counterpart of `local_variable_type`: the nearest
-/// `property_declaration` of `name` at or before `cursor_byte`.
-fn local_property_type(node: Node, source: &str, name: &str, cursor_byte: usize) -> Option<String> {
-    nearest_local_property(node, source, name, cursor_byte)?.1
+/// What the property `name` that `property` declares has: the type written, or
+/// told by the form of its value, else that value.
+fn declared_by_property<'a>(property: Node<'a>, source: &str, name: &str) -> Option<Declared<'a>> {
+    let value = property_value(property, source);
+    let destructured = child_by_kind(property, "multi_variable_declaration");
+    let pattern = destructured.or_else(|| child_by_kind(property, "variable_declaration"))?;
+    let declared = declared_by_pattern(pattern, source, name, value, Vec::new())?;
+    match value.and_then(|value| expression_type_kotlin(value, source)) {
+        Some(told) if destructured.is_none() && matches!(declared, Declared::Value(..)) => Some(Declared::Type(told)),
+        _ => Some(declared),
+    }
 }
 
-/// The type is `None` when the nearest declaration's type cannot be told,
-/// so an earlier, typed declaration of the same name is not used instead.
-fn nearest_local_property(root: Node, source: &str, name: &str, cursor_byte: usize) -> Option<(usize, Option<String>)> {
-    let mut best: Option<(usize, Option<String>)> = None;
+/// What the variable `name` of `pattern` has: a `foo` or a `(foo, bar)` that is
+/// given what `steps` lead to from `value`.
+fn declared_by_pattern<'a>(
+    pattern: Node,
+    source: &str,
+    name: &str,
+    value: Option<Node<'a>>,
+    mut steps: Vec<MemberStep>,
+) -> Option<Declared<'a>> {
+    let type_if_named = |variable: Node| {
+        let (identifier, written) = identifier_and_type_children(variable);
+        let is_it = identifier.is_some_and(|identifier| &source[identifier.byte_range()] == name);
+        is_it.then(|| written.map(|written| source[written.byte_range()].to_string()))
+    };
+    let written = if pattern.kind() == "multi_variable_declaration" {
+        let mut cursor = pattern.walk();
+        let variables = pattern.named_children(&mut cursor).filter(|part| part.kind() == "variable_declaration");
+        let (index, written) =
+            variables.enumerate().find_map(|(index, part)| Some((index, type_if_named(part)?)))?;
+        steps.push(component(index));
+        written
+    } else {
+        type_if_named(pattern)?
+    };
+    Some(match (written, value) {
+        (Some(written), _) => Declared::Type(written),
+        (None, Some(value)) => Declared::Value(value, steps),
+        (None, None) => Declared::Unknown,
+    })
+}
+
+/// Whether `node` declares the property `name`.
+pub(crate) fn is_property_named(node: Node, source: &str, name: &str) -> bool {
+    node.kind() == "property_declaration"
+        && child_by_kind(node, "variable_declaration")
+            .and_then(|declaration| identifier_and_type_children(declaration).0)
+            .is_some_and(|identifier| &source[identifier.byte_range()] == name)
+}
+
+/// Kotlin's counterpart of `local_variable`.
+fn local_property<'a>(root: Node<'a>, source: &str, name: &str, cursor_byte: usize) -> Option<Declared<'a>> {
+    let mut best: Option<(usize, Declared<'a>)> = None;
     walk_tree(root, |node, _| {
         if node.start_byte() > cursor_byte {
             return Walk::Skip;
         }
         if node.kind() == "property_declaration"
+            && node.end_byte() < cursor_byte
             && best.as_ref().is_none_or(|(start, _)| node.start_byte() >= *start)
-            && let Some(var_decl) = child_by_kind(node, "variable_declaration")
+            && let Some(declared) = declared_by_property(node, source, name)
         {
-            let (ident, _) = identifier_and_type_children(var_decl);
-            if ident.is_some_and(|n| &source[n.byte_range()] == name) {
-                best = Some((node.start_byte(), property_declaration_type(node, source)));
-            }
+            best = Some((node.start_byte(), declared));
         }
         Walk::Descend
     });
-    best
+    best.map(|(_, declared)| declared)
 }
 
-fn class_body_property_type(class_body: Node, source: &str, name: &str) -> Option<String> {
-    let mut cursor = class_body.walk();
-    for member in class_body.named_children(&mut cursor) {
-        if member.kind() != "property_declaration" {
-            continue;
-        }
-        let Some(var_decl) = child_by_kind(member, "variable_declaration") else {
-            continue;
-        };
-        let (ident, _) = identifier_and_type_children(var_decl);
-        if ident.is_some_and(|n| &source[n.byte_range()] == name) {
-            return property_declaration_type(member, source);
-        }
+/// What the parameter `name` of `lambda`, `it` included, is: its written type,
+/// else a part of what the function given the lambda is called on.
+fn lambda_parameter_kotlin<'a>(lambda: Node<'a>, source: &str, name: &str) -> Option<Declared<'a>> {
+    let mut call = lambda.parent()?;
+    while matches!(call.kind(), "annotated_lambda" | "value_argument" | "value_arguments") {
+        call = call.parent()?;
     }
-    None
+    // `fold(0) { }` is a call of what `fold(0)` gives.
+    let mut callee = Some(call).filter(|call| call.kind() == "call_expression").and_then(|call| call.named_child(0));
+    while let Some(inner) = callee.filter(|callee| callee.kind() == "call_expression") {
+        callee = inner.named_child(0);
+    }
+    let (value, function) = match callee {
+        Some(callee) if callee.kind() == "navigation_expression" => (callee.named_child(0), last_child(callee)),
+        callee => (None, callee),
+    };
+    let function = function.map_or("", |function| &source[function.byte_range()]);
+    let steps_to = |index, count| steps_to_lambda_parameter(function, index, count);
+
+    let Some(parameters) = child_by_kind(lambda, "lambda_parameters") else {
+        if name != "it" || has_no_it(function) {
+            return None;
+        }
+        let part = value.and_then(|value| Some(Declared::Value(value, steps_to(0, 1)?)));
+        return Some(part.unwrap_or(Declared::Unknown));
+    };
+    let mut cursor = parameters.walk();
+    let patterns: Vec<Node> = parameters.named_children(&mut cursor).filter(|child| !child.is_extra()).collect();
+    patterns.iter().enumerate().find_map(|(index, pattern)| {
+        let steps = steps_to(index, patterns.len());
+        let value = value.filter(|_| steps.is_some());
+        declared_by_pattern(*pattern, source, name, value, steps.unwrap_or_default())
+    })
 }
 
-/// The type a scope around the cursor (a function or a type) declares `name`
-/// with, as written. A type's constructor `val`/`var`s come before its body's
-/// properties. `None` for any other node.
-fn type_in_scope_kotlin(scope: Node, source: &str, cursor_byte: usize, name: &str) -> Option<String> {
+/// What the variable `name` of `for (name in values)` has, in the loop's body.
+fn loop_variable_kotlin<'a>(scope: Node<'a>, source: &str, name: &str, cursor_byte: usize) -> Option<Declared<'a>> {
+    let mut cursor = scope.walk();
+    let mut parts = scope.named_children(&mut cursor).filter(|part| !part.is_extra());
+    let pattern = parts.find(|part| matches!(part.kind(), "variable_declaration" | "multi_variable_declaration"))?;
+    let values = parts.next().filter(|values| values.end_byte() < cursor_byte)?;
+    declared_by_pattern(pattern, source, name, Some(values), steps_to_element())
+}
+
+fn class_body_property<'a>(class_body: Node<'a>, source: &str, name: &str) -> Option<Declared<'a>> {
+    let mut cursor = class_body.walk();
+    class_body
+        .named_children(&mut cursor)
+        .find(|member| is_property_named(*member, source, name))
+        .and_then(|property| declared_by_property(property, source, name))
+}
+
+/// What a scope around the cursor (a loop, a lambda, a function or a type)
+/// declares `name` with.
+/// A type's constructor `val`/`var`s come before its body's properties. `None`
+/// for any other node.
+fn declared_in_scope_kotlin<'a>(scope: Node<'a>, source: &str, cursor_byte: usize, name: &str) -> Option<Declared<'a>> {
     match scope.kind() {
         "function_declaration" => parameter_type_kotlin(scope, source, name)
-            .or_else(|| local_property_type(scope, source, name, cursor_byte)),
+            .map(Declared::Type)
+            .or_else(|| local_property(scope, source, name, cursor_byte)),
+        "for_statement" => local_property(scope, source, name, cursor_byte)
+            .or_else(|| loop_variable_kotlin(scope, source, name, cursor_byte)),
+        "lambda_literal" => local_property(scope, source, name, cursor_byte)
+            .or_else(|| lambda_parameter_kotlin(scope, source, name)),
         "class_declaration" | "object_declaration" | "companion_object" | "object_literal" => {
             primary_constructor_class_parameter_type(scope, source, name)
-                .or_else(|| class_body_property_type(type_body_kotlin(scope)?, source, name))
+                .map(Declared::Type)
+                .or_else(|| class_body_property(type_body_kotlin(scope)?, source, name))
         }
         _ => None,
     }
 }
 
-/// Resolves a bare identifier `name`'s declared type at `cursor_byte` for
-/// Kotlin, nearest scope first: a function's parameters, then its local
-/// properties, then the members of the type around it, so a local `val repo`
-/// shadows a constructor's `val repo`. An object expression or a local class
-/// also sees what is around it; the search ends at a type that is a member of
-/// another or of the file.
-pub fn type_of_identifier_kotlin(tree: &Tree, source: &str, cursor_byte: usize, name: &str) -> Option<String> {
+/// What the variable `name` is declared with at `cursor_byte` in Kotlin,
+/// nearest scope first: a function's parameters, then its local properties,
+/// then the members of the type around it, so a local `val repo` shadows a
+/// constructor's `val repo`. An object expression or a local class also sees
+/// what is around it; the search ends at a type that is a member of another or
+/// of the file.
+pub(crate) fn declared_kotlin<'a>(tree: &'a Tree, source: &str, cursor_byte: usize, name: &str) -> Option<Declared<'a>> {
     let mut scope = tree
         .root_node()
         .named_descendant_for_byte_range(cursor_byte, cursor_byte)?;
     loop {
-        if let Some(raw_type) = type_in_scope_kotlin(scope, source, cursor_byte, name) {
-            return Some(type_path(&raw_type));
+        if let Some(declared) = declared_in_scope_kotlin(scope, source, cursor_byte, name) {
+            return Some(declared);
         }
         let parent = scope.parent()?;
         let is_type = matches!(scope.kind(), "class_declaration" | "object_declaration" | "companion_object");

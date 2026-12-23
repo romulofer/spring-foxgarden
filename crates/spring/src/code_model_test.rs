@@ -381,12 +381,15 @@ fn java_variables_of_every_kind_of_scope_resolve() {
 /// in this file. The members that are not in it stay on the type's name.
 fn qualified(language_id: &str, source: &str, written: &str) -> Option<(String, String, MemberView, bool)> {
     let tree = if language_id == JAVA { java(source) } else { kotlin(source) };
-    let byte = source.find(written).unwrap() + written.len() - 1;
+    let byte = source.rfind(written).unwrap() + written.len() - 1;
     let receiver = written[..written.len() - 1].rsplit(|c: char| !is_identifier_char(c)).next().unwrap();
     let mut found = receiver_type(language_id, &tree, source, byte, receiver)?;
-    for step in std::mem::take(&mut found.steps) {
+    while !found.steps.is_empty() {
+        let step = found.steps.remove(0);
         if found.in_this_file {
+            let rest = found.steps;
             found = member_type(language_id, &tree, source, &found.type_name, &step)?;
+            found.steps.extend(rest);
         } else {
             found.type_name = format!("{}.{}", found.type_name, step.name);
         }
@@ -485,7 +488,7 @@ fn a_java_receiver_is_followed_through_its_members() {
         ("shop.mix(1).", None),
         ("shop.color().", None),
         // No file is called that.
-        ("shop.color.shade.all.", Some("Shade[]")),
+        ("shop.color.shade.all.", Some("Array<Shop.Shade>")),
         ("shop.nothing.", None),
         ("new Shop().color.", Some("Shop.Color")),
         ("new com.example.Shop.Shade().owner().", Some("Shop")),
@@ -546,4 +549,164 @@ fn a_name_the_file_does_not_declare_is_a_member_of_this() {
     assert_eq!((found.type_name.as_str(), found.view), ("Shop", MemberView::Inside));
     let steps: Vec<_> = found.steps.iter().map(|step| (step.name.as_str(), step.arguments)).collect();
     assert_eq!(steps, [("stock", None), ("count", Some(0))]);
+}
+
+#[test]
+fn a_java_variable_without_a_type_has_its_values() {
+    let shop = "class Shop {\n    Color color;\n    Shop next;\n    Shop find(int id) { return null; }\n    enum Color { RED }\n    void run(Object any) {\n        BODY\n    }\n}\n";
+    for (body, expected) in [
+        ("var x = find(1); x.y;", Some("Shop")),
+        ("var x = this.next.color; x.y;", Some("Shop.Color")),
+        ("var a = next; var x = a.find(2); x.color.y;", Some("Shop.Color")),
+        ("var x = (Shop) any; x.y;", Some("Shop")),
+        ("var next = next.color; next.y;", Some("Shop.Color")),
+        ("var x = Color.RED; x.y;", Some("Shop.Color")),
+        ("var x = 1 + find(1); x.y;", None),
+        ("var x = \"a\"; x.y;", None),
+        ("var x = x.next; x.y;", None),
+        ("for (var x : any) { x.y; }", Some("Object.iterator.next")),
+    ] {
+        let source = shop.replace("BODY", body);
+        let written = &body[body[..body.find(".y").unwrap()].rfind(' ').unwrap() + 1..body.find(".y").unwrap() + 1];
+        assert_eq!(followed(JAVA, &source, written).as_deref(), expected, "{body}");
+    }
+}
+
+#[test]
+fn java_patterns_resources_and_catches_declare_variables() {
+    for (body, expected) in [
+        ("if (any instanceof Shop x) { x.y; }", "Shop"),
+        ("if (any instanceof final Shop x && x.y) { }", "Shop"),
+        ("switch (any) { case Shop x -> x.y; }", "Shop"),
+        ("if (any instanceof Pair(Shop x, int b)) { x.y; }", "Shop"),
+        ("try (Shop x = open()) { x.y; }", "Shop"),
+        ("try (var x = new Shop()) { x.y; }", "Shop"),
+        ("try { } catch (Other x) { } catch (final Shop x) { x.y; }", "Shop"),
+    ] {
+        let source = format!("class Shop {{\n    void run(Object any) {{\n        {body}\n    }}\n}}\n");
+        let byte = source.find(".y").unwrap();
+        let found = receiver_type(JAVA, &java(&source), &source, byte, "x").unwrap();
+        assert_eq!((found.type_name.as_str(), found.steps.len()), (expected, 0), "{body}");
+    }
+}
+
+#[test]
+fn a_kotlin_variable_without_a_type_has_its_values() {
+    let shop = "class Shop(val color: Color?) {\n    enum class Color { RED }\n    val own = color\n    val loop = pool\n    val pool = loop\n    val sum = 1 + 2\n    fun find(id: Int): Shop? = null\n    fun first() = find(1)\n    fun run(any: Any) {\n        BODY\n    }\n}\n";
+    for (body, expected) in [
+        ("val x = find(1)\n        x.y", Some("Shop")),
+        ("val x = find(1) ?: return\n        x.y", Some("Shop")),
+        ("val x = find(1)!!\n        x.color.y", Some("Shop.Color")),
+        ("val x = any as Shop\n        x.y", Some("Shop")),
+        ("val x = Shop(null).own\n        x.y", Some("Shop.Color")),
+        ("this.first().own.y", Some("Shop.Color")),
+        ("val own = own\n        own.y", Some("Shop.Color")),
+        ("loop.y", None),
+        ("sum.y", None),
+        ("val x = 1 + 2\n        x.y", None),
+    ] {
+        let source = shop.replace("BODY", body);
+        let end = body.find(".y").unwrap();
+        let start = body[..end].rfind(char::is_whitespace).map_or(0, |blank| blank + 1);
+        assert_eq!(followed(KOTLIN, &source, &body[start..=end]).as_deref(), expected, "{body}");
+    }
+}
+
+/// What `body`, put in place of `BODY`, has before its `.y`.
+fn followed_in(language_id: &str, source: &str, body: &str) -> Option<String> {
+    let end = body.find(".y").unwrap();
+    let start = body[..end].rfind(|c: char| c.is_whitespace() || "({".contains(c)).map_or(0, |blank| blank + 1);
+    followed(language_id, &source.replace("BODY", body), &body[start..=end])
+}
+
+#[test]
+fn java_loop_and_lambda_variables_are_what_the_collection_holds() {
+    let shop = "import java.util.stream.Stream;\nclass Shop {\n    List<Shop> shops;\n    Map<String, ? extends Color> colors;\n    Shop[] all;\n    Color color;\n    Optional<Shop> next() { return null; }\n    Stream<Shop> stream() { return null; }\n    enum Color { RED }\n    void run(Object any) {\n        BODY\n    }\n}\n";
+    for (body, expected) in [
+        ("for (var x : shops) { x.y; }", Some("Shop")),
+        ("for (var x : all) { x.y; }", Some("Shop")),
+        ("for (var x : colors.values()) { x.y; }", Some("Shop.Color")),
+        ("for (var x : colors.entrySet()) { x.getValue().y; }", Some("Shop.Color")),
+        ("for (Color x : any) { x.y; }", Some("Shop.Color")),
+        ("shops.forEach(x -> x.y);", Some("Shop")),
+        ("shops.forEach((Color x) -> x.y);", Some("Shop.Color")),
+        ("shops.forEach((var x) -> x.y);", Some("Shop")),
+        ("shops.stream().filter(x -> true).map(x -> x.color.y);", Some("Shop.Color")),
+        ("shops.sort((a, b) -> b.y);", Some("Shop")),
+        ("colors.forEach((name, x) -> { x.y; });", Some("Shop.Color")),
+        ("next().ifPresent(x -> x.y);", Some("Shop")),
+        ("next().map(a -> { a.shops.forEach(x -> x.color.y); });", Some("Shop.Color")),
+        ("stream().findFirst().get().y;", Some("Shop")),
+        ("run(x -> x.y);", None),
+        ("Callback x = color -> color.y;", None),
+        ("shops.get(0).y;", Some("Shop")),
+        ("all[0].y;", Some("Shop")),
+        ("var x = all[0]; x.color.y;", Some("Shop.Color")),
+        ("var x = new ArrayList<Shop>(); x.get(0).y;", Some("Shop")),
+        ("((List<Shop>) any).get(0).y;", Some("Shop")),
+    ] {
+        assert_eq!(followed_in(JAVA, shop, body).as_deref(), expected, "{body}");
+    }
+}
+
+#[test]
+fn kotlin_loop_and_lambda_variables_are_what_the_collection_holds() {
+    let shop = "class Shop(val shops: List<Shop>?, val colors: Map<String, Color>, val color: Color) {\n    enum class Color { RED }\n    val later by lazy {\n        val other = shops\n        other\n    }\n    val given get() = color\n    val block: Shop\n        get() { return this }\n    val made by lazy { mutableListOf<Shop>() }\n    fun run(any: Any) {\n        BODY\n    }\n}\n";
+    for (body, expected) in [
+        ("for (x in shops) { x.y }", Some("Shop")),
+        ("for (x: Color in any) { x.y }", Some("Shop.Color")),
+        ("for ((a, x) in colors) { x.y }", Some("Shop.Color")),
+        ("for (shops in shops.first().shops) { shops.y }", Some("Shop")),
+        ("shops?.forEach { it.y }", Some("Shop")),
+        ("shops.forEach { x -> x.y }", Some("Shop")),
+        ("shops.map({ x -> x.y })", Some("Shop")),
+        ("shops.map { x: Color -> x.y }", Some("Shop.Color")),
+        ("shops.filter { true }.sortedBy { it.color.y }", Some("Shop.Color")),
+        ("shops.fold(1) { a, x -> x.y }", Some("Shop")),
+        ("shops.fold(1) { a, x -> a.y }", None),
+        ("shops.forEachIndexed { i, x -> x.y }", Some("Shop")),
+        ("colors.forEach { (a, x) -> x.y }", Some("Shop.Color")),
+        ("colors.forEach { it.value.y }", Some("Shop.Color")),
+        ("color.let { it.y }", Some("Shop.Color")),
+        ("shops.forEach { run { it.y } }", Some("Shop")),
+        ("shops.forEach { other { it.y } }", None),
+        ("shops.forEach { val x = it.color\n x.y }", Some("Shop.Color")),
+        ("shops.forEach { colors.values.forEach { it.y } }", Some("Shop.Color")),
+        ("shops[0].y", Some("Shop")),
+        ("colors[\"a]\"]!!.y", Some("Shop.Color")),
+        ("later.first().y", Some("Shop")),
+        ("given.y", Some("Shop.Color")),
+        ("made.first().y", Some("Shop")),
+        ("val x = ArrayList<Shop>(1)\n        x.first().y", Some("Shop")),
+        ("val x = mutableListOf<Shop>()\n        x.first().y", Some("Shop")),
+        ("val (a, x) = Shop(null, any, any)\n        x.values.first().y", Some("Shop.Color")),
+    ] {
+        assert_eq!(followed_in(KOTLIN, shop, body).as_deref(), expected, "{body}");
+    }
+}
+
+/// The repository itself declares neither.
+#[test]
+fn a_repository_gives_the_entity_it_is_written_with() {
+    let import = "import org.springframework.data.jpa.repository.JpaRepository;\n";
+    let step = |name: &str| MemberStep { name: name.to_string(), arguments: Some(1) };
+    let java_source = format!("{import}interface Orders extends JpaRepository<Order, Long> {{ }}\n");
+    let kotlin_source = format!("{import}interface Orders : Named, JpaRepository<Order, Long>\n");
+    for (language_id, source, tree) in
+        [(JAVA, &java_source, java(&java_source)), (KOTLIN, &kotlin_source, kotlin(&kotlin_source))]
+    {
+        let found = |name| member_type(language_id, &tree, source, "Orders", &step(name)).map(|found| found.type_name);
+        assert_eq!(found("findById").as_deref(), Some("Optional<Order>"));
+        assert_eq!(found("save").as_deref(), Some("Order"));
+        assert_eq!(found("unknown"), None);
+    }
+}
+
+/// `Order` of a project's own `List<Order>` is not told by its name.
+#[test]
+fn a_type_of_the_file_named_like_a_librarys_is_its_own() {
+    let source = "class Shop {\n    List<Shop> shops;\n    static class List<T> { Shop owner; }\n    void run() {\n        BODY\n    }\n}\n";
+    assert_eq!(followed_in(JAVA, source, "shops.y").as_deref(), Some("Shop.List"));
+    assert_eq!(followed_in(JAVA, source, "shops.owner.y").as_deref(), Some("Shop"));
+    assert_eq!(followed_in(JAVA, source, "shops.get(0).y"), None);
 }

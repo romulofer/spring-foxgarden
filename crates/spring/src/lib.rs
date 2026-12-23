@@ -52,6 +52,7 @@ mod doc_stub;
 pub mod java_release;
 mod java_settings;
 mod kotlin_members;
+mod library_types;
 mod lombok;
 mod missing_dependency;
 pub mod main_entry;

@@ -66,8 +66,24 @@ fn kotlins_safe_calls_and_assertions_join_links() {
 }
 
 #[test]
+fn an_index_is_a_call_of_get() {
+    assert_eq!(java("items[0].HERE;").as_deref(), Some("items get/1"));
+    assert_eq!(java("foo.items(1)[a[2]][3].bar.HERE;").as_deref(), Some("foo items/1 get/1 get/1 bar"));
+    assert_eq!(kotlin("grid[1, 2]!!.HERE").as_deref(), Some("grid get/2"));
+    assert_eq!(kotlin("prices[\"a]\"]?.HERE").as_deref(), Some("prices get/1"));
+}
+
+#[test]
+fn a_kotlin_lambda_after_a_call_is_an_argument() {
+    assert_eq!(kotlin("items.filter { it.a > 1 }.HERE").as_deref(), Some("items filter/1"));
+    assert_eq!(kotlin("items.fold(0) { a, b -> a }.foo.HERE").as_deref(), Some("items fold/2 foo"));
+    assert_eq!(kotlin("items\n        .map<Foo> { \"}\" }\n        .HERE").as_deref(), Some("items map/1"));
+    assert_eq!(kotlin("items.find { true }?.HERE").as_deref(), Some("items find/1"));
+}
+
+#[test]
 fn anything_else_is_no_chain() {
-    for expression in ["\"text\".HERE;", "items[0].HERE;", "1.HERE;", "foo.items[0].bar.HERE;", ").HERE;"] {
+    for expression in ["\"text\".HERE;", "1.HERE;", ").HERE;", "[0].HERE;", "items[].HERE;"] {
         assert_eq!(java(expression), None, "{expression}");
     }
     assert_eq!(kotlin("for (i in 1..foo.HERE)").as_deref(), Some("foo"));

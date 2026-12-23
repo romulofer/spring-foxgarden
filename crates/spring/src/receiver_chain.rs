@@ -1,5 +1,5 @@
 //! What is written before a `.`, link by link: `foo`, `bar` and `baz(1)` of
-//! `foo.bar.baz(1).`.
+//! `foo.bar.baz(1).`. An index is a call of `get`, as it is in Kotlin.
 //!
 //! Read backwards from the text rather than off the tree: a `.` still being
 //! typed often leaves the tree around it broken. The tree only tells which
@@ -12,18 +12,23 @@ use tree_sitter::{Node, Tree};
 pub(crate) struct Link<'a> {
     /// Empty for an expression in parentheses.
     pub name: &'a str,
+    /// Where the name starts, or an index's `[`.
     pub start: usize,
     /// How many arguments follow the name; `None` when it is not called.
     pub arguments: Option<usize>,
 }
 
 /// The links of the chain that ends at `end`, first to last. `None` when one
-/// of them is something else, such as a literal or `items[0]`.
+/// of them is something else, such as a literal.
 pub(crate) fn chain_before<'a>(tree: &Tree, source: &'a str, end: usize) -> Option<Vec<Link<'a>>> {
     let text = Text { tree, source };
-    let mut links = vec![text.link(end)?];
-    while let Some(dot) = text.dot_before(links[links.len() - 1].start) {
-        links.push(text.link(dot)?);
+    let mut links = Vec::new();
+    let mut end = Some(end);
+    while let Some(link_end) = end {
+        let link = text.link(link_end)?;
+        links.push(link);
+        // `items` comes right before the `[` of `items[0]`.
+        end = if source[link.start..].starts_with('[') { Some(link.start) } else { text.dot_before(link.start) };
     }
     links.reverse();
     Some(links)
@@ -52,16 +57,24 @@ impl<'a> Text<'_, 'a> {
     fn link(&self, end: usize) -> Option<Link<'a>> {
         let end = self.skip_blanks(end);
         let written = self.source[..end].trim_end_matches(['?', '!']);
-        let (name_end, arguments) = match self.open_parenthesis(written.len()) {
-            Some((open, count)) => (before_type_arguments(&self.source[..open]), Some(count)),
-            None => (written.len(), None),
+        if let Some((start, count)) = self.open_bracket(written.len(), '[', ']') {
+            return (count > 0).then_some(Link { name: "get", start, arguments: Some(count) });
+        }
+        // Kotlin's lambda after the parentheses, or without them.
+        let lambda = self.open_bracket(written.len(), '{', '}').map(|(open, _)| self.skip_blanks(open));
+        let call_end = lambda.unwrap_or(written.len());
+        let (name_end, arguments) = match (self.open_bracket(call_end, '(', ')'), lambda) {
+            (Some((open, count)), _) => (open, Some(count + usize::from(lambda.is_some()))),
+            (None, Some(_)) => (call_end, Some(1)),
+            (None, None) => (call_end, None),
         };
+        let name_end = if arguments.is_some() { before_type_arguments(&self.source[..name_end]) } else { name_end };
         let start = self.source[..name_end].trim_end_matches(is_identifier_char).len();
         let name = &self.source[start..name_end];
         let is_name = !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit());
         // The start of a string or a comment's last word is not a name.
         let is_code = self.text_node_at(start).is_none();
-        let is_group = name.is_empty() && arguments.is_some();
+        let is_group = name.is_empty() && arguments.is_some() && lambda.is_none();
         ((is_name || is_group) && is_code).then_some(Link { name, start, arguments })
     }
 
@@ -84,9 +97,10 @@ impl<'a> Text<'_, 'a> {
         }
     }
 
-    /// The `(` of the arguments that end at `end`, and how many there are.
-    fn open_parenthesis(&self, end: usize) -> Option<(usize, usize)> {
-        if !self.source[..end].ends_with(')') || self.text_node_at(end - 1).is_some() {
+    /// The `open` of the arguments that `close` ends at `end`, and how many
+    /// there are.
+    fn open_bracket(&self, end: usize, open: char, close: char) -> Option<(usize, usize)> {
+        if !self.source[..end].ends_with(close) || self.text_node_at(end - 1).is_some() {
             return None;
         }
         let (mut depth, mut commas, mut at) = (0usize, 0, end);
@@ -106,7 +120,7 @@ impl<'a> Text<'_, 'a> {
             }
             if depth == 0 {
                 let is_empty = self.source[start + 1..end - 1].trim().is_empty();
-                return (c == '(').then_some((start, if is_empty { 0 } else { commas + 1 }));
+                return (c == open).then_some((start, if is_empty { 0 } else { commas + 1 }));
             }
             at = start;
         }
