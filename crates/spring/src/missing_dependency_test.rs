@@ -37,9 +37,10 @@ const LOMBOK_SOURCE: &str = "package com.example;\nimport lombok.Data;\n@Data\np
 fn fixed(files: &[(&str, &str)], path: &str, source: &str, needle: &str) -> String {
     let (_dir, fixes) = fixes_for(files, path, source, needle);
     assert_eq!(fixes.len(), 1, "{fixes:?}");
-    let text = std::fs::read_to_string(&fixes[0].file).unwrap();
+    let file = fixes[0].file.as_ref().unwrap();
+    let text = std::fs::read_to_string(file).unwrap();
     let fixed = apply(&fixes[0], &text).expect("the fix applies");
-    std::fs::write(&fixes[0].file, &fixed).unwrap();
+    std::fs::write(file, &fixed).unwrap();
     assert_eq!(apply(&fixes[0], &fixed), None, "a second time there is nothing to add");
     fixed
 }
@@ -225,7 +226,7 @@ fn another_extensions_fix_is_not_answered() {
     let fix = ProjectFix {
         id: "something-else".to_string(),
         title: Vec::new(),
-        file: PathBuf::from("/p/pom.xml"),
+        file: Some(PathBuf::from("/p/pom.xml")),
         import: None,
     };
     assert_eq!(apply(&fix, &pom("")), None);
@@ -369,12 +370,12 @@ fn spring_boot_4s_test_starters_bring_in_the_general_one() {
     let boot = pom(&format!(
         "{BOOT_4_PARENT}  <dependencies>\n    <dependency>\n      <groupId>{BOOT}</groupId>\n      <artifactId>spring-boot-starter-webmvc-test</artifactId>\n    </dependency>\n  </dependencies>\n"
     ));
-    assert!(fixes_for(&[("pom.xml", &boot)], TEST, source, "assertThat").1.is_empty());
+    assert_eq!(dependencies_offered(&[("pom.xml", &boot)], source, "assertThat"), 0);
     let gradle = |starter: &str| {
         let script = format!(
             "plugins {{\n    id 'org.springframework.boot' version '4.2.0'\n    id 'io.spring.dependency-management' version '1.1.7'\n}}\ndependencies {{\n    testImplementation '{BOOT}:{starter}'\n}}\n"
         );
-        fixes_for(&[("build.gradle", &script)], TEST, source, "assertThat").1.len()
+        dependencies_offered(&[("build.gradle", &script)], source, "assertThat")
     };
     assert_eq!((gradle("spring-boot-starter-webmvc-test"), gradle("spring-boot-starter-webmvc")), (0, 1));
 }
@@ -385,6 +386,67 @@ fn a_test_library_declared_by_itself_is_not_missing() {
         "{BOOT_4_PARENT}  <dependencies>\n    <dependency>\n      <groupId>org.mockito</groupId>\n      <artifactId>mockito-core</artifactId>\n    </dependency>\n  </dependencies>\n"
     ));
     let source = "class T { void a() { mock(A.class); assertThat(1); } }";
-    let offered = |needle: &str| fixes_for(&[("pom.xml", &boot)], TEST, source, needle).1.len();
+    let offered = |needle: &str| dependencies_offered(&[("pom.xml", &boot)], source, needle);
     assert_eq!((offered("mock"), offered("assertThat")), (0, 1));
+}
+
+/// How many of the fixes `fixes_for` finds change the build file.
+fn dependencies_offered(files: &[(&str, &str)], source: &str, needle: &str) -> usize {
+    fixes_for(files, TEST, source, needle).1.iter().filter(|fix| fix.file.is_some()).count()
+}
+
+/// The English titles offered for `body`'s `needle` in a test of a module that
+/// declares `artifact`.
+fn titles_with(artifact: &str, head: &str, body: &str, needle: &str) -> Vec<String> {
+    let pom = pom(&format!(
+        "{BOOT_4_PARENT}  <dependencies>\n    <dependency>\n      <groupId>g</groupId>\n      <artifactId>{artifact}</artifactId>\n    </dependency>\n  </dependencies>\n"
+    ));
+    let source = format!("{head}class T {{ void a() {{ {body} }} }}");
+    let (_dir, fixes) = fixes_for(&[("pom.xml", &pom)], TEST, &source, needle);
+    assert!(fixes.iter().all(|fix| fix.file.is_none() == fix.title[0].text.starts_with("Import ")));
+    fixes.iter().map(|fix| LocalizedText::pick(&fix.title, "en-US").unwrap().to_string()).collect()
+}
+
+#[test]
+fn a_static_method_of_a_declared_test_library_is_only_imported() {
+    let offered = |body: &str, needle: &str| titles_with(TEST_STARTER, "", body, needle);
+    assert_eq!(offered("verify(a);", "verify"), ["Import Mockito.verify"]);
+    assert_eq!(offered("x(hasSize(3));", "hasSize"), ["Import Matchers.hasSize"]);
+    assert_eq!(offered("assertThat(1);", "assertThat"), ["Import Assertions.assertThat", "Import MatcherAssert.assertThat"]);
+    assert_eq!(
+        offered("fail();", "fail"),
+        ["Import org.assertj.core.api.Assertions.fail", "Import org.junit.jupiter.api.Assertions.fail"]
+    );
+    for (body, needle) in [("b.verify(a);", "verify"), ("int c = verify;", "verify"), ("own();", "own")] {
+        assert!(offered(body, needle).is_empty(), "{body}");
+    }
+}
+
+/// `get` says too little by itself.
+#[test]
+fn mock_mvcs_methods_are_imported_only_next_to_a_mock_mvc() {
+    let body = "mvc.perform(get(\"/\").with(csrf())).andExpect(status().isOk());";
+    let mvc = "import org.springframework.test.web.servlet.MockMvc;\n";
+    assert_eq!(titles_with(TEST_STARTER, mvc, body, "get"), ["Import MockMvcRequestBuilders.get"]);
+    assert_eq!(titles_with(TEST_STARTER, mvc, body, "status"), ["Import MockMvcResultMatchers.status"]);
+    assert!(titles_with(TEST_STARTER, "", body, "get").is_empty());
+    assert!(titles_with(TEST_STARTER, mvc, body, "csrf").is_empty(), "spring-security-test is not declared");
+    let security = "Import SecurityMockMvcRequestPostProcessors.csrf";
+    assert_eq!(titles_with("spring-security-test", mvc, body, "csrf"), [security]);
+}
+
+/// Only what the module has: another library's method is not there to import.
+#[test]
+fn a_test_library_declared_by_itself_gives_its_own_methods_alone() {
+    assert_eq!(titles_with("hamcrest", "", "assertThat(1);", "assertThat"), ["Import MatcherAssert.assertThat"]);
+    assert_eq!(titles_with("mockito-core", "", "x(any());", "any"), ["Import ArgumentMatchers.any"]);
+    assert!(titles_with("mockito-core", "", "x(hasSize(3));", "hasSize").is_empty());
+}
+
+/// The error is then about the arguments, say.
+#[test]
+fn a_static_method_that_is_imported_already_offers_nothing() {
+    for import in ["org.mockito.Mockito.verify", "org.mockito.Mockito.*"] {
+        assert!(titles_with(TEST_STARTER, &format!("import static {import};\n"), "verify(a);", "verify").is_empty(), "{import}");
+    }
 }

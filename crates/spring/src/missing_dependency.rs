@@ -1,7 +1,8 @@
 //! Adding the dependency an unresolved `import` comes from to the module's
 //! `pom.xml` or Gradle build file: `import lombok.Data;` in a project without
 //! Lombok. Also for a well-known name used without any import (`@Data`
-//! alone, a test's `assertThat(...)`), which the fix then imports too.
+//! alone, a test's `assertThat(...)`), which the fix then imports too. A
+//! static method of a test library that is there already is only imported.
 //!
 //! Only libraries whose coordinates are certain are known here (`LIBRARIES`):
 //! Lombok, and the Spring Boot starters where Spring Boot manages the
@@ -246,6 +247,59 @@ const STATIC_METHODS: &[&str] = &[
     "org.mockito.Mockito.when",
 ];
 
+/// More static methods, whose names say too little to add a library for, but
+/// which a test that has the library is likely to mean.
+const MORE_STATIC_METHODS: &[(&str, &[&str])] = &[
+    ("org.assertj.core.api.Assertions", &["entry", "fail", "tuple", "within"]),
+    (
+        "org.junit.jupiter.api.Assertions",
+        &["assertLinesMatch", "assertThrowsExactly", "assertTimeoutPreemptively", "fail"],
+    ),
+    ("org.junit.jupiter.api.Assumptions", &["assumeFalse", "assumeTrue", "assumingThat"]),
+    ("org.junit.jupiter.api.DynamicTest", &["dynamicTest"]),
+    (
+        "org.mockito.ArgumentMatchers",
+        &[
+            "any", "anyBoolean", "anyCollection", "anyInt", "anyList", "anyLong", "anyMap", "anySet", "anyString",
+            "argThat", "eq", "isNull", "notNull",
+        ],
+    ),
+    ("org.mockito.BDDMockito", &["then", "willAnswer", "willDoNothing", "willReturn", "willThrow"]),
+    (
+        "org.mockito.Mockito",
+        &[
+            "atLeast", "atLeastOnce", "atMost", "clearInvocations", "doCallRealMethod", "inOrder", "mockStatic", "only",
+            "reset", "timeout",
+        ],
+    ),
+    (
+        "org.springframework.test.web.servlet.request.MockMvcRequestBuilders",
+        &["asyncDispatch", "delete", "get", "head", "multipart", "options", "patch", "post", "put"],
+    ),
+    (
+        "org.springframework.test.web.servlet.result.MockMvcResultMatchers",
+        &[
+            "content", "cookie", "flash", "forwardedUrl", "handler", "header", "jsonPath", "model", "redirectedUrl",
+            "redirectedUrlPattern", "request", "status", "view", "xpath",
+        ],
+    ),
+    ("org.springframework.test.web.servlet.result.MockMvcResultHandlers", &["log", "print"]),
+    (
+        "org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors",
+        &["anonymous", "csrf", "httpBasic", "jwt", "user"],
+    ),
+    ("org.hamcrest.MatcherAssert", &["assertThat"]),
+    (
+        "org.hamcrest.Matchers",
+        &[
+            "allOf", "any", "anyOf", "closeTo", "contains", "containsInAnyOrder", "containsString", "empty", "endsWith",
+            "equalTo", "everyItem", "greaterThan", "greaterThanOrEqualTo", "hasEntry", "hasItem", "hasItems", "hasKey",
+            "hasProperty", "hasSize", "instanceOf", "is", "lessThan", "lessThanOrEqualTo", "matchesPattern", "not",
+            "notNullValue", "nullValue", "startsWith",
+        ],
+    ),
+];
+
 /// Other types recognized without an import.
 const TYPES: &[&str] = &[
     "org.springframework.data.jpa.repository.JpaRepository",
@@ -261,10 +315,15 @@ const TYPES: &[&str] = &[
 const FIRST_JAKARTA_BOOT: u32 = 3;
 
 /// The fix for the unresolved name at `byte` in `file`, when it comes from a
-/// library the module does not declare.
+/// library the module does not declare, or the imports of the static methods
+/// of that name in the test libraries it does.
 pub fn fixes(language_id: &str, file: &Path, source: &str, byte: usize) -> Vec<ProjectFix> {
     if language_id != JAVA && language_id != KOTLIN {
         return Vec::new();
+    }
+    let imports = static_imports(language_id, file, source, byte);
+    if !imports.is_empty() {
+        return imports;
     }
     // Before any file is read: most errors are not about a library's name.
     let (path, import) = match imported_name_at(source, byte) {
@@ -299,12 +358,7 @@ pub fn fixes(language_id: &str, file: &Path, source: &str, byte: usize) -> Vec<P
     {
         return Vec::new();
     }
-    let has_its_own = TEST_LIBRARIES
-        .iter()
-        .filter(|(package, _)| is_in_package(&path, package))
-        .flat_map(|(_, artifacts)| *artifacts)
-        .any(|artifact| build.declares(artifact) == Some(true));
-    if has_its_own {
+    if build.declares_test_library_of(&path) {
         return Vec::new();
     }
     let Some(artifact) = build.artifact_to_add(library) else {
@@ -321,20 +375,82 @@ pub fn fixes(language_id: &str, file: &Path, source: &str, byte: usize) -> Vec<P
     vec![ProjectFix {
         id: library.artifact.to_string(),
         title: vec![LocalizedText::new("en-US", &english), LocalizedText::new("pt-BR", &portuguese)],
-        file: build_file,
+        file: Some(build_file),
         import,
     }]
+}
+
+/// The imports of the static methods called like the one at `byte`, of the
+/// test libraries the module declares. jdt.ls has no quick fix for these.
+fn static_imports(language_id: &str, file: &Path, source: &str, byte: usize) -> Vec<ProjectFix> {
+    if language_id != JAVA || !is_test_source(file) || !is_unqualified_call(source, byte) {
+        return Vec::new();
+    }
+    let Some(name) = name_at(source, byte) else {
+        return Vec::new();
+    };
+    let more = MORE_STATIC_METHODS
+        .iter()
+        .filter(|(_, methods)| methods.contains(&name))
+        .map(|(class, _)| format!("{class}.{name}"));
+    let mut paths: Vec<String> = STATIC_METHODS
+        .iter()
+        .filter(|path| simple_name(path) == name)
+        .map(|path| path.to_string())
+        .chain(more)
+        // `get` and the like mean MockMvc's only next to one.
+        .filter(|path| !path.contains("MockMvc") || source.contains("MockMvc"))
+        .collect();
+    // An error on a name that is imported is about something else.
+    let is_imported = |path: &String| {
+        imports_all_of_its_package(source, path) || source.lines().filter_map(import_path).any(|import| import == path)
+    };
+    if paths.is_empty() || paths.iter().any(is_imported) {
+        return Vec::new();
+    }
+    let Some(build) = file.parent().and_then(module_build_file).and_then(|build_file| {
+        let text = std::fs::read_to_string(&build_file).ok()?;
+        Build::around(&build_file, &text)
+    }) else {
+        return Vec::new();
+    };
+    paths.retain(|path| {
+        let declared = library_providing(path).is_some_and(|library| build.declares(library.artifact) == Some(true));
+        declared || build.declares_test_library_of(path)
+    });
+    let short = |path: &str| class_and_method(path).to_string();
+    let titles: Vec<String> = paths
+        .iter()
+        .map(|path| {
+            let is_shared = paths.iter().filter(|other| short(other) == short(path)).count() > 1;
+            if is_shared { path.clone() } else { short(path) }
+        })
+        .collect();
+    paths
+        .into_iter()
+        .zip(titles)
+        .map(|(path, title)| ProjectFix {
+            id: "static-import".to_string(),
+            title: vec![
+                LocalizedText::new("en-US", &format!("Import {title}")),
+                LocalizedText::new("pt-BR", &format!("Importar {title}")),
+            ],
+            file: None,
+            import: Some(path),
+        })
+        .collect()
 }
 
 /// `text`, the current text of `fix.file`, with the dependency added. `None`
 /// when it already has it, or cannot be edited safely.
 pub fn apply(fix: &ProjectFix, text: &str) -> Option<String> {
     let library = LIBRARIES.iter().find(|library| library.artifact == fix.id)?;
-    let build = Build::around(&fix.file, text)?;
+    let file = fix.file.as_ref()?;
+    let build = Build::around(file, text)?;
     let artifact = build.artifact_to_add(library)?;
     match build.tool {
         Tool::Maven => add_to_pom(text, library, artifact, &build),
-        Tool::Gradle => add_to_gradle(text, library, artifact, &build, fix.file.extension().is_some_and(|e| e == "kts")),
+        Tool::Gradle => add_to_gradle(text, library, artifact, &build, file.extension().is_some_and(|e| e == "kts")),
     }
 }
 
@@ -378,8 +494,16 @@ fn well_known_name_at(language_id: &str, source: &str, byte: usize) -> Option<St
     if before.trim_end().ends_with('.') {
         return None;
     }
-    let is_call = || source[byte + name.len()..].trim_start().starts_with('(');
-    named(TYPES).or_else(|| named(STATIC_METHODS).filter(|_| language_id == JAVA && is_call()))
+    named(TYPES).or_else(|| named(STATIC_METHODS).filter(|_| language_id == JAVA && is_unqualified_call(source, byte)))
+}
+
+/// Whether a method is called at `byte` by its name alone.
+fn is_unqualified_call(source: &str, byte: usize) -> bool {
+    let (Some(before), Some(name)) = (source.get(..byte), name_at(source, byte)) else {
+        return false;
+    };
+    let is_name = source[byte..].starts_with(name) && !before.trim_end().ends_with('.');
+    is_name && source[byte + name.len()..].trim_start().starts_with('(')
 }
 
 /// Whether the `@Value` at `byte` is written like Lombok's, which marks a
@@ -395,12 +519,13 @@ fn name_in_title(path: &str) -> &str {
     if SHARED_ANNOTATIONS.contains(&path) {
         return path;
     }
-    if STATIC_METHODS.contains(&path)
-        && let Some((class, _)) = path.rsplit_once('.')
-    {
-        return &path[class.len() - simple_name(class).len()..];
-    }
-    simple_name(path)
+    if STATIC_METHODS.contains(&path) { class_and_method(path) } else { simple_name(path) }
+}
+
+/// `Assertions.fail` of `org.junit.jupiter.api.Assertions.fail`.
+fn class_and_method(path: &str) -> &str {
+    let class = path.rsplit_once('.').map_or(path, |(class, _)| class);
+    &path[class.len() - simple_name(class).len()..]
 }
 
 fn simple_name(path: &str) -> &str {
@@ -525,6 +650,16 @@ impl Build {
             }
         }
         Some(false)
+    }
+
+    /// Whether it declares by itself the library of the test starter's that
+    /// `path` is in.
+    fn declares_test_library_of(&self, path: &str) -> bool {
+        TEST_LIBRARIES
+            .iter()
+            .filter(|(package, _)| is_in_package(path, package))
+            .flat_map(|(_, artifacts)| *artifacts)
+            .any(|artifact| self.declares(artifact) == Some(true))
     }
 
     /// Whether Spring Boot decides the versions of the libraries it knows.
