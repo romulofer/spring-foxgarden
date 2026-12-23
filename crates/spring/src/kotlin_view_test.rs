@@ -1,0 +1,242 @@
+use std::path::{Path, PathBuf};
+
+use fg_extension::{ReceiverType, TypeLibrary};
+
+use super::*;
+use crate::library_types::call;
+use crate::test_classes::{class, jar, jdk, kotlin_stdlib};
+use crate::{JAVA, KOTLIN};
+
+const OBJECT_CLASS: &str = "java/lang/Object
+    toString ()Ljava/lang/String;
+    getClass ()Ljava/lang/Class<*>;";
+const STRING: &str = "java/lang/String
+    length ()I
+    strip ()Ljava/lang/String;";
+const COLLECTION: &str = "interface java/util/Collection <E:Ljava/lang/Object;>Ljava/lang/Object;Ljava/lang/Iterable<TE;>;
+    size ()I
+    stream ()Ljava/util/stream/Stream<TE;>;
+    toArray ()[Ljava/lang/Object;";
+const LIST: &str = "interface java/util/List <E:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/Collection<TE;>;
+    get (I)TE;
+    remove (I)TE;";
+const ARRAY_LIST: &str = "java/util/ArrayList <E:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/List<TE;>;
+    size ()I
+    remove (I)TE;
+    trimToSize ()V
+    toString ()Ljava/lang/String;";
+const MAP: &str = "interface java/util/Map <K:Ljava/lang/Object;V:Ljava/lang/Object;>Ljava/lang/Object;
+    put (TK;TV;)TV;
+    putIfAbsent (TK;TV;)TV;";
+
+fn open(dir: &Path) -> JvmLibrary {
+    jdk(&dir.join("jdk"), 21, &[OBJECT_CLASS, STRING, COLLECTION, LIST, ARRAY_LIST, MAP]);
+    let shop = dir.join("shop.jar");
+    let classes = [
+        (
+            "shop/Order.class",
+            class("shop/Order Ljava/lang/Object;Ljava/lang/Comparable<Lshop/Order;>;\n getTags ()Ljava/util/List<Ljava/lang/String;>;\n static NONE Lshop/Order;\n static Companion Lshop/Order$Companion;\n type Companion\n type Line"),
+        ),
+        ("shop/Order$Companion.class", class("shop/Order$Companion\n open ()Lshop/Order;")),
+    ];
+    jar(&shop, &classes.each_ref().map(|(name, bytes)| (*name, &bytes[..])));
+    JvmLibrary::open(dir, &[shop, kotlin_stdlib(dir)], || vec![dir.join("jdk")]).unwrap()
+}
+
+/// `trim(): String` for each member, those every value has left out.
+fn listed(library: &JvmLibrary, type_name: &str, view: MemberView) -> Vec<String> {
+    let members = library.members(KOTLIN, type_name, view).unwrap().into_iter().filter(|member| !member.is_common);
+    members.map(written).collect()
+}
+
+fn written(member: TypeMember) -> String {
+    let params: Vec<String> = member.params.into_iter().map(|(type_text, _)| type_text).collect();
+    let params = if member.kind == MemberKind::Method { format!("({})", params.join(", ")) } else { String::new() };
+    format!("{}{params}: {}", member.name, member.type_text)
+}
+
+#[test]
+fn a_string_has_kotlins_members_and_the_functions_that_extend_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = open(dir.path());
+
+    // `trim` is listed once, with parameters, and not a `CharSequence`'s too.
+    let expected = [
+        "get(Int): Char",
+        "compareTo(String): Int",
+        "length: Int",
+        "trim((Char) -> Boolean): String",
+        "split(String..., Boolean): List<String>",
+        "lastIndex: Int",
+        "atLeast(String): String",
+        "each(Int): String",
+    ];
+    // By Kotlin's name and by the JDK's.
+    assert_eq!(listed(&library, "kotlin.String", MemberView::Outside), expected);
+    assert_eq!(listed(&library, "java.lang.String", MemberView::Outside), expected);
+    let common = library.members(KOTLIN, "kotlin.String", MemberView::Outside).unwrap().into_iter().filter(|member| member.is_common);
+    assert_eq!(
+        common.map(written).collect::<Vec<_>>(),
+        ["toString(): String", "equals(Any?): Boolean", "hash(): Int", "let((String) -> R): R"]
+    );
+    assert_eq!(listed(&library, "kotlin.String", MemberView::Static), ["format(String, Any?...): String"]);
+    assert_eq!(listed(&library, "kotlin.Int", MemberView::Static), ["MAX_VALUE: Int"]);
+    assert!(library.members(KOTLIN, "kotlin.Nowhere", MemberView::Outside).is_none());
+    assert!(library.has_type("kotlin.collections.List<Order>") && !library.has_type("kotlin.Nowhere"));
+}
+
+#[test]
+fn a_collection_has_the_functions_its_values_allow() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = open(dir.path());
+    let common = [
+        "filter((Order) -> Boolean): List<Order>",
+        "map((Order) -> R): List<R>",
+        "filterNotNull(): List<Order>",
+        // Of a type of the project's it is not known.
+        "sorted(): List<Order>",
+    ];
+
+    let of_orders = listed(&library, "kotlin.collections.List<Order>", MemberView::Outside);
+    assert_eq!(of_orders[..5], ["get(Int): Order", "size: Int", "stream(): Stream<Order>", "iterator(): Iterator<Order>", "firstOrNull(): Order?"]);
+    assert_eq!(of_orders[5..9], common);
+    assert_eq!(of_orders[9..], ["onEach((Order) -> Unit): List<Order>"]);
+    // Java's can be changed.
+    assert_eq!(listed(&library, "java.util.List<Order>", MemberView::Outside)[..2], ["removeAt(Int): Order", "add(Order): Boolean"]);
+
+    let has = |type_name: &str, member: &str| listed(&library, type_name, MemberView::Outside).iter().any(|listed| listed == member);
+    assert!(has("kotlin.collections.List<kotlin.Int>", "sum(): Int") && has("java.util.List<java.lang.Integer>", "sum(): Int"));
+    assert!(!has("kotlin.collections.List<kotlin.String>", "sum(): Int") && !has("kotlin.collections.List<?>", "sum(): Int"));
+    assert!(!has("kotlin.collections.List<kotlin.Int?>", "sum(): Int"));
+    assert!(has("kotlin.collections.List<java.util.List<Order>>", "flatten(): List<Order>"));
+    assert!(has("kotlin.collections.List<shop.Order>", "sorted(): List<Order>"));
+    assert!(!has("kotlin.collections.List<kotlin.collections.List<Order>>", "sorted(): List<List<Order>>"));
+    assert!(has("kotlin.collections.List<Order?>", "filterNotNull(): List<Order>"));
+    assert!(has("kotlin.collections.List<out Order>", "get(Int): Order"));
+    assert!(has("kotlin.collections.MutableMap<Long, Order>", "putIfAbsent(Long, Order): Order?"));
+}
+
+#[test]
+fn a_class_of_the_jdk_has_kotlins_names_for_what_it_inherits() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = open(dir.path());
+
+    let of_list = listed(&library, "java.util.ArrayList<Order>", MemberView::Outside);
+    assert_eq!(of_list[..4], ["trimToSize(): ", "removeAt(Int): Order", "add(Order): Boolean", "get(Int): Order"]);
+    for java in ["size(", "remove(", "toArray(", "toString("] {
+        assert!(!of_list.iter().any(|member| member.starts_with(java)), "{java} in {of_list:?}");
+    }
+    let of_order = listed(&library, "shop.Order", MemberView::Outside);
+    assert_eq!(of_order, ["tags: List<String>", "compareTo(Order): Int", "atLeast(Order): Order"]);
+    assert_eq!(listed(&library, "shop.Order", MemberView::Static)[..3], ["open(): Order", "Companion: class", "Line: class"]);
+    // `super.` has no functions that extend it.
+    assert_eq!(listed(&library, "shop.Order", MemberView::Inherited)[2..], of_order[..2]);
+}
+
+#[test]
+fn a_chain_goes_through_kotlins_types_and_functions() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = open(dir.path());
+    let of = |type_name: &str, name: &str, arguments: Option<usize>, returns: Option<&str>| {
+        let returns = returns.map(|type_name| {
+            Box::new(ReceiverType {
+                type_name: type_name.to_string(),
+                source_name: String::new(),
+                view: MemberView::Outside,
+                in_this_file: false,
+                library_names: Vec::new(),
+                steps: Vec::new(),
+            })
+        });
+        let step = MemberStep { arguments, returns, ..call(name) };
+        library.member_type(KOTLIN, type_name, &step).map(|(written, _)| written)
+    };
+
+    for (type_name, name, arguments, returns, expected) in [
+        ("kotlin.String", "length", None, None, Some("kotlin.Int")),
+        ("kotlin.String", "length", Some(0), None, None),
+        ("java.lang.String", "trim", Some(0), None, Some("kotlin.String")),
+        ("kotlin.CharSequence", "trim", Some(0), None, Some("kotlin.CharSequence")),
+        ("kotlin.String", "split", Some(1), None, Some("kotlin.collections.List<kotlin.String>")),
+        ("kotlin.String", "split", Some(4), None, Some("kotlin.collections.List<kotlin.String>")),
+        // Deprecated, but it can still be called.
+        ("kotlin.String", "toUpperCase", Some(0), None, Some("kotlin.String")),
+        ("kotlin.String", "gone", Some(0), None, None),
+        ("kotlin.String", "each", Some(1), None, Some("kotlin.String")),
+        ("kotlin.String", "format", Some(3), None, Some("kotlin.String")),
+        ("kotlin.Int", "MAX_VALUE", None, None, Some("kotlin.Int")),
+        ("kotlin.collections.List<Order>", "firstOrNull", Some(0), None, Some("Order")),
+        ("kotlin.collections.List<Order>", "map", Some(1), Some("Customer"), Some("kotlin.collections.List<Customer>")),
+        ("kotlin.collections.List<Order>", "map", Some(1), None, Some("kotlin.collections.List<?>")),
+        ("kotlin.collections.List<Order>", "component1", Some(0), None, Some("Order")),
+        ("kotlin.collections.List<Order>", "stream", Some(0), None, Some("java.util.stream.Stream<Order>")),
+        ("kotlin.collections.List<Order>", "toArray", Some(0), None, None),
+        ("java.util.ArrayList<Order>", "size", None, None, Some("kotlin.Int")),
+        ("kotlin.collections.Map<Long, Order>", "entries", None, None, Some("kotlin.collections.Set<kotlin.collections.Map.Entry<Long, Order>>")),
+        ("kotlin.collections.Map", "Entry", None, None, Some("kotlin.collections.Map.Entry")),
+        ("Order", "let", Some(1), Some("Customer"), None),
+        ("java.lang.Object", "let", Some(1), Some("Customer"), Some("Customer")),
+        ("shop.Order", "tags", None, None, Some("kotlin.collections.MutableList<kotlin.String>")),
+        ("shop.Order", "open", Some(0), None, Some("shop.Order")),
+        ("shop.Order", "Line", None, None, Some("shop.Order.Line")),
+    ] {
+        assert_eq!(of(type_name, name, arguments, returns).as_deref(), expected, "{type_name} {name}");
+    }
+}
+
+/// The project's types have those functions too, but only the project knows
+/// which type it is.
+#[test]
+fn what_every_value_has_is_told_for_any_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = open(dir.path());
+
+    let members = library.members(KOTLIN, "java.lang.Object", MemberView::Outside).unwrap();
+    assert!(members.iter().all(|member| member.is_common));
+    let members: Vec<String> = members.into_iter().map(written).collect();
+    assert_eq!(members, ["equals(Any?): Boolean", "toString(): String", "hash(): Int", "let((T) -> R): R"]);
+}
+
+/// What a Kotlin source of the project calls `String` is Java's to a Java file.
+#[test]
+fn java_sees_the_jdks_type_behind_kotlins() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = open(dir.path());
+
+    let members = library.members(JAVA, "kotlin.String", MemberView::Outside).unwrap().into_iter();
+    assert_eq!(members.filter(|member| !member.is_common).map(written).collect::<Vec<_>>(), ["length(): int", "strip(): String"]);
+    let strip = library.member_type(JAVA, "kotlin.String", &call("strip")).unwrap();
+    assert_eq!(strip.0, "java.lang.String");
+    let first = library.member_type(JAVA, "kotlin.collections.List<Order>", &MemberStep { arguments: Some(1), ..call("get") });
+    assert_eq!(first.unwrap().0, "Order");
+}
+
+/// Set `FOXGARDEN_JDK` to a JDK 9 or later and `FOXGARDEN_KOTLIN_STDLIB` to a
+/// `kotlin-stdlib` jar.
+#[test]
+#[ignore = "needs a real JDK and Kotlin's standard library"]
+fn the_real_standard_library_tells_its_types_members() {
+    let path = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+    let library = JvmLibrary::open(Path::new(""), &[path("FOXGARDEN_KOTLIN_STDLIB")], || vec![path("FOXGARDEN_JDK")]).unwrap();
+
+    for (type_name, members) in [
+        (
+            "kotlin.String",
+            &["length: Int", "isNotBlank(): Boolean", "uppercase(Locale): String", "toIntOrNull(Int): Int?", "lines(): List<String>"][..],
+        ),
+        (
+            "kotlin.collections.List<Order>",
+            &["filter((Order) -> Boolean): List<Order>", "map((Order) -> R): List<R>", "groupBy((Order) -> K): Map<K, List<Order>>", "lastIndex: Int"],
+        ),
+        ("java.util.ArrayList<kotlin.Int>", &["size: Int", "sum(): Int", "ensureCapacity(Int): ", "sortBy((Int) -> R?): "]),
+        ("java.io.File", &["readText(Charset): String", "name: String"]),
+        ("kotlin.IntArray", &["average(): Double", "size: Int"]),
+        ("java.lang.IllegalStateException", &["message: String?", "stackTraceToString(): String"]),
+    ] {
+        let listed = listed(&library, type_name, MemberView::Outside);
+        for member in members {
+            assert!(listed.iter().any(|listed| listed == member), "{member} of {type_name} in {listed:#?}");
+        }
+        assert!(!listed.iter().any(|listed| listed.starts_with("sumBy") || listed.starts_with("toUpperCase")), "{type_name}");
+    }
+}

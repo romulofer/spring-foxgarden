@@ -15,7 +15,10 @@ use crate::class_file::{
 use crate::jar_index::JarIndex;
 use crate::java_settings::{JavaSettings, jdk_major};
 use crate::jimage::JImage;
-use crate::library_types::{name_and_arguments, name_in_full, without_wildcard};
+use crate::kotlin_library::KotlinLibrary;
+use crate::kotlin_names::{in_java, shown_in_kotlin};
+use crate::kotlin_view::KotlinView;
+use crate::library_types::{is_kotlins_own, name_and_arguments, name_in_full, without_wildcard};
 use crate::type_names::starts_with_a_capital;
 use crate::type_signature::{
     MethodType, OBJECT, TypeArguments, class_signature, dotted, field_type, match_parameters, method_type,
@@ -23,7 +26,7 @@ use crate::type_signature::{
 };
 
 /// How many types a type's members are gathered from.
-const MAX_SUPERTYPES: usize = 64;
+pub(crate) const MAX_SUPERTYPES: usize = 64;
 
 /// The JDK's own classes.
 enum Jdk {
@@ -37,21 +40,23 @@ enum Jdk {
 pub(crate) struct JvmLibrary {
     jdk: Jdk,
     jars: JarIndex,
+    /// `None` for a project without Kotlin's standard library.
+    kotlin: Option<KotlinLibrary>,
     /// The classes asked for so far, by their files' names.
     known: Mutex<HashMap<String, Option<Arc<ClassFile>>>>,
 }
 
 /// A class with what its type parameters stand for.
 #[derive(Clone)]
-struct Type {
-    class: Arc<ClassFile>,
+pub(crate) struct Type {
+    pub class: Arc<ClassFile>,
     arguments: TypeArguments,
 }
 
 /// A method as it is with those.
-struct Method<'a> {
-    member: &'a Member,
-    type_: MethodType,
+pub(crate) struct Method<'a> {
+    pub member: &'a Member,
+    pub type_: MethodType,
 }
 
 impl JvmLibrary {
@@ -69,7 +74,8 @@ impl JvmLibrary {
         if matches!(jdk, Jdk::Missing) && classpath.is_empty() {
             return None;
         }
-        Some(Self { jdk, jars, known: Mutex::default() })
+        let kotlin = KotlinLibrary::open(classpath);
+        Some(Self { jdk, jars, kotlin, known: Mutex::default() })
     }
 
     /// The class of `class_name`, `java/util/Map$Entry`.
@@ -93,7 +99,7 @@ impl JvmLibrary {
     }
 
     /// The type `written` in full: `java.util.Map.Entry<Long, Order>`.
-    fn find(&self, written: &str) -> Option<Type> {
+    pub(crate) fn find(&self, written: &str) -> Option<Type> {
         let (name, arguments) = name_and_arguments(written).unwrap_or((written.trim_end_matches('?'), Vec::new()));
         // Of the names a path may stand for, the one with the fewest types
         // around it: `a/B/C`, then `a/B$C`.
@@ -136,7 +142,7 @@ impl JvmLibrary {
 
     /// The type whose members Kotlin lists after `found`'s name: its companion,
     /// or the `object` it is.
-    fn kotlin_object(&self, found: &Type) -> Option<Type> {
+    pub(crate) fn kotlin_object(&self, found: &Type) -> Option<Type> {
         let class = &found.class;
         let is_object = class.fields.iter().any(|field| {
             field.name == "INSTANCE" && field.access & STATIC != 0 && field.signature == format!("L{};", class.name)
@@ -194,16 +200,21 @@ fn type_with(class: Arc<ClassFile>, arguments: Vec<String>) -> Type {
 }
 
 impl Type {
-    fn supertypes(&self) -> Vec<String> {
+    pub fn supertypes(&self) -> Vec<String> {
         let signature = self.class.signature.as_deref().and_then(|signature| class_signature(signature, &self.arguments));
         signature.map_or_else(|| self.class.supertypes.iter().map(|name| dotted(name)).collect(), |found| found.supertypes)
+    }
+
+    /// Whether a type called `name` is declared inside.
+    pub fn has_nested(&self, name: &str) -> bool {
+        self.class.nested.iter().any(|(nested, _)| nested == name)
     }
 
     fn is(&self, flag: u16) -> bool {
         self.class.access & flag != 0
     }
 
-    fn methods(&self) -> impl Iterator<Item = Method<'_>> {
+    pub fn methods(&self) -> impl Iterator<Item = Method<'_>> {
         self.class
             .methods
             .iter()
@@ -235,38 +246,36 @@ fn is_seen(access: u16, owner: &Type, is_own: bool, view: MemberView) -> bool {
 
 impl TypeLibrary for JvmLibrary {
     fn has_type(&self, type_name: &str) -> bool {
-        self.find(type_name).is_some()
+        let name = type_name.split('<').next().unwrap_or(type_name).trim_end_matches('?');
+        self.kotlin.as_ref().is_some_and(|kotlin| kotlin.class(name).is_some()) || self.find(type_name).is_some()
     }
 
     fn members(&self, language_id: &str, type_name: &str, view: MemberView) -> Option<Vec<TypeMember>> {
-        let found = self.find(type_name)?;
         let is_kotlin = language_id == KOTLIN;
-        let mut members = Vec::new();
-        if view == MemberView::Static {
-            if is_kotlin && let Some(object) = self.kotlin_object(&found) {
-                members.extend(self.members_seen(object, MemberView::Outside, is_kotlin));
-            }
-            for (name, access) in found.class.nested.iter().filter(|(_, access)| access & PUBLIC != 0) {
-                members.push(TypeMember {
-                    name: name.clone(),
-                    kind: MemberKind::Type,
-                    type_text: type_keyword(*access).to_string(),
-                    params: Vec::new(),
-                    read_only: false,
-                    is_common: false,
-                });
-            }
+        if is_kotlin && let Some(kotlin) = &self.kotlin {
+            return KotlinView::new(self, kotlin).members(type_name, view);
         }
-        members.extend(self.members_seen(found, view, is_kotlin));
+        let found = self.find(&in_java(type_name))?;
+        if is_kotlin && is_kotlins_own(&dotted(&found.class.name)) {
+            return None;
+        }
+        if view != MemberView::Static {
+            return Some(self.members_seen(found, view, is_kotlin));
+        }
+        let object = if is_kotlin { self.kotlin_object(&found) } else { None };
+        let mut members = object.map_or_else(Vec::new, |object| self.members_seen(object, MemberView::Outside, is_kotlin));
+        members.extend(self.statics(&found, is_kotlin));
         Some(members)
     }
 
     fn member_type(&self, language_id: &str, type_name: &str, step: &MemberStep) -> Option<(String, MemberView)> {
-        let found = self.find(type_name)?;
         let is_kotlin = language_id == KOTLIN;
-        let nested = format!("{}${}", found.class.name, step.name);
-        if step.arguments.is_none() && found.class.nested.iter().any(|(name, _)| *name == step.name) {
-            return Some((dotted(&nested), MemberView::Static));
+        if is_kotlin && let Some(kotlin) = &self.kotlin {
+            return KotlinView::new(self, kotlin).member_type(type_name, step);
+        }
+        let found = self.find(&in_java(type_name))?;
+        if step.arguments.is_none() && found.has_nested(&step.name) {
+            return Some((dotted(&format!("{}${}", found.class.name, step.name)), MemberView::Static));
         }
         let object = if is_kotlin { self.kotlin_object(&found) } else { None };
         let types = [Some(found), object].into_iter().flatten().flat_map(|found| self.with_supertypes(found));
@@ -276,57 +285,111 @@ impl TypeLibrary for JvmLibrary {
 }
 
 impl JvmLibrary {
-    /// The members of `found` and its supertypes as `view` shows them. Of those
-    /// that would read the same in a list, and of a method and the ones it
-    /// overrides, one is kept.
+    /// The members of `found` and its supertypes as `view` shows them.
     fn members_seen(&self, found: Type, view: MemberView, is_kotlin: bool) -> Vec<TypeMember> {
-        let mut members: Vec<TypeMember> = Vec::new();
-        let mut signatures: HashSet<(String, Vec<String>)> = HashSet::new();
+        let mut listed = Listed::default();
         let owners = self.with_supertypes(found);
         let everyones: Vec<(String, Vec<String>)> = owners
             .last()
             .filter(|object| is_object(object))
             .map(|object| object.methods().map(|method| (method.member.name.clone(), method.type_.arguments)).collect())
             .unwrap_or_default();
+        listed.common = everyones;
         for (at, owner) in owners.into_iter().enumerate() {
             if is_object(&owner) && (view == MemberView::Static || (is_kotlin && at > 0)) {
                 continue;
             }
-            for field in &owner.class.fields {
-                if !is_written(field) || !is_seen(field.access, &owner, at == 0, view) {
-                    continue;
-                }
-                let Some(type_text) = field_type(&field.signature, &owner.arguments) else { continue };
-                if !members.iter().any(|known| known.kind == MemberKind::Field && known.name == field.name) {
-                    members.push(TypeMember {
-                        name: field.name.clone(),
-                        kind: MemberKind::Field,
-                        type_text: shown(&type_text, is_kotlin),
-                        params: Vec::new(),
-                        read_only: field.access & FINAL != 0,
-                        is_common: false,
-                    });
-                }
+            listed.add_fields(&owner, at == 0, view, is_kotlin);
+            listed.add_methods(&owner, at == 0, view, is_kotlin, |_| true);
+        }
+        listed.members
+    }
+
+    /// What `found` has without a value of it: the types declared inside it and
+    /// its static members.
+    pub(crate) fn statics(&self, found: &Type, is_kotlin: bool) -> Vec<TypeMember> {
+        let nested = found.class.nested.iter().filter(|(_, access)| access & PUBLIC != 0).map(|(name, access)| TypeMember {
+            name: name.clone(),
+            kind: MemberKind::Type,
+            type_text: type_keyword(*access).to_string(),
+            params: Vec::new(),
+            read_only: false,
+            is_common: false,
+        });
+        nested.chain(self.members_seen(found.clone(), MemberView::Static, is_kotlin)).collect()
+    }
+}
+
+/// The members of a type and its supertypes, those of a subtype added first. Of
+/// those that would read the same in a list, and of a method and the ones it
+/// overrides, one is kept.
+#[derive(Default)]
+pub(crate) struct Listed {
+    pub members: Vec<TypeMember>,
+    /// Of the methods so far, each with its arguments' types.
+    signatures: HashSet<(String, Vec<String>)>,
+    /// Whether each is a method, its name and number of parameters.
+    added: HashSet<(bool, String, usize)>,
+    /// Of those that every type has.
+    common: Vec<(String, Vec<String>)>,
+}
+
+impl Listed {
+    /// The fields `owner` declares, `is_own` when it is the type itself.
+    pub fn add_fields(&mut self, owner: &Type, is_own: bool, view: MemberView, is_kotlin: bool) {
+        for field in &owner.class.fields {
+            if !is_written(field) || !is_seen(field.access, owner, is_own, view) {
+                continue;
             }
-            for method in owner.methods() {
-                let signature = (method.member.name.clone(), method.type_.arguments.clone());
-                let is_common = everyones.contains(&signature);
-                if !is_seen(method.member.access, &owner, at == 0, view) || !signatures.insert(signature) {
-                    continue;
-                }
-                let member = TypeMember { is_common, ..listed(method, is_kotlin) };
-                let alike = members.iter_mut().find(|known| {
-                    (known.kind, &known.name, &known.type_text) == (member.kind, &member.name, &member.type_text)
+            let Some(type_text) = field_type(&field.signature, &owner.arguments) else { continue };
+            if !self.members.iter().any(|known| known.kind == MemberKind::Field && known.name == field.name) {
+                self.members.push(TypeMember {
+                    name: field.name.clone(),
+                    kind: MemberKind::Field,
+                    type_text: shown(&type_text, is_kotlin),
+                    params: Vec::new(),
+                    read_only: field.access & FINAL != 0,
+                    is_common: false,
                 });
-                match alike {
-                    // The caret goes between the parentheses of either.
-                    Some(known) if known.params.is_empty() => known.params = member.params,
-                    Some(_) => {}
-                    None => members.push(member),
-                }
             }
         }
-        members
+    }
+
+    /// The same, for the methods that `is_wanted`.
+    pub fn add_methods(
+        &mut self,
+        owner: &Type,
+        is_own: bool,
+        view: MemberView,
+        is_kotlin: bool,
+        is_wanted: impl Fn(&Method) -> bool,
+    ) {
+        for method in owner.methods().filter(is_wanted) {
+            let signature = (method.member.name.clone(), method.type_.arguments.clone());
+            let is_common = self.common.contains(&signature);
+            if is_seen(method.member.access, owner, is_own, view) && self.signatures.insert(signature) {
+                self.add(TypeMember { is_common, ..listed(method, is_kotlin) });
+            }
+        }
+    }
+
+    /// Whether one like `member`, by its name and number of parameters, was
+    /// added.
+    pub fn has(&self, member: &TypeMember) -> bool {
+        self.added.contains(&(member.kind == MemberKind::Method, member.name.clone(), member.params.len()))
+    }
+
+    pub fn add(&mut self, member: TypeMember) {
+        self.added.insert((member.kind == MemberKind::Method, member.name.clone(), member.params.len()));
+        let alike = self.members.iter_mut().find(|known| {
+            (known.kind, &known.name, &known.type_text) == (member.kind, &member.name, &member.type_text)
+        });
+        match alike {
+            // The caret goes between the parentheses of either.
+            Some(known) if known.params.is_empty() => known.params = member.params,
+            Some(_) => {}
+            None => self.members.push(member),
+        }
     }
 }
 
@@ -372,7 +435,7 @@ fn suspended(arguments: &[String]) -> Option<String> {
 
 /// The property Kotlin sees in the getter `method`: `year` for `getYear`, and
 /// `isEmpty` for itself.
-fn kotlin_property(method: &str) -> Option<String> {
+pub(crate) fn kotlin_property(method: &str) -> Option<String> {
     let after = |prefix| method.strip_prefix(prefix).filter(|rest: &&str| rest.starts_with(|c: char| !c.is_lowercase()));
     if after("is").is_some() {
         return Some(method.to_string());
@@ -387,7 +450,7 @@ fn kotlin_property(method: &str) -> Option<String> {
 
 /// The type of the member `step` that `owner` itself declares: `None` when it
 /// has none, `Some(None)` when it does not tell its type.
-fn told_by(owner: &Type, step: &MemberStep, is_kotlin: bool) -> Option<Option<String>> {
+pub(crate) fn told_by(owner: &Type, step: &MemberStep, is_kotlin: bool) -> Option<Option<String>> {
     let Some(count) = step.arguments else {
         let field = owner.class.fields.iter().find(|field| field.name == step.name && is_written(field));
         if let Some(field) = field {
@@ -424,7 +487,7 @@ fn told_by(owner: &Type, step: &MemberStep, is_kotlin: bool) -> Option<Option<St
 /// What a method of `type_` gives in `step`. Its own type parameters are known
 /// by what the function it is given returns: `R` of `map` in
 /// `orders.stream().map(Order::getCustomer)`.
-fn returned(type_: MethodType, step: &MemberStep) -> Option<String> {
+pub(crate) fn returned(type_: MethodType, step: &MemberStep) -> Option<String> {
     let MethodType { parameters, arguments, returns } = type_;
     let parameters = &parameters;
     let mut found = Vec::new();
@@ -473,21 +536,11 @@ fn type_keyword(access: u16) -> &'static str {
 }
 
 /// `written` as a list shows it: without packages, and in Kotlin's own names.
-fn shown(written: &str, is_kotlin: bool) -> String {
-    let short = without_packages(written);
-    if !is_kotlin {
-        return short;
+pub(crate) fn shown(written: &str, is_kotlin: bool) -> String {
+    if let Some(repeated) = written.strip_suffix("...") {
+        return shown(repeated, is_kotlin) + "...";
     }
-    match short.as_str() {
-        "void" => String::new(),
-        "Object" => "Any".to_string(),
-        "Integer" => "Int".to_string(),
-        "Character" => "Char".to_string(),
-        "boolean" | "byte" | "char" | "double" | "float" | "int" | "long" | "short" => {
-            short[..1].to_uppercase() + &short[1..]
-        }
-        _ => short,
-    }
+    if is_kotlin { shown_in_kotlin(written) } else { without_packages(written) }
 }
 
 #[cfg(test)]

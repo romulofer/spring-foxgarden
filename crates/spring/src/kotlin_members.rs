@@ -122,59 +122,48 @@ pub fn kotlin_properties_in_class_body(body: Node, source: &str, unfiltered: boo
         if !unfiltered && has_private_modifier(member, source) {
             continue;
         }
-        let Some(var_decl) = child_by_kind(member, "variable_declaration") else {
-            continue;
-        };
-        let (Some(ident), _) = identifier_and_type_children(var_decl) else {
-            continue;
-        };
-        let raw_type = property_declaration_type(member, source).unwrap_or_default();
-        out.push(FieldInfo {
-            name: source[ident.byte_range()].to_string(),
-            java_type: raw_type,
-            is_final: child_by_kind(member, "val").is_some(),
-        });
+        out.extend(kotlin_member_property(member, source));
     }
     out
+}
+
+/// The property `member` declares, be it a `property_declaration` of a body or
+/// a `val`/`var` parameter of a primary constructor. `None` for anything else.
+pub(crate) fn kotlin_member_property(member: Node, source: &str) -> Option<FieldInfo> {
+    let is_final = child_by_kind(member, "val").is_some();
+    let (name, type_text) = match member.kind() {
+        "property_declaration" => {
+            let (name, _) = identifier_and_type_children(child_by_kind(member, "variable_declaration")?);
+            (name?, property_declaration_type(member, source).unwrap_or_default())
+        }
+        "class_parameter" if is_final || child_by_kind(member, "var").is_some() => {
+            let (name, type_node) = identifier_and_type_children(member);
+            (name?, source[type_node?.byte_range()].to_string())
+        }
+        _ => return None,
+    };
+    Some(FieldInfo { name: source[name.byte_range()].to_string(), java_type: type_text, is_final })
+}
+
+/// The parameters of `class_node`'s primary constructor.
+pub(crate) fn primary_constructor_parameters(class_node: Node) -> Vec<Node> {
+    let parameters = child_by_kind(class_node, "primary_constructor").and_then(|node| child_by_kind(node, "class_parameters"));
+    let Some(parameters) = parameters else {
+        return Vec::new();
+    };
+    let mut cursor = parameters.walk();
+    parameters.named_children(&mut cursor).filter(|child| child.kind() == "class_parameter").collect()
 }
 
 /// Constructor-promoted `val`/`var` parameters of `class_node`'s primary
 /// constructor — `class Foo(val x: Int)`'s `x` is a member. A parameter
 /// with neither modifier is constructor-only, not a member, and excluded.
 fn kotlin_constructor_properties(class_node: Node, source: &str, unfiltered: bool) -> Vec<FieldInfo> {
-    let mut out = Vec::new();
-    let Some(primary_constructor) = child_by_kind(class_node, "primary_constructor") else {
-        return out;
-    };
-    let Some(class_parameters) = child_by_kind(primary_constructor, "class_parameters") else {
-        return out;
-    };
-    let mut cursor = class_parameters.walk();
-    for param in class_parameters.named_children(&mut cursor) {
-        if param.kind() != "class_parameter" {
-            continue;
-        }
-        if !unfiltered && has_private_modifier(param, source) {
-            continue;
-        }
-        let is_final = if child_by_kind(param, "val").is_some() {
-            true
-        } else if child_by_kind(param, "var").is_some() {
-            false
-        } else {
-            continue;
-        };
-        let (ident, ty) = identifier_and_type_children(param);
-        let (Some(ident), Some(ty)) = (ident, ty) else {
-            continue;
-        };
-        out.push(FieldInfo {
-            name: source[ident.byte_range()].to_string(),
-            java_type: source[ty.byte_range()].to_string(),
-            is_final,
-        });
-    }
-    out
+    primary_constructor_parameters(class_node)
+        .into_iter()
+        .filter(|param| unfiltered || !has_private_modifier(*param, source))
+        .filter_map(|param| kotlin_member_property(param, source))
+        .collect()
 }
 
 /// Every property `type_name` has: `class_body` properties plus
@@ -242,10 +231,7 @@ pub(crate) fn kotlin_member_value<'a>(tree: &'a Tree, source: &str, type_name: &
 /// The type of what `val (a, b) = value` gives the `index`th name, `value`
 /// being of the data class `type_name`: its constructor's parameter there.
 pub(crate) fn kotlin_component_type(tree: &Tree, source: &str, type_name: &str, index: usize) -> Option<String> {
-    let constructor = child_by_kind(KOTLIN_TYPES.find(tree, source, type_name)?, "primary_constructor")?;
-    let parameters = child_by_kind(constructor, "class_parameters")?;
-    let mut cursor = parameters.walk();
-    let parameter = parameters.named_children(&mut cursor).filter(|child| child.kind() == "class_parameter").nth(index)?;
+    let parameter = primary_constructor_parameters(KOTLIN_TYPES.find(tree, source, type_name)?).into_iter().nth(index)?;
     Some(source[identifier_and_type_children(parameter).1?.byte_range()].to_string())
 }
 
@@ -259,6 +245,17 @@ fn is_private(modifiers: Node, source: &str) -> bool {
         .any(|c| c.kind() == "visibility_modifier" && &source[c.byte_range()] == "private")
 }
 
+/// `declaration`'s own modifiers, an annotation as `@JvmStatic`, without its
+/// arguments.
+pub(crate) fn modifiers_of<'a>(declaration: Node, source: &'a str) -> Vec<&'a str> {
+    let Some(modifiers) = child_by_kind(declaration, "modifiers") else {
+        return Vec::new();
+    };
+    let mut cursor = modifiers.walk();
+    let written = modifiers.named_children(&mut cursor).map(|modifier| &source[modifier.byte_range()]);
+    written.map(|modifier| modifier.split('(').next().unwrap_or(modifier).trim_end()).collect()
+}
+
 /// Whether `declaration`'s own `modifiers` child declares `private`.
 fn has_private_modifier(declaration: Node, source: &str) -> bool {
     child_by_kind(declaration, "modifiers").is_some_and(|modifiers| is_private(modifiers, source))
@@ -268,7 +265,7 @@ fn has_private_modifier(declaration: Node, source: &str) -> bool {
 /// excludes `private` functions unless `unfiltered` (`this.`/`super.`
 /// sees everything; an external receiver doesn't, mirroring Java's
 /// `method_signature`).
-fn kotlin_function_signature(node: Node, source: &str, unfiltered: bool) -> Option<MethodSignature> {
+pub(crate) fn kotlin_function_signature(node: Node, source: &str, unfiltered: bool) -> Option<MethodSignature> {
     if node.kind() != "function_declaration" {
         return None;
     }

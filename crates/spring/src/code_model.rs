@@ -18,7 +18,7 @@ use tree_sitter::{Node, Tree};
 
 use crate::fields::{FieldInfo, fields_in_type, java_classes_with_fields};
 use crate::identifier_type::{
-    Declared, This, declared_java, declared_kotlin, enclosing_class_kotlin, expression_type_kotlin, last_child,
+    Declared, This, child_by_kind, declared_java, declared_kotlin, enclosing_class_kotlin, expression_type_kotlin, last_child,
     this_kotlin, type_body_kotlin,
 };
 use crate::kotlin_members::{
@@ -71,7 +71,8 @@ pub fn supertype(language_id: &str, tree: &Tree, source: &str, type_name: &str) 
 }
 
 /// Every type `type_name` extends or implements, the superclass first, then the
-/// ones Java adds: `Enum` to an enum, `Object` to all.
+/// ones the compiler adds: `Enum` to an enum, `Object` to all. In Kotlin those
+/// two are for the Java files that use the type.
 pub fn supertypes(language_id: &str, tree: &Tree, source: &str, type_name: &str) -> Vec<ReceiverType> {
     let Some(model) = Model::of(language_id, tree, source) else {
         return Vec::new();
@@ -84,14 +85,13 @@ pub fn supertypes(language_id: &str, tree: &Tree, source: &str, type_name: &str)
         "enum_constant" | "enum_entry" => supertype(language_id, tree, source, type_name).into_iter().collect(),
         _ => written_supertypes(declaration).into_iter().map(|written| source[written.byte_range()].to_string()).collect(),
     };
-    if language_id == JAVA {
-        match declaration.kind() {
-            "enum_declaration" => written.push(format!("java.lang.Enum<{type_name}>")),
-            "record_declaration" => written.push("java.lang.Record".to_string()),
-            _ => {}
-        }
-        written.push("java.lang.Object".to_string());
+    let is_enum = declaration.kind() == "enum_declaration" || child_by_kind(declaration, "enum_class_body").is_some();
+    if is_enum {
+        written.push(format!("java.lang.Enum<{type_name}>"));
+    } else if declaration.kind() == "record_declaration" {
+        written.push("java.lang.Record".to_string());
     }
+    written.push("java.lang.Object".to_string());
     let view = MemberView::Inherited;
     written.iter().map(|written| model.receiver(model.type_named(type_name, written), view)).collect()
 }

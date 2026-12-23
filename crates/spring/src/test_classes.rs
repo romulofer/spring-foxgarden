@@ -207,3 +207,336 @@ pub(crate) fn jimage(classes: &[(&str, Vec<u8>)]) -> Vec<u8> {
     image.extend(contents);
     image
 }
+
+/// The class Kotlin makes of a file or a part of one, called `name`, that
+/// declares `declarations` as `Metadata::members` reads them. `deprecated` are
+/// the methods marked so, by name and descriptor, and whether they are hidden.
+pub(crate) fn kotlin_file(name: &str, declarations: &str, deprecated: &[(&str, &str, bool)]) -> Vec<u8> {
+    let mut metadata = Metadata::default();
+    let package = metadata.members(&lines(declarations), [3, 4], &[]);
+    // One record for all of the strings, that says to take each as it is.
+    let table = field(1, &number(1, metadata.strings.len() as u64));
+    let data = [vec![0], varint(table.len() as u64), table, package].concat();
+
+    let mut constants = Constants::default();
+    let mut body = Vec::new();
+    for number in [PUBLIC, constants.class(name), constants.class("java/lang/Object"), 0, 0, deprecated.len() as u16] {
+        body.extend(number.to_be_bytes());
+    }
+    for (method, descriptor, is_hidden) in deprecated {
+        let access = STATIC | if *is_hidden { SYNTHETIC } else { 0 };
+        let numbers = [access, constants.text(method), constants.text(descriptor), 1, constants.text("Deprecated"), 0, 0];
+        numbers.iter().for_each(|number| body.extend(number.to_be_bytes()));
+    }
+    let mut annotation = Vec::new();
+    for number in [1, constants.text("Lkotlin/Metadata;"), 3, constants.text("k")] {
+        annotation.extend(number.to_be_bytes());
+    }
+    annotation.push(b'I');
+    annotation.extend(constants.add(3, &[&2u32.to_be_bytes()]).to_be_bytes());
+    // Each byte is a character, written as class files do.
+    let written = |byte: &u8| if matches!(byte, 1..=0x7f) { vec![*byte] } else { vec![0xc0 | byte >> 6, 0x80 | byte & 0x3f] };
+    let data: Vec<u8> = data.iter().flat_map(written).collect();
+    let strings: Vec<&[u8]> = metadata.strings.iter().map(|text| text.as_bytes()).collect();
+    for (name, values) in [("d1", &[&data[..]][..]), ("d2", &strings[..])] {
+        annotation.extend(constants.text(name).to_be_bytes());
+        annotation.push(b'[');
+        annotation.extend((values.len() as u16).to_be_bytes());
+        for value in values {
+            annotation.push(b's');
+            annotation.extend(constants.add(1, &[&(value.len() as u16).to_be_bytes(), value]).to_be_bytes());
+        }
+    }
+    body.extend(1u16.to_be_bytes());
+    body.extend(constants.text("RuntimeVisibleAnnotations").to_be_bytes());
+    body.extend((annotation.len() as u32).to_be_bytes());
+    body.extend(annotation);
+
+    let mut class = 0xCAFE_BABEu32.to_be_bytes().to_vec();
+    class.extend([0, 0, 0, 52]);
+    class.extend((constants.count + 1).to_be_bytes());
+    class.extend(constants.bytes);
+    class.extend(body);
+    class
+}
+
+/// A `.kotlin_builtins` file of `classes`, each a line
+/// `class kotlin.collections.List<E> : kotlin.collections.Collection<E>`, its
+/// supertypes with ` & ` between them, and then its members.
+pub(crate) fn kotlin_builtins(classes: &str) -> Vec<u8> {
+    let mut metadata = Metadata { qualified: Some(Vec::new()), ..Metadata::default() };
+    let lines = lines(classes);
+    let mut messages = Vec::new();
+    for class in lines.chunk_by(|_, line| !line.starts_with("class ")) {
+        let head = class[0].strip_prefix("class ").unwrap();
+        let (head, supertypes) = head.split_once(" : ").unwrap_or((head, ""));
+        let (name, parameters) = head.split_once('<').unwrap_or((head, ""));
+        let parameters: Vec<&str> = parameters.trim_end_matches('>').split(", ").filter(|name| !name.is_empty()).collect();
+        let mut message = number(3, metadata.class(name));
+        message.extend(metadata.parameters(5, &parameters, &[]));
+        for supertype in supertypes.split(" & ").filter(|supertype| !supertype.is_empty()) {
+            message.extend(field(6, &metadata.type_(supertype, &parameters)));
+        }
+        message.extend(metadata.members(&class[1..], [9, 10], &parameters));
+        messages.extend(field(4, &message));
+    }
+    let strings: Vec<u8> = metadata.strings.iter().flat_map(|text| field(1, text.as_bytes())).collect();
+    let name = |(outer, name): &(Option<u64>, u64)| {
+        field(1, &[outer.map_or(Vec::new(), |outer| number(1, outer)), number(2, *name)].concat())
+    };
+    let names: Vec<u8> = metadata.qualified.iter().flatten().flat_map(name).collect();
+    [vec![0, 0, 0, 1, 0, 0, 0, 1], field(1, &strings), field(2, &names), messages].concat()
+}
+
+fn lines(text: &str) -> Vec<&str> {
+    text.trim().lines().map(str::trim).collect()
+}
+
+/// Writes declarations as Kotlin's compiler does.
+#[derive(Default)]
+struct Metadata {
+    strings: Vec<String>,
+    /// Those of a `.kotlin_builtins` file: each with the one it is inside of.
+    qualified: Option<Vec<(Option<u64>, u64)>>,
+}
+
+impl Metadata {
+    fn text(&mut self, text: &str) -> u64 {
+        let at = self.strings.iter().position(|known| known == text).unwrap_or_else(|| {
+            self.strings.push(text.to_string());
+            self.strings.len() - 1
+        });
+        at as u64
+    }
+
+    fn class(&mut self, name: &str) -> u64 {
+        if self.qualified.is_none() {
+            let types = name.find(char::is_uppercase).unwrap();
+            return self.text(&(name[..types].replace('.', "/") + &name[types..]));
+        }
+        let mut outer = None;
+        for part in name.split('.') {
+            let part = (outer, self.text(part));
+            let qualified = self.qualified.as_mut().unwrap();
+            let at = qualified.iter().position(|known| *known == part).unwrap_or_else(|| {
+                qualified.push(part);
+                qualified.len() - 1
+            });
+            outer = Some(at as u64);
+        }
+        outer.unwrap()
+    }
+
+    /// `[private] fun <T : Bound> Receiver.name(Type, Type =, vararg Type): Type`
+    /// and `val Receiver.name: Type`, every type in full. What follows ` = ` is
+    /// the function's name and descriptor in the class file.
+    fn members(&mut self, lines: &[&str], [functions, properties]: [u64; 2], outer: &[&str]) -> Vec<u8> {
+        let mut message = Vec::new();
+        for line in lines {
+            let (line, method) = line.split_once(" = ").map_or((*line, None), |(line, method)| (line, Some(method)));
+            let is_private = line.starts_with("private ");
+            let line = line.trim_start_matches("private ");
+            let (keyword, rest) = line.split_once(' ').unwrap();
+            let (declared, rest) = match rest.strip_prefix('<') {
+                Some(rest) => rest.split_once("> ").unwrap(),
+                None => ("", rest),
+            };
+            let declared: Vec<&str> = declared.split(", ").filter(|name| !name.is_empty()).collect();
+            let names = declared.iter().map(|declared| declared.split(" : ").next().unwrap());
+            let known: Vec<&str> = outer.iter().copied().chain(names).collect();
+            let is_function = keyword == "fun";
+            let (head, returns) = rest.rsplit_once(": ").unwrap();
+            let (head, arguments) = if is_function { head.split_once('(').unwrap() } else { (head, "") };
+            let (receiver, name) = head.rsplit_once('.').unwrap_or(("", head));
+
+            let mut member = number(2, self.text(name));
+            member.extend(self.parameters(4, &declared, outer));
+            member.extend(field(3, &self.type_(returns, &known)));
+            if !receiver.is_empty() {
+                member.extend(field(5, &self.type_(receiver, &known)));
+            }
+            for argument in split(arguments.trim_end_matches(')')) {
+                let type_ = argument.trim_start_matches("vararg ").trim_end_matches(" =");
+                let mut value = [number(1, if argument.ends_with(" =") { 2 } else { 0 }), number(2, self.text("a"))].concat();
+                value.extend(field(3, &self.type_(type_, &known)));
+                if argument.starts_with("vararg ") {
+                    value.extend(field(4, &self.type_(type_, &known)));
+                }
+                member.extend(field(6, &value));
+            }
+            let public = 3 << 1;
+            let is_var = if keyword == "var" { 0x100 } else { 0 };
+            member.extend(number(if is_function { 9 } else { 11 }, if is_private { 2 } else { public | is_var }));
+            if let Some((name, _)) = method.and_then(|method| method.split_once('(')) {
+                let descriptor = &method.unwrap()[name.len()..];
+                let signature = [number(1, self.text(name)), number(2, self.text(descriptor))].concat();
+                member.extend(field(100, &signature));
+            }
+            message.extend(field(if is_function { functions } else { properties }, &member));
+        }
+        message
+    }
+
+    /// `T : Bound`, numbered after those of the class around.
+    fn parameters(&mut self, at: u64, declared: &[&str], outer: &[&str]) -> Vec<u8> {
+        let names = declared.iter().map(|declared| declared.split(" : ").next().unwrap());
+        let known: Vec<&str> = outer.iter().copied().chain(names).collect();
+        let mut message = Vec::new();
+        for (index, declared) in declared.iter().enumerate() {
+            let (name, bound) = declared.split_once(" : ").unwrap_or((declared, ""));
+            let mut parameter = [number(1, (outer.len() + index) as u64), number(2, self.text(name))].concat();
+            if !bound.is_empty() {
+                parameter.extend(field(5, &self.type_(bound, &known)));
+            }
+            message.extend(field(at, &parameter));
+        }
+        message
+    }
+
+    fn type_(&mut self, written: &str, parameters: &[&str]) -> Vec<u8> {
+        let nullable = if written.ends_with('?') { number(3, 1) } else { Vec::new() };
+        let written = written.trim_end_matches('?');
+        let (name, arguments) = written.split_once('<').unwrap_or((written, ""));
+        let mut message = match parameters.iter().position(|parameter| *parameter == name) {
+            Some(at) => number(7, at as u64),
+            None => number(6, self.class(name)),
+        };
+        for argument in split(arguments.strip_suffix('>').unwrap_or(arguments)) {
+            let (projection, type_) = match argument.split_once(' ') {
+                Some(("in", type_)) => (0, type_),
+                Some(("out", type_)) => (1, type_),
+                _ => (2, argument),
+            };
+            message.extend(field(2, &match argument {
+                "*" => number(1, 3),
+                _ => [number(1, projection), field(2, &self.type_(type_, parameters))].concat(),
+            }));
+        }
+        message.extend(nullable);
+        message
+    }
+}
+
+/// `text` at each `, ` outside of `<>`.
+fn split(text: &str) -> Vec<&str> {
+    let mut depth = 0;
+    let parts = text.split(move |c| {
+        depth += match c {
+            '<' => 1,
+            '>' => -1,
+            _ => 0,
+        };
+        c == ',' && depth == 0
+    });
+    parts.map(str::trim).filter(|part| !part.is_empty()).collect()
+}
+
+fn varint(mut number: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while number > 0x7f {
+        bytes.push(number as u8 | 0x80);
+        number >>= 7;
+    }
+    bytes.push(number as u8);
+    bytes
+}
+
+fn number(at: u64, number: u64) -> Vec<u8> {
+    [varint(at << 3), varint(number)].concat()
+}
+
+fn field(at: u64, content: &[u8]) -> Vec<u8> {
+    [varint(at << 3 | 2), varint(content.len() as u64), content.to_vec()].concat()
+}
+
+/// A small `kotlin-stdlib` in `directory`.
+pub(crate) fn kotlin_stdlib(directory: &Path) -> std::path::PathBuf {
+    let types = kotlin_builtins(
+        "class kotlin.Any
+        fun equals(kotlin.Any?): kotlin.Boolean
+        fun toString(): kotlin.String
+        class kotlin.Comparable<T>
+        fun compareTo(T): kotlin.Int
+        class kotlin.CharSequence
+        val length: kotlin.Int
+        class kotlin.String : kotlin.Comparable<kotlin.String> & kotlin.CharSequence
+        fun get(kotlin.Int): kotlin.Char
+        fun toString(): kotlin.String
+        class kotlin.String.Companion
+        class kotlin.Int : kotlin.Comparable<kotlin.Int>
+        fun plus(kotlin.Int): kotlin.Int
+        class kotlin.Int.Companion
+        val MAX_VALUE: kotlin.Int",
+    );
+    let collections = kotlin_builtins(
+        "class kotlin.collections.Iterable<T>
+        fun iterator(): kotlin.collections.Iterator<T>
+        class kotlin.collections.Iterator<T>
+        fun next(): T
+        class kotlin.collections.Collection<E> : kotlin.collections.Iterable<E>
+        val size: kotlin.Int
+        class kotlin.collections.MutableCollection<E> : kotlin.collections.Collection<E>
+        fun add(E): kotlin.Boolean
+        class kotlin.collections.List<E> : kotlin.collections.Collection<E>
+        fun get(kotlin.Int): E
+        class kotlin.collections.MutableList<E> : kotlin.collections.List<E> & kotlin.collections.MutableCollection<E>
+        fun removeAt(kotlin.Int): E
+        class kotlin.collections.Map<K, V>
+        fun get(K): V?
+        val entries: kotlin.collections.Set<kotlin.collections.Map.Entry<K, V>>
+        class kotlin.collections.MutableMap<K, V> : kotlin.collections.Map<K, V>
+        fun put(K, V): V?
+        class kotlin.collections.Map.Entry<K, V>
+        val key: K
+        fun component1(): K",
+    );
+    let standard = kotlin_file(
+        "kotlin/StandardKt__StandardKt",
+        "fun <T, R> T.let(kotlin.Function1<T, R>): R
+        fun kotlin.Any?.hash(): kotlin.Int
+        fun printed(kotlin.Any?): kotlin.Unit",
+        &[],
+    );
+    let ranges = kotlin_file("kotlin/ranges/RangesKt", "fun <T : kotlin.Comparable<T>> T.atLeast(T): T", &[]);
+    let texts = kotlin_file(
+        "kotlin/text/StringsKt__StringsKt",
+        "fun kotlin.CharSequence.trim(): kotlin.CharSequence
+        fun kotlin.String.trim(): kotlin.String
+        fun kotlin.String.trim(kotlin.Function1<kotlin.Char, kotlin.Boolean>): kotlin.String
+        fun kotlin.CharSequence.split(vararg kotlin.String, kotlin.Boolean =): kotlin.collections.List<kotlin.String>
+        val kotlin.CharSequence.lastIndex: kotlin.Int
+        fun kotlin.String.toUpperCase(): kotlin.String
+        fun kotlin.String.gone(): kotlin.String
+        fun kotlin.String.Companion.format(kotlin.String, vararg kotlin.Any?): kotlin.String
+        fun <C : kotlin.CharSequence> C.each(kotlin.Int): C",
+        &[("toUpperCase", "(Ljava/lang/String;)Ljava/lang/String;", false), ("gone", "(Ljava/lang/String;)Ljava/lang/String;", true)],
+    );
+    let lists = kotlin_file(
+        "kotlin/collections/CollectionsKt___CollectionsKt",
+        "fun <T> kotlin.collections.Iterable<T>.filter(kotlin.Function1<T, kotlin.Boolean>): kotlin.collections.List<T>
+        fun <T, R> kotlin.collections.Iterable<T>.map(kotlin.Function1<T, R>): kotlin.collections.List<R>
+        fun <T> kotlin.collections.List<T>.firstOrNull(): T?
+        fun <T> kotlin.collections.Iterable<T?>.filterNotNull(): kotlin.collections.List<T>
+        fun <T> kotlin.collections.Iterable<kotlin.collections.Iterable<T>>.flatten(): kotlin.collections.List<T>
+        fun kotlin.collections.Iterable<kotlin.Int>.sum(): kotlin.Int
+        fun <T : kotlin.Comparable<T>> kotlin.collections.Iterable<T>.sorted(): kotlin.collections.List<T>
+        fun <T, C : kotlin.collections.Iterable<T>> C.onEach(kotlin.Function1<T, kotlin.Unit>): C
+        fun <T> kotlin.collections.List<T>.component1(): T",
+        &[],
+    );
+    let elsewhere = kotlin_file("kotlin/io/path/PathsKt", "fun kotlin.String.asPath(): kotlin.String", &[]);
+    let path = directory.join("kotlin-stdlib-2.0.0.jar");
+    let entries: [(&str, &[u8]); 9] = [
+        ("kotlin/kotlin.kotlin_builtins", &types),
+        ("kotlin/collections/collections.kotlin_builtins", &collections),
+        ("kotlin/StandardKt__StandardKt.class", &standard),
+        ("kotlin/ranges/RangesKt.class", &ranges),
+        ("kotlin/text/StringsKt__StringsKt.class", &texts),
+        ("kotlin/collections/CollectionsKt___CollectionsKt.class", &lists),
+        ("kotlin/io/path/PathsKt.class", &elsewhere),
+        ("kotlin/text/BrokenKt.class", b"\xca\xfe\xba\xbe"),
+        ("META-INF/MANIFEST.MF", b""),
+    ];
+    jar(&path, &entries);
+    path
+}

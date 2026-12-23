@@ -79,6 +79,146 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<ClassFile> {
     Some(ClassFile { name, access, signature, supertypes, fields, methods, nested })
 }
 
+/// What a class holds that Kotlin made for the functions a file declares
+/// outside of a class.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct KotlinFile {
+    pub package: String,
+    /// `d1` and `d2` of its `@Metadata`.
+    pub data: Vec<u8>,
+    pub strings: Vec<String>,
+    /// The methods that are deprecated, by name and descriptor, and whether
+    /// source code can still call them.
+    pub deprecated: Vec<(String, String, bool)>,
+}
+
+/// `None` for any other class.
+pub(crate) fn parse_kotlin_file(bytes: &[u8]) -> Option<KotlinFile> {
+    let mut reader = Reader { bytes, at: 0 };
+    if reader.u32()? != MAGIC {
+        return None;
+    }
+    reader.skip(4)?;
+    let constants = Constants::read(&mut reader)?;
+    reader.skip(2)?;
+    let name = constants.class_name(reader.u16()?)?;
+    reader.skip(2)?;
+    let interfaces = reader.u16()?;
+    reader.skip(2 * usize::from(interfaces))?;
+    let mut deprecated = Vec::new();
+    for is_method in [false, true] {
+        for _ in 0..reader.u16()? {
+            let access = reader.u16()?;
+            let (name, descriptor) = (constants.text(reader.u16()?)?, constants.text(reader.u16()?)?);
+            let mut is_deprecated = false;
+            for _ in 0..reader.u16()? {
+                is_deprecated |= attribute(&mut reader, &constants)?.0 == "Deprecated";
+            }
+            if is_method && (is_deprecated || access & SYNTHETIC != 0) {
+                deprecated.push((name.to_string(), descriptor.to_string(), access & SYNTHETIC == 0));
+            }
+        }
+    }
+    for _ in 0..reader.u16()? {
+        let (attribute, mut content) = attribute(&mut reader, &constants)?;
+        if attribute != "RuntimeVisibleAnnotations" {
+            continue;
+        }
+        for _ in 0..content.u16()? {
+            let type_ = constants.text(content.u16()?)?;
+            let mut values = Vec::new();
+            for _ in 0..content.u16()? {
+                values.push((constants.text(content.u16()?)?, annotation_value(&mut content, &constants, 0)?));
+            }
+            if type_ != "Lkotlin/Metadata;" {
+                continue;
+            }
+            let mut value = |name: &str| {
+                let at = values.iter().position(|(known, _)| *known == name)?;
+                Some(values.swap_remove(at).1)
+            };
+            // A file, or a part of one of several with the same name.
+            if !matches!(value("k")?[..], [AnnotationValue::Number(2 | 5)]) {
+                return None;
+            }
+            let texts = |values: Vec<AnnotationValue>| {
+                let text = |value| if let AnnotationValue::Text(text) = value { unmodified(text) } else { String::new() };
+                values.into_iter().map(text).collect::<Vec<String>>()
+            };
+            let mut data = texts(value("d1")?).concat().chars().map(|c| c as u8).collect::<Vec<u8>>();
+            // Marks that each character is a byte, as they are since Kotlin 1.4.
+            if data.first() != Some(&0) {
+                return None;
+            }
+            data.remove(0);
+            let package = value("pn").map(|package| texts(package).concat()).filter(|package| !package.is_empty());
+            let package = package.unwrap_or_else(|| dotted_package(&name));
+            return Some(KotlinFile { package, data, strings: texts(value("d2")?), deprecated });
+        }
+    }
+    None
+}
+
+fn dotted_package(class_name: &str) -> String {
+    class_name.rsplit_once('/').map_or(String::new(), |(package, _)| package.replace('/', "."))
+}
+
+/// A value in an annotation, those of an array one by one.
+enum AnnotationValue<'a> {
+    Number(u32),
+    Text(&'a [u8]),
+    Other,
+}
+
+const MAX_ANNOTATION_DEPTH: usize = 8;
+
+fn annotation_value<'a>(content: &mut Reader<'a>, constants: &Constants<'a>, depth: usize) -> Option<Vec<AnnotationValue<'a>>> {
+    let value = match content.u8()? {
+        _ if depth > MAX_ANNOTATION_DEPTH => return None,
+        b'[' => {
+            let mut values = Vec::new();
+            for _ in 0..content.u16()? {
+                values.extend(annotation_value(content, constants, depth + 1)?);
+            }
+            return Some(values);
+        }
+        b'@' => {
+            content.skip(2)?;
+            for _ in 0..content.u16()? {
+                content.skip(2)?;
+                annotation_value(content, constants, depth + 1)?;
+            }
+            AnnotationValue::Other
+        }
+        b'e' => {
+            content.skip(4)?;
+            AnnotationValue::Other
+        }
+        _ => match constants.0.get(usize::from(content.u16()?))? {
+            Constant::Text(text) => AnnotationValue::Text(text),
+            Constant::Number(number) => AnnotationValue::Number(*number),
+            _ => AnnotationValue::Other,
+        },
+    };
+    Some(vec![value])
+}
+
+/// The text a class file keeps in `bytes`: a zero as two of them, and a
+/// character beyond 16 bits as two of three.
+fn unmodified(bytes: &[u8]) -> String {
+    let mut units = Vec::with_capacity(bytes.len());
+    let mut bytes = bytes.iter().map(|byte| u16::from(*byte));
+    let rest = |bytes: &mut dyn Iterator<Item = u16>| bytes.next().unwrap_or_default() & 0x3f;
+    while let Some(first) = bytes.next() {
+        units.push(match first {
+            0..=0x7f => first,
+            0x80..=0xdf => (first & 0x1f) << 6 | rest(&mut bytes),
+            _ => (first & 0xf) << 12 | rest(&mut bytes) << 6 | rest(&mut bytes),
+        });
+    }
+    String::from_utf16_lossy(&units)
+}
+
 fn members<'a>(reader: &mut Reader<'a>, constants: &Constants<'a>) -> Option<Vec<Member>> {
     let count = reader.u16()?;
     let mut members = Vec::with_capacity(count.into());
@@ -105,11 +245,12 @@ fn attribute<'a>(reader: &mut Reader<'a>, constants: &Constants<'a>) -> Option<(
     Some((constants.text(name).unwrap_or_default(), Reader { bytes: content, at: 0 }))
 }
 
-/// The two kinds of constants that are read, by their index.
+/// The kinds of constants that are read, by their index.
 enum Constant<'a> {
     Text(&'a [u8]),
     /// Where its name is.
     Class(u16),
+    Number(u32),
     Other,
 }
 
@@ -129,7 +270,8 @@ impl<'a> Constants<'a> {
                 7 => Constant::Class(reader.u16()?),
                 8 | 16 | 19 | 20 => reader.other(2)?,
                 15 => reader.other(3)?,
-                3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => reader.other(4)?,
+                3 => Constant::Number(reader.u32()?),
+                4 | 9 | 10 | 11 | 12 | 17 | 18 => reader.other(4)?,
                 // A long or a double takes two places.
                 5 | 6 => {
                     constants.push(Constant::Other);

@@ -7,6 +7,7 @@
 use fg_extension::{MemberStep, ReceiverType};
 
 use crate::KOTLIN;
+use crate::kotlin_names::in_kotlin;
 use crate::type_names::type_path;
 
 /// How a library type holds the ones it is written with.
@@ -95,22 +96,43 @@ pub(crate) fn names_in_library(name: &str, imports: &[String], language_id: &str
         let (path, called) = path.split_once(" as ").unwrap_or((path, path.rsplit('.').next()?));
         (called.trim() == first).then(|| path.trim_end())
     });
-    let mut names: Vec<String> = match imported {
-        Some(path) => vec![path.to_string() + &name[first.len()..]],
-        None => {
-            let packages = imports.iter().filter_map(|path| path.strip_suffix(".*"));
-            let known = package_of(name).filter(|known| packages.clone().all(|package| package != *known));
-            packages.chain(["java.lang"]).chain(known).map(|package| format!("{package}.{name}")).collect()
-        }
-    };
-    if language_id == KOTLIN {
-        // Without an import these are `kotlin.String` and its like.
-        let is_shadowed = |name: &String| KOTLINS_OWN.contains(&name.as_str());
-        if names.iter().any(is_shadowed) {
-            names.clear();
+    if let Some(path) = imported {
+        return vec![path.to_string() + &name[first.len()..]];
+    }
+    let is_kotlin = language_id == KOTLIN;
+    let packages = imports.iter().filter_map(|path| path.strip_suffix(".*"));
+    let of_kotlin = if is_kotlin { KOTLIN_PACKAGES } else { &[] };
+    let mut names: Vec<String> = packages.chain(of_kotlin.iter().copied()).map(|package| format!("{package}.{name}")).collect();
+    // `import java.util.*` does not bring `List`.
+    names.retain(|name| !is_kotlin || !is_kotlins_own(name));
+    // Kotlin's own are the JDK's where its library is not known.
+    let name = if is_kotlin { jvm_name(name) } else { name };
+    for package in ["java.lang"].into_iter().chain(package_of(name)) {
+        let name = format!("{package}.{name}");
+        if !names.contains(&name) {
+            names.push(name);
         }
     }
     names
+}
+
+/// Those with types that every Kotlin file has without an import.
+const KOTLIN_PACKAGES: &[&str] =
+    &["kotlin", "kotlin.collections", "kotlin.io", "kotlin.ranges", "kotlin.sequences", "kotlin.text"];
+
+/// What Java has for one of Kotlin's own types.
+fn jvm_name(name: &str) -> &str {
+    match name {
+        "Any" => "Object",
+        "MutableMap.MutableEntry" => "Map.Entry",
+        _ => name.strip_prefix("Mutable").filter(|rest| package_of(rest).is_some()).unwrap_or(name),
+    }
+}
+
+/// Whether `name` is a type of the JDK that is another one to Kotlin. A Kotlin
+/// file can go through it to its members' types, but has other members.
+pub(crate) fn is_kotlins_own(name: &str) -> bool {
+    in_kotlin(name) != name
 }
 
 /// The package of a type that a chain can lead to without its name being
@@ -127,15 +149,6 @@ fn package_of(name: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
-
-/// The JDK's types that Kotlin has its own instead of, with other members.
-const KOTLINS_OWN: &[&str] = &[
-    "java.lang.Boolean", "java.lang.Byte", "java.lang.CharSequence", "java.lang.Character", "java.lang.Cloneable",
-    "java.lang.Comparable", "java.lang.Double", "java.lang.Enum", "java.lang.Float", "java.lang.Integer",
-    "java.lang.Iterable", "java.lang.Long", "java.lang.Number", "java.lang.Object", "java.lang.Short",
-    "java.lang.String", "java.lang.Throwable", "java.util.Collection", "java.util.Iterator", "java.util.List",
-    "java.util.ListIterator", "java.util.Map", "java.util.Map.Entry", "java.util.Set",
-];
 
 /// `List` and `Order` of `List<Order>`, a wildcard before it and Kotlin's `?`
 /// after it aside. `None` for a type written without arguments.
@@ -270,7 +283,7 @@ pub(crate) fn name_in_full(type_: &ReceiverType) -> &str {
     }
 }
 
-const UNKNOWN: &str = "?";
+pub(crate) const UNKNOWN: &str = "?";
 
 /// The type a member of `name<value>` makes out of what the function it is
 /// given returns.

@@ -129,7 +129,7 @@ fn this_in_a_kotlin_object_expression_is_the_object() {
     let tree = kotlin(source);
     let super_at = |needle: &str| receiver_type(KOTLIN, &tree, source, source.find(needle).unwrap(), "super");
     assert_eq!(super_at("inside").unwrap().type_name, "Base");
-    assert_eq!(super_at("deepest"), None);
+    assert_eq!(super_at("deepest").unwrap().library_names, ["java.lang.Object"]);
 }
 
 #[test]
@@ -880,17 +880,24 @@ fn a_java_type_of_a_library_is_named_in_full() {
 }
 
 #[test]
-fn a_kotlin_type_of_a_library_is_named_unless_it_is_kotlins_own() {
-    let source = "import org.slf4j.Logger as Log\nimport java.time.LocalDate\nimport java.util.*\nclass Shop(val log: Log, val day: LocalDate?, val name: String, val shops: List<Shop>, val id: UUID) {\n    fun run() { BODY.HERE }\n}\n";
+fn a_kotlin_type_of_a_library_is_one_of_kotlins_before_the_jdks() {
+    let source = "import org.slf4j.Logger as Log\nimport java.time.LocalDate\nimport java.util.*\nclass Shop(val log: Log, val day: LocalDate?, val name: String, val shops: MutableList<Shop>, val tags: List<String>, val any: Any, val id: UUID) {\n    fun run() { BODY.HERE }\n}\n";
     for (body, expected) in [
         ("log", &["org.slf4j.Logger"][..]),
         ("day", &["java.time.LocalDate"]),
-        ("id", &["java.util.UUID", "java.lang.UUID"]),
-        ("name", &[]),
-        ("shops", &[]),
+        ("id", &["java.util.UUID", "kotlin.UUID", "java.lang.UUID"]),
+        // `java.util.*` brings no `List` to Kotlin.
+        ("name", &["java.util.String", "kotlin.String", "java.lang.String"]),
+        ("shops", &["java.util.MutableList<Shop>", "kotlin.MutableList<Shop>", "kotlin.collections.MutableList<Shop>", "java.lang.List<Shop>", "java.util.List<Shop>"]),
+        ("tags", &["kotlin.List<String>", "kotlin.collections.List<String>", "java.lang.List<String>", "java.util.List<String>"]),
+        ("any", &["java.util.Any", "kotlin.Any", "java.lang.Object"]),
     ] {
-        let expected = (expected.iter().map(|name| name.to_string()).collect(), 0);
-        assert_eq!(library_names(KOTLIN, &source.replace("BODY", body), body), expected, "{body}");
+        let (mut names, steps) = library_names(KOTLIN, &source.replace("BODY", body), body);
+        // Of Kotlin's packages, where the type is not.
+        let others = ["kotlin.io.", "kotlin.ranges.", "kotlin.sequences.", "kotlin.text."];
+        names.retain(|name| !others.iter().any(|package| name.starts_with(package)));
+        names.retain(|name| !name.starts_with("kotlin.collections.") || name.contains('<'));
+        assert_eq!((names, steps), (expected.iter().map(|name| name.to_string()).collect(), 0), "{body}");
     }
 }
 
@@ -915,7 +922,10 @@ fn every_supertype_is_told_with_its_arguments() {
 
     let source = "class Shop : Base<Shop>(), Runnable\n";
     let supertypes = supertypes(KOTLIN, &kotlin(source), source, "Shop");
-    assert_eq!(supertypes.iter().map(|supertype| supertype.type_name.as_str()).collect::<Vec<_>>(), ["Base", "Runnable"]);
+    assert_eq!(supertypes.iter().map(|supertype| supertype.type_name.as_str()).collect::<Vec<_>>(), ["Base", "Runnable", "Object"]);
+    let source = "enum class Color { RED }\n";
+    let supertypes = super::supertypes(KOTLIN, &kotlin(source), source, "Color");
+    assert_eq!(supertypes[0].library_names, ["java.lang.Enum<Color>"]);
 }
 
 /// Its names are in full whatever the file imports.
@@ -952,7 +962,7 @@ fn a_list_of_members_shows_types_without_their_packages() {
 
     let source = "@lombok.extern.slf4j.Slf4j class Shop { java.util.List<java.time.LocalDate> days() { return null; } }\n";
     let told = |view| -> Vec<(String, String)> {
-        let members = crate::SpringExtension.type_members(JAVA, &java(source), source, "Shop", view).into_iter();
+        let members = crate::SpringExtension.type_members(JAVA, JAVA, &java(source), source, "Shop", view).into_iter();
         members.map(|member| (member.name, member.type_text)).collect()
     };
     let named = |name: &str, type_text: &str| (name.to_string(), type_text.to_string());

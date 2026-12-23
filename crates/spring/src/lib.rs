@@ -36,6 +36,7 @@ use fg_extension::{
 
 use crate::jvm_library::JvmLibrary;
 
+mod across_languages;
 mod analyzers;
 mod annotations;
 mod boilerplate;
@@ -57,7 +58,11 @@ mod jar_index;
 mod java_settings;
 mod jimage;
 mod jvm_library;
+mod kotlin_library;
 mod kotlin_members;
+mod kotlin_metadata;
+mod kotlin_names;
+mod kotlin_view;
 mod library_types;
 mod lombok;
 mod lombok_members;
@@ -435,15 +440,24 @@ impl Extension for SpringExtension {
         code_model::supertype(language_id, tree, source, type_name)
     }
 
+    fn languages_read_by(&self, language_id: &str) -> Vec<LanguageId> {
+        match language_id {
+            JAVA => vec![KOTLIN.to_string()],
+            KOTLIN => vec![JAVA.to_string()],
+            _ => Vec::new(),
+        }
+    }
+
     fn type_members(
         &self,
+        reader: &str,
         language_id: &str,
         tree: &tree_sitter::Tree,
         source: &str,
         type_name: &str,
         view: MemberView,
     ) -> Vec<TypeMember> {
-        let mut members = code_model::type_members(language_id, tree, source, type_name, view);
+        let mut members = across_languages::type_members(reader, language_id, tree, source, type_name, view);
         // An override is written out, so it keeps the packages; a list is read.
         if view != MemberView::Overridable {
             for member in &mut members {
@@ -466,13 +480,14 @@ impl Extension for SpringExtension {
 
     fn member_type(
         &self,
+        reader: &str,
         language_id: &str,
         tree: &tree_sitter::Tree,
         source: &str,
         type_name: &str,
         step: &MemberStep,
     ) -> Option<ReceiverType> {
-        code_model::member_type(language_id, tree, source, type_name, step)
+        across_languages::member_type(reader, language_id, tree, source, type_name, step)
     }
 
     fn supertypes(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, type_name: &str) -> Vec<ReceiverType> {

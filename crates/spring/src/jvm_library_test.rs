@@ -219,6 +219,24 @@ fn kotlin_sees_getters_as_properties_and_no_continuation() {
     assert_eq!(type_of("shop.Shop", "open", Some(0)).as_deref(), Some("shop.Shop"));
 }
 
+/// Kotlin has a `String` of its own, but a chain can go through the JDK's.
+#[test]
+fn a_type_kotlin_has_its_own_of_has_no_members_there() {
+    let library = Project::new().library();
+
+    assert_eq!(library.members(KOTLIN, "java.util.List<Order>", MemberView::Outside), None);
+    assert!(library.members(JAVA, "java.util.List<Order>", MemberView::Outside).is_some());
+    let step = MemberStep { arguments: Some(1), ..call("get") };
+    assert_eq!(library.member_type(KOTLIN, "java.util.List<Order>", &step).unwrap().0, "Order");
+}
+
+#[test]
+fn arrays_are_shown_in_each_languages_words() {
+    let texts = ["int[]", "java.lang.String[]", "java.lang.Object[]", "int[][]", "java.lang.Object..."];
+    assert_eq!(texts.map(|text| shown(text, true)), ["IntArray", "Array<String>", "Array<Any>", "Array<IntArray>", "Any..."]);
+    assert_eq!(texts.map(|text| shown(text, false)), ["int[]", "String[]", "Object[]", "int[][]", "Object..."]);
+}
+
 #[test]
 fn the_jdk_is_the_one_of_the_projects_release() {
     let dir = tempfile::tempdir().unwrap();
