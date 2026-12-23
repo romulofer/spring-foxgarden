@@ -138,7 +138,15 @@ fn lambda_parameter_java<'a>(lambda: Node<'a>, source: &str, name: &str) -> Opti
         _ => parameters.named_children(&mut cursor).filter(|parameter| parameter.kind() == "identifier").collect(),
     };
     let index = names.iter().position(|parameter| &source[parameter.byte_range()] == name)?;
-    let call = lambda.parent().and_then(|arguments| arguments.parent()).filter(|call| call.kind() == "method_invocation");
+    let call_given = |argument: Node<'a>| argument.parent()?.parent().filter(|call| call.kind() == "method_invocation");
+    let is_of_collectors = |call: &Node| {
+        call.child_by_field_name("object").is_some_and(|object| &source[object.byte_range()] == "Collectors")
+    };
+    let mut call = call_given(lambda);
+    // `Collectors.groupingBy(order -> ...)` is given what the stream collects.
+    while let Some(collector) = call.filter(|call| names.len() == 1 && is_of_collectors(call)) {
+        call = call_given(collector);
+    }
     let part = call.and_then(|call| {
         let method = &source[call.child_by_field_name("name")?.byte_range()];
         let steps = steps_to_lambda_parameter(method, index, names.len())?;
@@ -266,18 +274,41 @@ pub(crate) fn receiver_type_node(declaration: Node) -> Option<Node> {
         .find(|c| matches!(c.kind(), "user_type" | "nullable_type" | "parenthesized_type"))
 }
 
-/// The type the extension around `node` extends, which is what `this` is
-/// there, unless a type is nearer.
-pub(crate) fn extension_receiver_kotlin(node: Node) -> Option<Node> {
+/// What `this` is in Kotlin when it is not the type around.
+pub(crate) enum This<'a> {
+    /// An extension's: the type it extends.
+    Extended(Node<'a>),
+    /// A lambda's, as in `order.apply { }` and `with(order) { }`: the value.
+    Value(Node<'a>),
+}
+
+/// What gives `this` its type at `node`, unless a type is nearer.
+pub(crate) fn this_kotlin<'a>(node: Node<'a>, source: &str) -> Option<This<'a>> {
     let this_type = KOTLIN_TYPES.around(node);
     let mut node = node;
     while this_type != Some(node) {
         if let Some(receiver) = receiver_type_node(node) {
-            return Some(receiver);
+            return Some(This::Extended(receiver));
+        }
+        if let Some(value) = this_of_lambda(node, source) {
+            return Some(This::Value(value));
         }
         node = node.parent()?;
     }
     None
+}
+
+/// The value that is `this` in `lambda`.
+fn this_of_lambda<'a>(lambda: Node<'a>, source: &str) -> Option<Node<'a>> {
+    if lambda.kind() != "lambda_literal" {
+        return None;
+    }
+    let call = LambdaCall::of(lambda, source)?;
+    match call.function {
+        "apply" | "run" => call.value,
+        "with" => last_child(child_by_kind(call.arguments?, "value_argument")?),
+        _ => None,
+    }
 }
 
 fn parameter_type_kotlin(function: Node, source: &str, name: &str) -> Option<String> {
@@ -344,7 +375,7 @@ pub(crate) fn property_value<'a>(property: Node<'a>, source: &str) -> Option<Nod
 }
 
 /// The last child of `node` that is not a comment.
-fn last_child(node: Node) -> Option<Node> {
+pub(crate) fn last_child(node: Node) -> Option<Node> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor).filter(|child| !child.is_extra()).last()
 }
@@ -497,23 +528,44 @@ fn local_property<'a>(root: Node<'a>, source: &str, name: &str, cursor_byte: usi
     best.map(|(_, declared)| declared)
 }
 
+/// The call a Kotlin lambda is given to.
+struct LambdaCall<'t, 's> {
+    /// What the function is called on.
+    value: Option<Node<'t>>,
+    function: &'s str,
+    /// The ones in parentheses, before a lambda after them.
+    arguments: Option<Node<'t>>,
+}
+
+impl<'t, 's> LambdaCall<'t, 's> {
+    /// `None` when `lambda` is no function's argument.
+    fn of(lambda: Node<'t>, source: &'s str) -> Option<Self> {
+        let mut call = lambda.parent()?;
+        while matches!(call.kind(), "annotated_lambda" | "value_argument" | "value_arguments") {
+            call = call.parent()?;
+        }
+        if call.kind() != "call_expression" {
+            return None;
+        }
+        // `fold(0) { }` is a call of what `fold(0)` gives.
+        let (mut callee, mut arguments) = (call.named_child(0)?, None);
+        while callee.kind() == "call_expression" {
+            arguments = child_by_kind(callee, "value_arguments");
+            callee = callee.named_child(0)?;
+        }
+        let (value, function) = match callee.kind() {
+            "navigation_expression" => (callee.named_child(0), last_child(callee)?),
+            _ => (None, callee),
+        };
+        Some(Self { value, function: &source[function.byte_range()], arguments })
+    }
+}
+
 /// What the parameter `name` of `lambda`, `it` included, is: its written type,
 /// else a part of what the function given the lambda is called on.
 fn lambda_parameter_kotlin<'a>(lambda: Node<'a>, source: &str, name: &str) -> Option<Declared<'a>> {
-    let mut call = lambda.parent()?;
-    while matches!(call.kind(), "annotated_lambda" | "value_argument" | "value_arguments") {
-        call = call.parent()?;
-    }
-    // `fold(0) { }` is a call of what `fold(0)` gives.
-    let mut callee = Some(call).filter(|call| call.kind() == "call_expression").and_then(|call| call.named_child(0));
-    while let Some(inner) = callee.filter(|callee| callee.kind() == "call_expression") {
-        callee = inner.named_child(0);
-    }
-    let (value, function) = match callee {
-        Some(callee) if callee.kind() == "navigation_expression" => (callee.named_child(0), last_child(callee)),
-        callee => (None, callee),
-    };
-    let function = function.map_or("", |function| &source[function.byte_range()]);
+    let call = LambdaCall::of(lambda, source);
+    let (value, function) = call.map_or((None, ""), |call| (call.value, call.function));
     let steps_to = |index, count| steps_to_lambda_parameter(function, index, count);
 
     let Some(parameters) = child_by_kind(lambda, "lambda_parameters") else {

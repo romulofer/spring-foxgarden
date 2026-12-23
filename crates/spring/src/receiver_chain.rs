@@ -16,6 +16,15 @@ pub(crate) struct Link<'a> {
     pub start: usize,
     /// How many arguments follow the name; `None` when it is not called.
     pub arguments: Option<usize>,
+    /// Where the last of them starts.
+    pub last_argument: Option<usize>,
+}
+
+/// Brackets and what is between them.
+struct Bracket {
+    open: usize,
+    arguments: usize,
+    last_argument: usize,
 }
 
 /// The links of the chain that ends at `end`, first to last. `None` when one
@@ -57,16 +66,22 @@ impl<'a> Text<'_, 'a> {
     fn link(&self, end: usize) -> Option<Link<'a>> {
         let end = self.skip_blanks(end);
         let written = self.source[..end].trim_end_matches(['?', '!']);
-        if let Some((start, count)) = self.open_bracket(written.len(), '[', ']') {
-            return (count > 0).then_some(Link { name: "get", start, arguments: Some(count) });
+        if let Some(index) = self.open_bracket(written.len(), '[', ']') {
+            return (index.arguments > 0).then_some(Link {
+                name: "get",
+                start: index.open,
+                arguments: Some(index.arguments),
+                last_argument: Some(index.last_argument),
+            });
         }
         // Kotlin's lambda after the parentheses, or without them.
-        let lambda = self.open_bracket(written.len(), '{', '}').map(|(open, _)| self.skip_blanks(open));
-        let call_end = lambda.unwrap_or(written.len());
-        let (name_end, arguments) = match (self.open_bracket(call_end, '(', ')'), lambda) {
-            (Some((open, count)), _) => (open, Some(count + usize::from(lambda.is_some()))),
-            (None, Some(_)) => (call_end, Some(1)),
-            (None, None) => (call_end, None),
+        let lambda = self.open_bracket(written.len(), '{', '}').map(|lambda| lambda.open);
+        let call_end = lambda.map_or(written.len(), |open| self.skip_blanks(open));
+        let (name_end, arguments, last_argument) = match (self.open_bracket(call_end, '(', ')'), lambda) {
+            (Some(call), Some(_)) => (call.open, Some(call.arguments + 1), lambda),
+            (Some(call), None) => (call.open, Some(call.arguments), Some(call.last_argument)),
+            (None, Some(_)) => (call_end, Some(1), lambda),
+            (None, None) => (call_end, None, None),
         };
         let name_end = if arguments.is_some() { before_type_arguments(&self.source[..name_end]) } else { name_end };
         let start = self.source[..name_end].trim_end_matches(is_identifier_char).len();
@@ -75,7 +90,7 @@ impl<'a> Text<'_, 'a> {
         // The start of a string or a comment's last word is not a name.
         let is_code = self.text_node_at(start).is_none();
         let is_group = name.is_empty() && arguments.is_some() && lambda.is_none();
-        ((is_name || is_group) && is_code).then_some(Link { name, start, arguments })
+        ((is_name || is_group) && is_code).then_some(Link { name, start, arguments, last_argument })
     }
 
     /// Where the `.` that joins the link at `start` to one before it is.
@@ -97,13 +112,12 @@ impl<'a> Text<'_, 'a> {
         }
     }
 
-    /// The `open` of the arguments that `close` ends at `end`, and how many
-    /// there are.
-    fn open_bracket(&self, end: usize, open: char, close: char) -> Option<(usize, usize)> {
+    /// The arguments between an `open` and the `close` that ends at `end`.
+    fn open_bracket(&self, end: usize, open: char, close: char) -> Option<Bracket> {
         if !self.source[..end].ends_with(close) || self.text_node_at(end - 1).is_some() {
             return None;
         }
-        let (mut depth, mut commas, mut at) = (0usize, 0, end);
+        let (mut depth, mut commas, mut last_argument, mut at) = (0usize, 0, None, end);
         while let Some(c) = self.source[..at].chars().next_back() {
             let start = at - c.len_utf8();
             if matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',')
@@ -115,12 +129,21 @@ impl<'a> Text<'_, 'a> {
             match c {
                 ')' | ']' | '}' => depth += 1,
                 '(' | '[' | '{' => depth -= 1,
-                ',' if depth == 1 => commas += 1,
+                ',' if depth == 1 => {
+                    commas += 1;
+                    last_argument.get_or_insert(at);
+                }
                 _ => {}
             }
             if depth == 0 {
                 let is_empty = self.source[start + 1..end - 1].trim().is_empty();
-                return (c == open).then_some((start, if is_empty { 0 } else { commas + 1 }));
+                let last_argument = last_argument.unwrap_or(start + 1);
+                let blanks = self.source[last_argument..].len() - self.source[last_argument..].trim_start().len();
+                return (c == open).then_some(Bracket {
+                    open: start,
+                    arguments: if is_empty { 0 } else { commas + 1 },
+                    last_argument: last_argument + blanks,
+                });
             }
             at = start;
         }

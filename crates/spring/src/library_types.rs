@@ -105,18 +105,25 @@ pub(crate) fn without_wildcard(written: &str) -> &str {
 /// The type of the member `step` of the library type `holder`, written with
 /// its arguments: `Order` for `get(0)` of `List<Order>`.
 pub(crate) fn member_of_holder(holder: &str, step: &MemberStep) -> Option<String> {
+    told_by_holder(holder, step).filter(|told| told != UNKNOWN)
+}
+
+fn told_by_holder(holder: &str, step: &MemberStep) -> Option<String> {
     let (name, arguments) = name_and_arguments(holder)?;
     let member = property_name(step);
     let first = *arguments.first()?;
     match holds(name)?.0 {
-        Holds::Values => member_of_values(name, &member, step.arguments).map(|found| match found {
-            Held::Value => first.to_string(),
-            Held::In(name) => format!("{name}<{first}>"),
-        }),
+        Holds::Values => match member_of_values(name, &member, step.arguments) {
+            Some(Held::Value) => Some(first.to_string()),
+            Some(Held::In(name)) => Some(format!("{name}<{first}>")),
+            None => made_of_values(name, first, step),
+        },
         Holds::Map => {
             let value = *arguments.get(1)?;
             let entries = format!("Set<Map.Entry<{first}, {value}>>");
             match member.as_str() {
+                "mapKeys" => Some(format!("Map<{}, {value}>", returned(step))),
+                "mapValues" => Some(format!("Map<{first}, {}>", returned(step))),
                 "compute" | "computeIfAbsent" | "computeIfPresent" | "get" | "getOrDefault" | "getOrElse"
                 | "getOrPut" | "getValue" | "merge" | "put" | "putIfAbsent" | "remove" => Some(value.to_string()),
                 "values" => Some(format!("Collection<{value}>")),
@@ -125,7 +132,7 @@ pub(crate) fn member_of_holder(holder: &str, step: &MemberStep) -> Option<String
                 "filter" | "filterKeys" | "filterNot" | "filterValues" | "toMap" | "toMutableMap" => {
                     Some(holder.to_string())
                 }
-                _ => member_of_holder(&entries, step),
+                _ => told_by_holder(&entries, step),
             }
         }
         Holds::Pair => match member.as_str() {
@@ -180,6 +187,73 @@ fn member_of_values<'a>(name: &'a str, member: &str, arguments: Option<usize>) -
     })
 }
 
+/// The type of what the function given to `step` returns, `?` when that is not
+/// known.
+fn returned(step: &MemberStep) -> &str {
+    step.returns.as_ref().map_or(UNKNOWN, |returns| &returns.type_name)
+}
+
+const UNKNOWN: &str = "?";
+
+/// The type a member of `name<value>` makes out of what the function it is
+/// given returns.
+fn made_of_values(name: &str, value: &str, step: &MemberStep) -> Option<String> {
+    let returned = returned(step);
+    // Kotlin's collections give a `List` whatever they are.
+    let same = match name {
+        "CompletableFuture" | "Flux" | "Mono" | "Optional" | "Page" | "Sequence" | "Slice" | "Stream" => name,
+        "Flow" | "MutableStateFlow" | "StateFlow" => "Flow",
+        _ => "List",
+    };
+    // Of a `List<Order>` that is returned, the orders are kept.
+    let held = || name_and_arguments(returned).map_or(UNKNOWN, |(_, arguments)| arguments[0]);
+    Some(match (step.name.as_str(), step.arguments?) {
+        ("map" | "mapIndexed" | "mapIndexedNotNull" | "mapLatest" | "mapNotNull" | "thenApply" | "thenApplyAsync", _) => {
+            format!("{same}<{returned}>")
+        }
+        (
+            "concatMap" | "flatMap" | "flatMapConcat" | "flatMapLatest" | "flatMapMerge" | "flatMapSequential"
+            | "switchMap" | "thenCompose",
+            _,
+        ) => format!("{same}<{}>", held()),
+        ("flatMapIterable" | "flatMapMany", _) => format!("Flux<{}>", held()),
+        ("associateBy", 1) => format!("Map<{returned}, {value}>"),
+        ("associateBy", _) => format!("Map<{UNKNOWN}, {returned}>"),
+        ("associateWith", _) => format!("Map<{value}, {returned}>"),
+        ("groupBy", 1) => format!("Map<{returned}, List<{value}>>"),
+        ("groupBy", _) => format!("Map<{UNKNOWN}, List<{returned}>>"),
+        ("firstNotNullOf" | "firstNotNullOfOrNull" | "fold" | "maxOf" | "maxOfOrNull" | "minOf" | "minOfOrNull", _) => {
+            returned.to_string()
+        }
+        _ => return None,
+    })
+}
+
+/// Whether the type of a call of `method` comes from what the function it is
+/// given returns.
+pub(crate) fn is_made_of_what_is_returned(method: &str) -> bool {
+    let step = MemberStep { arguments: Some(1), ..call(method) };
+    matches!(method, "mapKeys" | "mapValues") || made_of_values("", "", &step).is_some()
+}
+
+/// Whether a call of Kotlin's `function` is what the lambda it is given
+/// returns, whatever it is called on. `is_called_on` tells whether it is on
+/// something.
+pub(crate) fn is_what_is_returned(function: &str, is_called_on: bool) -> bool {
+    match function {
+        "run" => true,
+        "let" | "use" => is_called_on,
+        "coroutineScope" | "runBlocking" | "supervisorScope" | "synchronized" | "with" | "withContext" => !is_called_on,
+        _ => false,
+    }
+}
+
+/// Whether a call of Kotlin's `function`, given a lambda, is what it is called
+/// on.
+pub(crate) fn is_its_receiver(function: &str) -> bool {
+    matches!(function, "also" | "apply" | "takeIf" | "takeUnless")
+}
+
 /// The name of `step` as a property: `content` for `getContent()`.
 fn property_name(step: &MemberStep) -> String {
     let property = step.name.strip_prefix("get").filter(|_| step.arguments == Some(0));
@@ -199,10 +273,11 @@ pub(crate) fn component(index: usize) -> MemberStep {
     call(&format!("component{}", index + 1))
 }
 
-fn call(name: &str) -> MemberStep {
+pub(crate) fn call(name: &str) -> MemberStep {
     MemberStep {
         name: name.to_string(),
         arguments: Some(0),
+        returns: None,
     }
 }
 

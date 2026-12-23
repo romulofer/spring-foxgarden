@@ -82,6 +82,26 @@ fn a_kotlin_lambda_after_a_call_is_an_argument() {
 }
 
 #[test]
+fn a_link_tells_where_its_last_argument_starts() {
+    for (expression, last) in [
+        ("foo.bar(1, x -> x)", Some("x -> x)")),
+        ("foo.bar( baz)", Some("baz)")),
+        ("foo.bar(\"a, b\")", Some("\"a, b\")")),
+        ("foo.bar(a, baz(1, 2))", Some("baz(1, 2))")),
+        ("foo.bar", None),
+    ] {
+        let source = format!("class A {{ int a = {expression}; }}");
+        let tree = parse(tree_sitter_java::LANGUAGE.into(), &source);
+        let links = chain_before(&tree, &source, source.len() - 3).unwrap();
+        let last_argument = links.last().unwrap().last_argument;
+        assert_eq!(last_argument.map(|at| &source[at..source.len() - 3]), last, "{expression}");
+    }
+    let source = "val a = foo.fold(0) { it }";
+    let links = chain_before(&parse(tree_sitter_kotlin_ng::LANGUAGE.into(), source), source, source.len()).unwrap();
+    assert_eq!(links.last().unwrap().last_argument, source.find('{'));
+}
+
+#[test]
 fn anything_else_is_no_chain() {
     for expression in ["\"text\".HERE;", "1.HERE;", ").HERE;", "[0].HERE;", "items[].HERE;"] {
         assert_eq!(java(expression), None, "{expression}");

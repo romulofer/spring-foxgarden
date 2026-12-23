@@ -1,7 +1,9 @@
+use fg_extension::{MemberView, ReceiverType};
+
 use super::*;
 
 fn member(holder: &str, name: &str, arguments: Option<usize>) -> Option<String> {
-    let step = MemberStep { name: name.to_string(), arguments };
+    let step = MemberStep { arguments, ..call(name) };
     member_of_holder(holder, &step)
 }
 
@@ -31,7 +33,8 @@ fn a_holder_gives_the_types_it_is_written_with() {
         ("Set<Order>", "iterator", Some(0), Some("Iterator<Order>")),
         ("Stream<Order>", "filter", Some(1), Some("Stream<Order>")),
         ("Stream<Order>", "findFirst", Some(0), Some("Optional<Order>")),
-        ("Stream<Order>", "map", Some(1), None),
+        ("Stream<Order>", "map", Some(1), Some("Stream<?>")),
+        ("Stream<Order>", "map", None, None),
         ("Deque<Order>", "peek", Some(0), Some("Order")),
         ("Stream<Order>", "peek", Some(1), Some("Stream<Order>")),
         ("Page<Order>", "getContent", Some(0), Some("List<Order>")),
@@ -51,6 +54,41 @@ fn a_holder_gives_the_types_it_is_written_with() {
     ] {
         assert_eq!(member(holder, name, arguments).as_deref(), expected, "{holder}.{name}");
     }
+}
+
+#[test]
+fn what_a_function_returns_is_what_a_member_makes() {
+    for (holder, name, arguments, returned, expected) in [
+        ("Stream<Order>", "map", 1, "Customer", "Stream<Customer>"),
+        ("Optional<Order>", "map", 1, "Customer", "Optional<Customer>"),
+        ("Set<Order>", "mapNotNull", 1, "Customer", "List<Customer>"),
+        ("StateFlow<Order>", "map", 1, "Customer", "Flow<Customer>"),
+        ("Map<Long, Order>", "map", 1, "Customer", "List<Customer>"),
+        ("Map<Long, Order>", "mapValues", 1, "Customer", "Map<Long, Customer>"),
+        ("Map<Long, Order>", "mapKeys", 1, "Customer", "Map<Customer, Order>"),
+        ("Stream<Order>", "flatMap", 1, "Stream<Line>", "Stream<Line>"),
+        ("Mono<Order>", "flatMapMany", 1, "Flux<Line>", "Flux<Line>"),
+        ("List<Order>", "flatMap", 1, "Set<Line>", "List<Line>"),
+        ("List<Order>", "flatMap", 1, "Line", "List<?>"),
+        ("List<Order>", "groupBy", 1, "Customer", "Map<Customer, List<Order>>"),
+        ("List<Order>", "groupBy", 2, "Customer", "Map<?, List<Customer>>"),
+        ("List<Order>", "associateBy", 1, "Customer", "Map<Customer, Order>"),
+        ("List<Order>", "associateBy", 2, "Customer", "Map<?, Customer>"),
+        ("List<Order>", "associateWith", 1, "Customer", "Map<Order, Customer>"),
+        ("List<Order>", "firstNotNullOfOrNull", 1, "Customer", "Customer"),
+    ] {
+        let returns = ReceiverType {
+            type_name: returned.to_string(),
+            source_name: returned.to_string(),
+            view: MemberView::Outside,
+            in_this_file: false,
+            steps: Vec::new(),
+        };
+        let step = MemberStep { arguments: Some(arguments), returns: Some(Box::new(returns)), ..call(name) };
+        assert_eq!(member_of_holder(holder, &step).as_deref(), Some(expected), "{holder}.{name}");
+        assert!(is_made_of_what_is_returned(name), "{name}");
+    }
+    assert!(!is_made_of_what_is_returned("filter"));
 }
 
 /// A project may have a `Page` of its own, or import another's `List`.

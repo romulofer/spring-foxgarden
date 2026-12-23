@@ -383,18 +383,25 @@ fn qualified(language_id: &str, source: &str, written: &str) -> Option<(String, 
     let tree = if language_id == JAVA { java(source) } else { kotlin(source) };
     let byte = source.rfind(written).unwrap() + written.len() - 1;
     let receiver = written[..written.len() - 1].rsplit(|c: char| !is_identifier_char(c)).next().unwrap();
-    let mut found = receiver_type(language_id, &tree, source, byte, receiver)?;
+    let found = receiver_type(language_id, &tree, source, byte, receiver)?;
+    let found = follow_all(language_id, &tree, source, found)?;
+    Some((found.type_name, found.source_name, found.view, found.in_this_file))
+}
+
+/// `found` with its members followed.
+fn follow_all(language_id: &str, tree: &Tree, source: &str, mut found: ReceiverType) -> Option<ReceiverType> {
     while !found.steps.is_empty() {
-        let step = found.steps.remove(0);
+        let mut step = found.steps.remove(0);
+        step.returns = step.returns.and_then(|returns| follow_all(language_id, tree, source, *returns)).map(Box::new);
         if found.in_this_file {
             let rest = found.steps;
-            found = member_type(language_id, &tree, source, &found.type_name, &step)?;
+            found = member_type(language_id, tree, source, &found.type_name, &step)?;
             found.steps.extend(rest);
         } else {
             found.type_name = format!("{}.{}", found.type_name, step.name);
         }
     }
-    Some((found.type_name, found.source_name, found.view, found.in_this_file))
+    Some(found)
 }
 
 /// The name of the type `written` resolves to.
@@ -685,11 +692,113 @@ fn kotlin_loop_and_lambda_variables_are_what_the_collection_holds() {
     }
 }
 
+#[test]
+fn a_java_chain_goes_on_with_what_a_lambda_returns() {
+    let shop = "import java.util.stream.Stream;\nclass Shop {\n    List<Shop> shops;\n    Map<String, Color> colors;\n    Color color;\n    Optional<Shop> next() { return null; }\n    Color toColor(Shop shop) { return null; }\n    static Color of(Shop shop) { return null; }\n    enum Color { RED;\n        Shop owner;\n    }\n    record Painted(Shop shop) { }\n    void run(Object any) {\n        BODY\n    }\n}\n";
+    for (body, expected) in [
+        ("shops.stream().map(a->a.color).findFirst().get().y;", Some("Shop.Color")),
+        ("shops.stream().map(a->{return\ta.color;}).toList().get(0).y;", Some("Shop.Color")),
+        ("shops.stream().map(Shop::next).y;", Some("Stream<Optional<Shop>>")),
+        ("shops.stream().map(Shop::next).flatMap(Optional::stream).y;", Some("Stream<?>")),
+        ("shops.stream().map(this::toColor).findFirst().get().y;", Some("Shop.Color")),
+        ("shops.stream().map(Shop::of).findFirst().get().y;", Some("Shop.Color")),
+        ("shops.stream().map(Painted::new).findFirst().get().shop().y;", Some("Shop")),
+        ("shops.stream().map(a->new\tPainted(a)).findFirst().get().y;", Some("Shop.Painted")),
+        ("shops.stream().flatMap(a->a.shops.stream()).findFirst().get().y;", Some("Shop")),
+        ("shops.stream().map(a->a.color).filter(x -> x.y);", Some("Shop.Color")),
+        ("shops.stream().map(a->a.color).map(b->b.owner).findAny().get().y;", Some("Shop")),
+        ("next().map(a->a.color).get().y;", Some("Shop.Color")),
+        ("next().map(a->\"a\").get().y;", None),
+        ("shops.stream().map(any).findFirst().get().y;", None),
+        ("shops.stream().map(a->a.color).collect(Collectors.toList()).get(0).y;", Some("Shop.Color")),
+        ("shops.stream().collect(Collectors.toSet()).y;", Some("Set<Shop>")),
+        ("shops.stream().collect(Collectors.groupingBy(a->a.color)).y;", Some("Map<Shop.Color, List<Shop>>")),
+        ("shops.stream().collect(Collectors.groupingBy(x -> x.color.y));", Some("Shop.Color")),
+        ("shops.stream().collect(Collectors.toMap(a->a.color,Function.identity())).y;", Some("Map<Shop.Color, Shop>")),
+        ("shops.stream().collect(Collectors.toMap(a->1,a->a.color)).y;", Some("Map<?, Shop.Color>")),
+        ("shops.stream().collect(Collectors.joining()).y;", None),
+        ("var x = shops.stream().map(a -> a.color).toList(); x.get(0).y;", Some("Shop.Color")),
+    ] {
+        assert_eq!(followed_in(JAVA, shop, body).as_deref(), expected, "{body}");
+    }
+}
+
+#[test]
+fn a_kotlin_chain_goes_on_with_what_a_lambda_returns() {
+    let shop = "class Shop(val shops: List<Shop>?, val color: Color) {\n    enum class Color { RED }\n    class Painted(val shop: Shop)\n    val palette = shops.map { it.color }\n    fun toColor(shop: Shop): Color = shop.color\n    fun go(any: Any) {\n        BODY\n    }\n}\n";
+    for (body, expected) in [
+        ("shops.map{it.color}.first().y", Some("Shop.Color")),
+        ("shops.map{a->a.color}.first().y", Some("Shop.Color")),
+        ("shops.map{1;it.color}.first().y", Some("Shop.Color")),
+        ("shops.map{Painted(it)}.first().shop.y", Some("Shop")),
+        ("shops.map(Shop::color).first().y", Some("Shop.Color")),
+        ("shops.map(::toColor).first().y", Some("Shop.Color")),
+        ("shops.map(this::toColor).first().y", Some("Shop.Color")),
+        ("shops.map(::Painted).first().shop.y", Some("Shop")),
+        ("shops.map{it.color}.forEach { it.y }", Some("Shop.Color")),
+        ("shops.map{it.color}[0].y", Some("Shop.Color")),
+        ("shops.flatMap{it.shops}.first().y", Some("Shop")),
+        ("shops.groupBy{it.color}.y", Some("Map<Shop.Color, List<Shop>>")),
+        ("shops.associateWith{it.color}.values.first().y", Some("Shop.Color")),
+        ("shops.map{}.first().y", None),
+        ("palette.first().y", Some("Shop.Color")),
+        // Whatever they are called on.
+        ("any.let{color}.y", Some("Shop.Color")),
+        ("\"a\".let{color}.y", None),
+        ("color.also{print(it)}.y", Some("Shop.Color")),
+        ("color.takeIf{true}?.y", Some("Shop.Color")),
+        ("shops.first().run{color}.y", Some("Shop.Color")),
+        ("run{color}.y", Some("Shop.Color")),
+        ("with(any){color}.y", Some("Shop.Color")),
+        ("runBlocking{shops.first()}.color.y", Some("Shop.Color")),
+        ("val x = shops.first().let { it.color }\n        x.y", Some("Shop.Color")),
+    ] {
+        assert_eq!(followed_in(KOTLIN, shop, body).as_deref(), expected, "{body}");
+    }
+}
+
+#[test]
+fn this_in_a_kotlin_lambda_is_what_its_function_makes_it() {
+    let shop = "class Shop(val color: Color, val next: Shop) {\n    class Color(val shade: Shade, val color: Shop)\n    class Shade\n    fun find(): Shop = next\n    fun go(any: Any) {\n        BODY\n    }\n}\n";
+    for (body, expected) in [
+        ("color.apply { this.y }", Some("Shop.Color")),
+        ("color.apply { this.shade.y }", Some("Shop.Shade")),
+        ("color.apply { shade.y }", Some("Shop.Shade")),
+        ("color.run { shade.y }", Some("Shop.Shade")),
+        ("with(color) { shade.y }", Some("Shop.Shade")),
+        ("with(next.color) { shade.y }", Some("Shop.Shade")),
+        ("Color(any, any).apply { this.y }", Some("Shop.Color")),
+        ("color.apply { any.forEach { shade.y } }", Some("Shop.Shade")),
+        ("color.apply { shade.apply { this.y } }", Some("Shop.Shade")),
+        ("color.apply { find().y }", Some("Shop")),
+        ("color.apply { this@Shop.y }", Some("Shop")),
+        ("color.also { this.y }", Some("Shop")),
+        ("run { this.y }", Some("Shop")),
+        ("any.map { it }.apply { find().y }", Some("Shop")),
+        ("color.run{shade}.y", Some("Shop.Shade")),
+        ("with(color){shade}.y", Some("Shop.Shade")),
+        ("val x = object : Any() {\n fun a() { this.y }\n }", Some("object_literal")),
+    ] {
+        let found = followed_in(KOTLIN, shop, body);
+        assert_eq!(found.as_deref().map(|found| found.split('@').next().unwrap()), expected, "{body}");
+    }
+}
+
+/// A lambda's value is read again for each one after it.
+#[test]
+fn a_long_chain_of_lambdas_is_given_up() {
+    let source = format!("class Shop(val shops: List<Shop>) {{\n    val a = shops{}.y\n}}\n", ".map{it.shops.first()}".repeat(40));
+    let byte = source.rfind(".y").unwrap();
+    let started = std::time::Instant::now();
+    receiver_type(KOTLIN, &kotlin(&source), &source, byte, "");
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
 /// The repository itself declares neither.
 #[test]
 fn a_repository_gives_the_entity_it_is_written_with() {
     let import = "import org.springframework.data.jpa.repository.JpaRepository;\n";
-    let step = |name: &str| MemberStep { name: name.to_string(), arguments: Some(1) };
+    let step = |name: &str| MemberStep { arguments: Some(1), ..call(name) };
     let java_source = format!("{import}interface Orders extends JpaRepository<Order, Long> {{ }}\n");
     let kotlin_source = format!("{import}interface Orders : Named, JpaRepository<Order, Long>\n");
     for (language_id, source, tree) in
