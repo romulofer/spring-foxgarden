@@ -379,14 +379,15 @@ fn spring_boot_4s_test_starters_bring_in_the_general_one() {
     let boot = pom(&format!(
         "{BOOT_4_PARENT}  <dependencies>\n    <dependency>\n      <groupId>{BOOT}</groupId>\n      <artifactId>spring-boot-starter-webmvc-test</artifactId>\n    </dependency>\n  </dependencies>\n"
     ));
-    assert!(fixes_for(&[("pom.xml", &boot)], TEST, source, "assertThat").1.is_empty());
+    let import_alone = |fixes: &[ProjectFix]| matches!(fixes, [ProjectFix { file: None, import: Some(_), .. }]);
+    assert!(import_alone(&fixes_for(&[("pom.xml", &boot)], TEST, source, "assertThat").1));
     let gradle = |starter: &str| {
         let script = format!(
             "plugins {{\n    id 'org.springframework.boot' version '4.2.0'\n    id 'io.spring.dependency-management' version '1.1.7'\n}}\ndependencies {{\n    testImplementation '{BOOT}:{starter}'\n}}\n"
         );
-        fixes_for(&[("build.gradle", &script)], TEST, source, "assertThat").1.len()
+        import_alone(&fixes_for(&[("build.gradle", &script)], TEST, source, "assertThat").1)
     };
-    assert_eq!((gradle("spring-boot-starter-webmvc-test"), gradle("spring-boot-starter-webmvc")), (0, 1));
+    assert_eq!((gradle("spring-boot-starter-webmvc-test"), gradle("spring-boot-starter-webmvc")), (true, false));
 }
 
 #[test]
@@ -394,7 +395,13 @@ fn a_test_library_declared_by_itself_is_not_missing() {
     let boot = pom(&format!(
         "{BOOT_4_PARENT}  <dependencies>\n    <dependency>\n      <groupId>org.mockito</groupId>\n      <artifactId>mockito-core</artifactId>\n    </dependency>\n  </dependencies>\n"
     ));
-    let source = "class T { void a() { mock(A.class); assertThat(1); } }";
-    let offered = |needle: &str| fixes_for(&[("pom.xml", &boot)], TEST, source, needle).1.len();
-    assert_eq!((offered("mock"), offered("assertThat")), (0, 1));
+    let source = "class T { @Mock A a; void a() { mock(A.class); assertThat(1); } }";
+    let offered = |source: &str, needle: &str| fixes_for(&[("pom.xml", &boot)], TEST, source, needle).1;
+    let fixes = offered(source, "mock(");
+    assert_eq!(fixes.len(), 1);
+    assert_eq!((fixes[0].file.as_deref(), fixes[0].import.as_deref()), (None, Some("org.mockito.Mockito.mock")));
+    assert_eq!(LocalizedText::pick(&fixes[0].title, "en-US"), Some("Import Mockito.mock"));
+    assert!(offered(source, "assertThat")[0].file.is_some());
+    assert!(offered(source, "@Mock").is_empty(), "the language server imports types itself");
+    assert!(offered(&format!("import static org.mockito.Mockito.mock;\n{source}"), "mock(").is_empty());
 }

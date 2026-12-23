@@ -260,8 +260,12 @@ const TYPES: &[&str] = &[
 /// `javax.*` before.
 const FIRST_JAKARTA_BOOT: u32 = 3;
 
+/// The id of a fix that adds no dependency.
+const IMPORT_ALONE: &str = "import";
+
 /// The fix for the unresolved name at `byte` in `file`, when it comes from a
-/// library the module does not declare.
+/// library the module does not declare, or is a static method that only
+/// lacks its import.
 pub fn fixes(language_id: &str, file: &Path, source: &str, byte: usize) -> Vec<ProjectFix> {
     if language_id != JAVA && language_id != KOTLIN {
         return Vec::new();
@@ -304,8 +308,8 @@ pub fn fixes(language_id: &str, file: &Path, source: &str, byte: usize) -> Vec<P
         .filter(|(package, _)| is_in_package(&path, package))
         .flat_map(|(_, artifacts)| *artifacts)
         .any(|artifact| build.declares(artifact) == Some(true));
-    if has_its_own {
-        return Vec::new();
+    if has_its_own || build.declares(library.artifact) == Some(true) {
+        return import.filter(|path| STATIC_METHODS.contains(&path.as_str())).map(import_alone).into_iter().collect();
     }
     let Some(artifact) = build.artifact_to_add(library) else {
         return Vec::new();
@@ -324,6 +328,22 @@ pub fn fixes(language_id: &str, file: &Path, source: &str, byte: usize) -> Vec<P
         file: Some(build_file),
         import,
     }]
+}
+
+/// The fix for a static method whose library is declared already. It names no
+/// file: the build file lacks nothing. Only for those, since the language
+/// server offers every other import itself.
+fn import_alone(path: String) -> ProjectFix {
+    let name = name_in_title(&path);
+    ProjectFix {
+        id: IMPORT_ALONE.to_string(),
+        title: vec![
+            LocalizedText::new("en-US", &format!("Import {name}")),
+            LocalizedText::new("pt-BR", &format!("Importar {name}")),
+        ],
+        file: None,
+        import: Some(path),
+    }
 }
 
 /// `text`, the current text of `fix.file`, with the dependency added. `None`
