@@ -1,6 +1,7 @@
 //! Adding the dependency an unresolved `import` comes from to the module's
 //! `pom.xml` or Gradle build file: `import lombok.Data;` in a project without
-//! Lombok.
+//! Lombok. Also for a well-known name used without any import (`@Data`
+//! alone), which the fix then imports too.
 //!
 //! Only libraries whose coordinates are certain are known here (`LIBRARIES`):
 //! Lombok, and the Spring Boot starters where Spring Boot manages the
@@ -15,7 +16,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 
 use crate::maven::parse_pom;
-use crate::{JAVA, KOTLIN, java_release};
+use crate::{JAVA, KOTLIN, annotations, java_release};
 
 const GRADLE_FILES: [&str; 2] = ["build.gradle", "build.gradle.kts"];
 
@@ -97,14 +98,118 @@ const fn starter(packages: &'static [&'static str], artifact: &'static str, usag
     }
 }
 
-/// The fix for the unresolved name at `byte` in `file`, when it is imported
-/// from a library the module does not declare.
+/// Annotations recognized without an import. A name several libraries share
+/// is left out (`@Value`, `@NonNull`, `@Id`, `@Table`): which one was meant is
+/// not known. Spring's own come from `annotations::candidates`.
+const ANNOTATIONS: &[&str] = &[
+    "lombok.AllArgsConstructor",
+    "lombok.Builder",
+    "lombok.Cleanup",
+    "lombok.Data",
+    "lombok.EqualsAndHashCode",
+    "lombok.Getter",
+    "lombok.NoArgsConstructor",
+    "lombok.RequiredArgsConstructor",
+    "lombok.Setter",
+    "lombok.Singular",
+    "lombok.SneakyThrows",
+    "lombok.Synchronized",
+    "lombok.ToString",
+    "lombok.With",
+    "lombok.experimental.Accessors",
+    "lombok.experimental.FieldDefaults",
+    "lombok.experimental.FieldNameConstants",
+    "lombok.experimental.SuperBuilder",
+    "lombok.experimental.UtilityClass",
+    "lombok.extern.apachecommons.CommonsLog",
+    "lombok.extern.jackson.Jacksonized",
+    "lombok.extern.java.Log",
+    "lombok.extern.log4j.Log4j2",
+    "lombok.extern.slf4j.Slf4j",
+    "jakarta.persistence.Embeddable",
+    "jakarta.persistence.Entity",
+    "jakarta.persistence.GeneratedValue",
+    "jakarta.persistence.JoinColumn",
+    "jakarta.persistence.JoinTable",
+    "jakarta.persistence.ManyToMany",
+    "jakarta.persistence.ManyToOne",
+    "jakarta.persistence.MappedSuperclass",
+    "jakarta.persistence.OneToMany",
+    "jakarta.persistence.OneToOne",
+    "jakarta.validation.Valid",
+    "jakarta.validation.constraints.DecimalMax",
+    "jakarta.validation.constraints.DecimalMin",
+    "jakarta.validation.constraints.Digits",
+    "jakarta.validation.constraints.Email",
+    "jakarta.validation.constraints.Future",
+    "jakarta.validation.constraints.FutureOrPresent",
+    "jakarta.validation.constraints.Max",
+    "jakarta.validation.constraints.Min",
+    "jakarta.validation.constraints.NotBlank",
+    "jakarta.validation.constraints.NotEmpty",
+    "jakarta.validation.constraints.NotNull",
+    "jakarta.validation.constraints.Past",
+    "jakarta.validation.constraints.PastOrPresent",
+    "jakarta.validation.constraints.Pattern",
+    "jakarta.validation.constraints.Positive",
+    "jakarta.validation.constraints.PositiveOrZero",
+    "jakarta.validation.constraints.Size",
+    "org.springframework.security.access.prepost.PostAuthorize",
+    "org.springframework.security.access.prepost.PreAuthorize",
+    "org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity",
+    "org.springframework.security.config.annotation.web.configuration.EnableWebSecurity",
+    "org.springframework.security.test.context.support.WithMockUser",
+    "org.junit.jupiter.api.AfterAll",
+    "org.junit.jupiter.api.AfterEach",
+    "org.junit.jupiter.api.BeforeAll",
+    "org.junit.jupiter.api.BeforeEach",
+    "org.junit.jupiter.api.Disabled",
+    "org.junit.jupiter.api.DisplayName",
+    "org.junit.jupiter.api.Nested",
+    "org.junit.jupiter.api.Test",
+    "org.junit.jupiter.api.extension.ExtendWith",
+    "org.junit.jupiter.params.ParameterizedTest",
+    "org.junit.jupiter.params.provider.CsvSource",
+    "org.junit.jupiter.params.provider.ValueSource",
+    "org.mockito.Captor",
+    "org.mockito.InjectMocks",
+    "org.mockito.Mock",
+    "org.mockito.Spy",
+    "org.springframework.boot.test.context.SpringBootTest",
+    "org.springframework.test.context.ActiveProfiles",
+    "org.springframework.test.context.TestPropertySource",
+];
+
+/// Other types recognized without an import.
+const TYPES: &[&str] = &[
+    "org.springframework.data.jpa.repository.JpaRepository",
+    "org.springframework.http.HttpStatus",
+    "org.springframework.http.ResponseEntity",
+    "org.springframework.security.config.annotation.web.builders.HttpSecurity",
+    "org.springframework.security.web.SecurityFilterChain",
+    "org.springframework.web.reactive.function.client.WebClient",
+];
+
+/// The first Spring Boot whose Jakarta EE packages are `jakarta.*`; they were
+/// `javax.*` before.
+const FIRST_JAKARTA_BOOT: u32 = 3;
+
+/// The fix for the unresolved name at `byte` in `file`, when it comes from a
+/// library the module does not declare.
 pub fn fixes(language_id: &str, file: &Path, source: &str, byte: usize) -> Vec<ProjectFix> {
     if language_id != JAVA && language_id != KOTLIN {
         return Vec::new();
     }
-    // Before any file is read: most errors are not about an import.
-    let Some(library) = imported_name_at(source, byte).and_then(library_providing) else {
+    // Before any file is read: most errors are not about a library's name.
+    let (path, import) = match imported_name_at(source, byte) {
+        Some(path) => (path.to_string(), None),
+        None => match well_known_name_at(language_id, source, byte) {
+            Some(path) if imports_all_of_its_package(source, &path) => (path, None),
+            Some(path) => (path.clone(), Some(path)),
+            None => return Vec::new(),
+        },
+    };
+    let Some(library) = library_providing(&path) else {
         return Vec::new();
     };
     // Kotlin code does not see what Lombok generates.
@@ -120,17 +225,29 @@ pub fn fixes(language_id: &str, file: &Path, source: &str, byte: usize) -> Vec<P
     let Ok(text) = std::fs::read_to_string(&build_file) else {
         return Vec::new();
     };
-    let Some(artifact) = Build::around(&build_file, &text).and_then(|build| build.artifact_to_add(library)) else {
+    let Some(build) = Build::around(&build_file, &text) else {
+        return Vec::new();
+    };
+    if import.as_deref().is_some_and(|path| path.starts_with("jakarta."))
+        && build.boot_major().is_none_or(|major| major < FIRST_JAKARTA_BOOT)
+    {
+        return Vec::new();
+    }
+    let Some(artifact) = build.artifact_to_add(library) else {
         return Vec::new();
     };
     let name = build_file.file_name().unwrap_or_default().to_string_lossy();
+    let (mut english, mut portuguese) =
+        (format!("Add {artifact} to {name}"), format!("Adicionar {artifact} ao {name}"));
+    if let Some(path) = &import {
+        english.push_str(&format!(" and import {}", simple_name(path)));
+        portuguese.push_str(&format!(" e importar {}", simple_name(path)));
+    }
     vec![ProjectFix {
         id: library.artifact.to_string(),
-        title: vec![
-            LocalizedText::new("en-US", &format!("Add {artifact} to {name}")),
-            LocalizedText::new("pt-BR", &format!("Adicionar {artifact} ao {name}")),
-        ],
+        title: vec![LocalizedText::new("en-US", &english), LocalizedText::new("pt-BR", &portuguese)],
         file: build_file,
+        import,
     }]
 }
 
@@ -155,17 +272,43 @@ fn imported_name_at(source: &str, byte: usize) -> Option<&str> {
     if let Some(path) = import_path(line) {
         return Some(path);
     }
-    // jdt.ls's range for an annotation starts at its `@`.
-    let rest = source[byte..].trim_start_matches('@');
+    let name = name_at(source, byte)?;
+    source.lines().filter_map(import_path).find(|path| simple_name(path) == name)
+}
+
+/// The name starting at `byte`, or right after an `@` there: jdt.ls's range
+/// for an annotation starts at its `@`.
+fn name_at(source: &str, byte: usize) -> Option<&str> {
+    let rest = source.get(byte..)?.trim_start_matches('@');
     let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(rest.len());
-    let name = &rest[..end];
-    if name.is_empty() {
-        return None;
+    (end > 0).then(|| &rest[..end])
+}
+
+/// The qualified name of the well-known annotation or type used at `byte`.
+fn well_known_name_at(language_id: &str, source: &str, byte: usize) -> Option<String> {
+    let name = name_at(source, byte)?;
+    let named = |paths: &[&str]| paths.iter().find(|path| simple_name(path) == name).map(|path| path.to_string());
+    let before = source.get(..byte)?;
+    // Kotlin's `@field:NotNull`.
+    let before = before.strip_suffix(':').map_or(before, |before| before.trim_end_matches(char::is_alphanumeric));
+    if source[byte..].starts_with('@') || before.ends_with('@') {
+        return named(ANNOTATIONS).or_else(|| {
+            let spring = annotations::candidates(language_id).into_iter().find(|candidate| candidate.name == name)?;
+            Some(spring.qualified_name)
+        });
     }
-    source
-        .lines()
-        .filter_map(import_path)
-        .find(|path| path.rsplit('.').next() == Some(name))
+    // Not a member, nor the end of a qualified name.
+    (!before.ends_with('.')).then(|| named(TYPES)).flatten()
+}
+
+fn simple_name(path: &str) -> &str {
+    path.rsplit('.').next().unwrap_or(path)
+}
+
+/// Whether `source` has the `import lombok.*` that covers `path`.
+fn imports_all_of_its_package(source: &str, path: &str) -> bool {
+    let package = path.strip_suffix(simple_name(path)).unwrap_or(path);
+    source.lines().filter_map(import_path).any(|import| import.strip_suffix('*') == Some(package))
 }
 
 fn import_path(line: &str) -> Option<&str> {

@@ -226,6 +226,92 @@ fn another_extensions_fix_is_not_answered() {
         id: "something-else".to_string(),
         title: Vec::new(),
         file: PathBuf::from("/p/pom.xml"),
+        import: None,
     };
     assert_eq!(apply(&fix, &pom("")), None);
+}
+
+#[test]
+fn a_well_known_annotation_used_without_an_import_is_imported_too() {
+    let source = "package com.example;\n\n@Data\npublic class Task {}\n";
+    for needle in ["@Data", "Data"] {
+        let (_dir, fixes) = fixes_for(&[("pom.xml", &pom(""))], MAIN, source, needle);
+        assert_eq!(fixes.len(), 1, "{needle}");
+        assert_eq!(fixes[0].import.as_deref(), Some("lombok.Data"));
+        assert_eq!(LocalizedText::pick(&fixes[0].title, "en-US"), Some("Add lombok to pom.xml and import Data"));
+    }
+    let text = fixed(&[("pom.xml", &pom(""))], MAIN, source, "Data");
+    assert!(text.contains("<artifactId>lombok</artifactId>"), "{text}");
+
+    let imported = fixes_for(&[("pom.xml", &pom(""))], MAIN, LOMBOK_SOURCE, "@Data").1;
+    assert_eq!(imported[0].import, None);
+    let wildcard = "import lombok.*;\n@Data\nclass Task {}\n";
+    assert_eq!(fixes_for(&[("pom.xml", &pom(""))], MAIN, wildcard, "@Data").1[0].import, None);
+    let log = "import lombok.*;\n@Slf4j\nclass Task {}\n";
+    let fixes = fixes_for(&[("pom.xml", &pom(""))], MAIN, log, "@Slf4j").1;
+    assert_eq!(fixes[0].import.as_deref(), Some("lombok.extern.slf4j.Slf4j"));
+}
+
+#[test]
+fn a_name_that_only_reads_like_a_well_known_one_offers_nothing() {
+    let boot = pom(BOOT_4_PARENT);
+    let files = [("pom.xml", boot.as_str())];
+    for (source, needle) in [
+        ("class A { Data data; }", "Data"),
+        ("class A { @ResponseEntity int a; }", "ResponseEntity"),
+        ("class A { Object o = b.ResponseEntity; }", "ResponseEntity"),
+        ("import com.acme.Data;\n@Data class A {}", "@Data"),
+        ("@Value(\"${a}\") class A {}", "@Value"),
+        ("@Test class A {}", "@Test"),
+    ] {
+        assert!(fixes_for(&files, MAIN, source, needle).1.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn names_of_spring_libraries_are_known_without_an_import() {
+    let boot = pom(BOOT_4_PARENT);
+    let files = [("pom.xml", boot.as_str())];
+    let import = |path: &str, source: &str, needle: &str| {
+        let fix = fixes_for(&files, path, source, needle).1.pop()?;
+        Some((fix.id, fix.import?))
+    };
+    let expected = |id: &str, name: &str| Some((id.to_string(), name.to_string()));
+    assert_eq!(
+        import(MAIN, "@RestController class A {}", "@"),
+        expected("spring-boot-starter-web", "org.springframework.web.bind.annotation.RestController")
+    );
+    assert_eq!(
+        import(MAIN, "interface A extends JpaRepository<B, Long> {}", "Jpa"),
+        expected("spring-boot-starter-data-jpa", "org.springframework.data.jpa.repository.JpaRepository")
+    );
+    assert_eq!(import(TEST, "class A { @Test void a() {} }", "@"), expected("spring-boot-starter-test", "org.junit.jupiter.api.Test"));
+    assert_eq!(
+        import("src/main/kotlin/A.kt", "class A(@field:NotBlank val a: String)", "NotBlank"),
+        expected("spring-boot-starter-validation", "jakarta.validation.constraints.NotBlank")
+    );
+    assert_eq!(import("src/main/kotlin/A.kt", "@Data class A", "Data"), None);
+}
+
+#[test]
+fn a_jakarta_name_is_imported_only_where_spring_boot_uses_that_package() {
+    let source = "@Entity class A {}";
+    let boot_4 = pom(BOOT_4_PARENT);
+    assert_eq!(fixes_for(&[("pom.xml", &boot_4)], MAIN, source, "@").1.len(), 1);
+    for version in ["2.7.18", "${boot.version}"] {
+        let other = boot_4.replace("4.2.0", version);
+        assert!(fixes_for(&[("pom.xml", &other)], MAIN, source, "@").1.is_empty(), "{version}");
+    }
+}
+
+#[test]
+fn every_well_known_name_belongs_to_a_known_library_and_is_listed_once() {
+    let mut names: Vec<&str> = ANNOTATIONS.iter().chain(TYPES).map(|path| simple_name(path)).collect();
+    for path in ANNOTATIONS.iter().chain(TYPES) {
+        assert!(library_providing(path).is_some(), "{path}");
+    }
+    let listed = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), listed);
 }
