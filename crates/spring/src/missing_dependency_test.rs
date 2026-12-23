@@ -263,6 +263,7 @@ fn a_name_that_only_reads_like_a_well_known_one_offers_nothing() {
         ("import com.acme.Data;\n@Data class A {}", "@Data"),
         ("@Value(\"${a}\") class A {}", "@Value"),
         ("@Test class A {}", "@Test"),
+        ("class A { void a() { assertThat(1); } }", "assertThat"),
     ] {
         assert!(fixes_for(&files, MAIN, source, needle).1.is_empty(), "{source}");
     }
@@ -306,12 +307,84 @@ fn a_jakarta_name_is_imported_only_where_spring_boot_uses_that_package() {
 
 #[test]
 fn every_well_known_name_belongs_to_a_known_library_and_is_listed_once() {
-    let mut names: Vec<&str> = ANNOTATIONS.iter().chain(TYPES).map(|path| simple_name(path)).collect();
-    for path in ANNOTATIONS.iter().chain(TYPES) {
+    let all = || [ANNOTATIONS, SHARED_ANNOTATIONS, STATIC_METHODS, TYPES].into_iter().flatten();
+    let mut names: Vec<&str> = all().map(|path| simple_name(path)).collect();
+    for path in all() {
         assert!(library_providing(path).is_some(), "{path}");
     }
     let listed = names.len();
     names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), listed);
+}
+
+#[test]
+fn a_name_several_libraries_share_is_named_in_full() {
+    let boot = pom(BOOT_4_PARENT);
+    let fix = |source: &str, needle: &str| {
+        let fix = fixes_for(&[("pom.xml", &boot)], MAIN, source, needle).1.pop()?;
+        Some(LocalizedText::pick(&fix.title, "en-US").unwrap().to_string())
+    };
+    assert_eq!(
+        fix("class A { @Id Long id; }", "@Id").as_deref(),
+        Some("Add spring-boot-starter-data-jpa to pom.xml and import jakarta.persistence.Id")
+    );
+    assert_eq!(fix("@NonNull class A {}", "NonNull").as_deref(), Some("Add lombok to pom.xml and import lombok.NonNull"));
+}
+
+#[test]
+fn a_value_annotation_is_lomboks_only_when_it_gives_no_value() {
+    let boot = pom(BOOT_4_PARENT);
+    let offered = |source: &str| fixes_for(&[("pom.xml", &boot)], MAIN, source, "@Value").1.len() == 1;
+    assert!(offered("@Value\npublic class A {}"));
+    assert!(offered("@Value(staticConstructor = \"of\") class A {}"));
+    assert!(!offered("class A { @Value(\"${port}\") int port; }"));
+    assert!(!offered("class A { @Value(value = \"${port}\") int port; }"));
+}
+
+#[test]
+fn a_static_method_of_a_test_library_is_imported_with_it() {
+    let boot = pom(BOOT_4_PARENT);
+    let files = [("pom.xml", boot.as_str())];
+    let test = |body: &str| format!("class T {{ void a() {{ {body} }} }}");
+    let (_dir, fixes) = fixes_for(&files, TEST, &test("assertThat(1).isOne();"), "assertThat");
+    assert_eq!(fixes[0].import.as_deref(), Some("org.assertj.core.api.Assertions.assertThat"));
+    assert_eq!(
+        LocalizedText::pick(&fixes[0].title, "en-US"),
+        Some("Add spring-boot-starter-test to pom.xml and import Assertions.assertThat")
+    );
+    let wildcard = format!("import static org.mockito.Mockito.*;\n{}", test("verify(a);"));
+    assert_eq!(fixes_for(&files, TEST, &wildcard, "verify").1[0].import, None);
+
+    for (body, needle) in [("b.verify(a);", "verify"), ("b\n.verify(a);", "verify"), ("int c = verify;", "verify")] {
+        assert!(fixes_for(&files, TEST, &test(body), needle).1.is_empty(), "{body}");
+    }
+    let kotlin = "fun a() { val b: Int = when (c) { else -> \"\" } }";
+    assert!(fixes_for(&files, "src/test/kotlin/A.kt", kotlin, "when").1.is_empty());
+}
+
+#[test]
+fn spring_boot_4s_test_starters_bring_in_the_general_one() {
+    let source = "class T { void a() { assertThat(1); } }";
+    let boot = pom(&format!(
+        "{BOOT_4_PARENT}  <dependencies>\n    <dependency>\n      <groupId>{BOOT}</groupId>\n      <artifactId>spring-boot-starter-webmvc-test</artifactId>\n    </dependency>\n  </dependencies>\n"
+    ));
+    assert!(fixes_for(&[("pom.xml", &boot)], TEST, source, "assertThat").1.is_empty());
+    let gradle = |starter: &str| {
+        let script = format!(
+            "plugins {{\n    id 'org.springframework.boot' version '4.2.0'\n    id 'io.spring.dependency-management' version '1.1.7'\n}}\ndependencies {{\n    testImplementation '{BOOT}:{starter}'\n}}\n"
+        );
+        fixes_for(&[("build.gradle", &script)], TEST, source, "assertThat").1.len()
+    };
+    assert_eq!((gradle("spring-boot-starter-webmvc-test"), gradle("spring-boot-starter-webmvc")), (0, 1));
+}
+
+#[test]
+fn a_test_library_declared_by_itself_is_not_missing() {
+    let boot = pom(&format!(
+        "{BOOT_4_PARENT}  <dependencies>\n    <dependency>\n      <groupId>org.mockito</groupId>\n      <artifactId>mockito-core</artifactId>\n    </dependency>\n  </dependencies>\n"
+    ));
+    let source = "class T { void a() { mock(A.class); assertThat(1); } }";
+    let offered = |needle: &str| fixes_for(&[("pom.xml", &boot)], TEST, source, needle).1.len();
+    assert_eq!((offered("mock"), offered("assertThat")), (0, 1));
 }

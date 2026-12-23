@@ -66,10 +66,12 @@ fn import_insertion_finds_the_alphabetically_correct_before_slot() {
     let existing = vec![
         ExistingImport {
             path: "java.util.List".to_string(),
+            is_static: false,
             byte_range: 0..10,
         },
         ExistingImport {
             path: "java.util.Set".to_string(),
+            is_static: false,
             byte_range: 20..30,
         },
     ];
@@ -84,10 +86,12 @@ fn import_insertion_falls_back_to_after_the_last_import_when_new_path_sorts_last
     let existing = vec![
         ExistingImport {
             path: "java.util.List".to_string(),
+            is_static: false,
             byte_range: 0..10,
         },
         ExistingImport {
             path: "java.util.Map".to_string(),
+            is_static: false,
             byte_range: 20..30,
         },
     ];
@@ -101,6 +105,7 @@ fn import_insertion_falls_back_to_after_the_last_import_when_new_path_sorts_last
 fn import_insertion_reports_already_imported_for_an_exact_match() {
     let existing = vec![ExistingImport {
         path: "org.springframework.stereotype.Component".to_string(),
+        is_static: false,
         byte_range: 0..10,
     }];
     assert_eq!(
@@ -202,4 +207,36 @@ fn kotlin_import_has_no_semicolon() {
     let tree = parsed(KOTLIN, source);
     let (_byte, insertion) = edit(&tree, source, KOTLIN, "org.springframework.stereotype.Component");
     assert_eq!(insertion, "\n\nimport org.springframework.stereotype.Component");
+}
+
+/// `source` with `qualified_name` imported.
+fn imported(source: &str, language_id: &str, qualified_name: &str) -> String {
+    let (byte, text) = edit(&parsed(language_id, source), source, language_id, qualified_name);
+    let mut out = source.to_string();
+    out.insert_str(byte, &text);
+    out
+}
+
+#[test]
+fn a_classs_method_is_imported_static_in_java_alone() {
+    let name = "org.assertj.core.api.Assertions.assertThat";
+    assert_eq!(imported("package a;\n\nclass T {}\n", JAVA, name), format!("package a;\n\nimport static {name};\n\nclass T {{}}\n"));
+    assert_eq!(imported("package a\n\nclass T\n", KOTLIN, name), format!("package a\n\nimport {name}\n\nclass T\n"));
+    let source = format!("import static {name};\n\nclass T {{}}\n");
+    assert!(import_edit(&parsed(JAVA, &source), &source, JAVA, name).is_none());
+}
+
+#[test]
+fn static_imports_and_the_others_keep_to_their_own_blocks() {
+    let types = "import b.B;\nimport z.Z;\n";
+    let statics = "import static m.M.a;\nimport static m.M.z;\n";
+    let class = "\nclass T {}\n";
+    let method = "m.M.m";
+    assert_eq!(imported(&format!("{types}{class}"), JAVA, method), format!("{types}\nimport static m.M.m;\n{class}"));
+    let sorted = "import static m.M.a;\nimport static m.M.m;\nimport static m.M.z;\n";
+    assert_eq!(imported(&format!("{types}\n{statics}{class}"), JAVA, method), format!("{types}\n{sorted}{class}"));
+    // Not before the static import that sorts after it.
+    let with_a = "import a.A;\nimport b.B;\nimport z.Z;\n";
+    assert_eq!(imported(&format!("{statics}\n{types}{class}"), JAVA, "a.A"), format!("{statics}\n{with_a}{class}"));
+    assert_eq!(imported(&format!("{statics}{class}"), JAVA, "a.A"), format!("{statics}\nimport a.A;\n{class}"));
 }

@@ -33,6 +33,8 @@ struct ExistingImport {
     /// (`import x.Y as Z`) is kept as-is, `"x.Y as Z"` — rare enough for
     /// Spring annotations that it is not special-cased.
     path: String,
+    /// Java's `import static`.
+    is_static: bool,
     /// The whole statement's byte range (including Java's trailing `;`, not
     /// including a trailing newline).
     byte_range: Range<usize>,
@@ -49,9 +51,14 @@ fn existing_imports(tree: &Tree, source: &str, language_id: &str) -> Vec<Existin
     tree.root_node()
         .children(&mut cursor)
         .filter(|child| child.kind() == kind)
-        .map(|child| ExistingImport {
-            path: import_path_text(&source[child.start_byte()..child.end_byte()]).to_string(),
-            byte_range: child.byte_range(),
+        .map(|child| {
+            let text = &source[child.byte_range()];
+            let after_import = strip_keyword(text, "import");
+            ExistingImport {
+                path: import_path_text(text).to_string(),
+                is_static: strip_keyword(after_import, "static") != after_import,
+                byte_range: child.byte_range(),
+            }
         })
         .collect()
 }
@@ -113,22 +120,37 @@ fn import_insertion(existing: &[ExistingImport], path: &str) -> ImportInsertion 
     }
 }
 
+/// Whether `qualified_name` is a class's method (`Assertions.assertThat`), by
+/// the usual capitals: a class has one, a method and a package have none.
+fn names_a_method(qualified_name: &str) -> bool {
+    let mut parts = qualified_name.rsplit('.');
+    let mut starts_with = |is: fn(char) -> bool| parts.next().is_some_and(|part| part.starts_with(is));
+    starts_with(char::is_lowercase) && starts_with(char::is_uppercase)
+}
+
 /// The edit that imports `qualified_name` into `source`, or `None` when it
-/// already is, or `language_id` is not a JVM language.
+/// already is, or `language_id` is not a JVM language. A class's method gets
+/// Java's `import static`. Static imports and the others are kept in blocks of
+/// their own, each in order.
 pub fn import_edit(tree: &Tree, source: &str, language_id: &str, qualified_name: &str) -> Option<ImportEdit> {
     import_kind(language_id)?;
-    let existing = existing_imports(tree, source, language_id);
+    let is_static = language_id == JAVA && names_a_method(qualified_name);
+    let (alike, others): (Vec<_>, Vec<_>) =
+        existing_imports(tree, source, language_id).into_iter().partition(|import| import.is_static == is_static);
 
     let statement = match language_id {
+        JAVA if is_static => format!("import static {qualified_name};"),
         JAVA => format!("import {qualified_name};"),
         _ => format!("import {qualified_name}"),
     };
 
-    let (byte, text) = match import_insertion(&existing, qualified_name) {
-        ImportInsertion::AlreadyImported => return None,
-        ImportInsertion::Before(byte) => (byte, format!("{statement}\n")),
-        ImportInsertion::AfterLast(byte) if !existing.is_empty() => (byte, format!("\n{statement}")),
-        ImportInsertion::AfterLast(_) => first_import_insertion_point(tree, &statement),
+    let (byte, text) = match (import_insertion(&alike, qualified_name), others.last()) {
+        (ImportInsertion::AlreadyImported, _) => return None,
+        (ImportInsertion::Before(byte), _) => (byte, format!("{statement}\n")),
+        (ImportInsertion::AfterLast(byte), _) if !alike.is_empty() => (byte, format!("\n{statement}")),
+        // The first of its block.
+        (ImportInsertion::AfterLast(_), Some(last)) => (last.byte_range.end, format!("\n\n{statement}")),
+        (ImportInsertion::AfterLast(_), None) => first_import_insertion_point(tree, &statement),
     };
     Some(ImportEdit { byte, text })
 }

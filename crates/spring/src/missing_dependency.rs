@@ -1,7 +1,7 @@
 //! Adding the dependency an unresolved `import` comes from to the module's
 //! `pom.xml` or Gradle build file: `import lombok.Data;` in a project without
 //! Lombok. Also for a well-known name used without any import (`@Data`
-//! alone), which the fix then imports too.
+//! alone, a test's `assertThat(...)`), which the fix then imports too.
 //!
 //! Only libraries whose coordinates are certain are known here (`LIBRARIES`):
 //! Lombok, and the Spring Boot starters where Spring Boot manages the
@@ -53,6 +53,8 @@ const BOOT: &str = "org.springframework.boot";
 /// `spring-boot-starter-web`'s name from Spring Boot 4 on.
 const WEB_STARTER_BOOT_4: &str = "spring-boot-starter-webmvc";
 
+const TEST_STARTER: &str = "spring-boot-starter-test";
+
 const LIBRARIES: &[Library] = &[
     Library {
         packages: &["lombok"],
@@ -76,7 +78,7 @@ const LIBRARIES: &[Library] = &[
             "org.springframework.test",
             "org.springframework.boot.test",
         ],
-        "spring-boot-starter-test",
+        TEST_STARTER,
         Usage::Test,
     ),
     Library {
@@ -86,6 +88,16 @@ const LIBRARIES: &[Library] = &[
         usage: Usage::Test,
         version: None,
     },
+];
+
+/// The artifacts the test starter's packages come from, for a module that
+/// declares one by itself. The language server does not tell: jdt.ls has no
+/// quick fix for a static method's import.
+const TEST_LIBRARIES: &[(&str, &[&str])] = &[
+    ("org.junit.jupiter", &["junit-jupiter", "junit-jupiter-api"]),
+    ("org.assertj", &["assertj-core"]),
+    ("org.hamcrest", &["hamcrest", "hamcrest-library"]),
+    ("org.mockito", &["mockito-core", "mockito-junit-jupiter"]),
 ];
 
 const fn starter(packages: &'static [&'static str], artifact: &'static str, usage: Usage) -> Library {
@@ -98,9 +110,8 @@ const fn starter(packages: &'static [&'static str], artifact: &'static str, usag
     }
 }
 
-/// Annotations recognized without an import. A name several libraries share
-/// is left out (`@Value`, `@NonNull`, `@Id`, `@Table`): which one was meant is
-/// not known. Spring's own come from `annotations::candidates`.
+/// Annotations recognized without an import. Spring's own come from
+/// `annotations::candidates`.
 const ANNOTATIONS: &[&str] = &[
     "lombok.AllArgsConstructor",
     "lombok.Builder",
@@ -180,6 +191,61 @@ const ANNOTATIONS: &[&str] = &[
     "org.springframework.test.context.TestPropertySource",
 ];
 
+/// Annotations other libraries have one of the same name of (Spring's
+/// `@Value`, Spring Data's `@Id`): the likeliest one, named in full in the
+/// fix's title. The editor lists an import the server knows of before it.
+const SHARED_ANNOTATIONS: &[&str] = &[
+    LOMBOK_VALUE,
+    "lombok.NonNull",
+    "jakarta.persistence.Column",
+    "jakarta.persistence.Id",
+    "jakarta.persistence.Table",
+    "jakarta.persistence.Version",
+    "org.springframework.data.jpa.repository.Query",
+];
+
+const LOMBOK_VALUE: &str = "lombok.Value";
+
+/// Static methods recognized without an import, in Java: Kotlin has its own
+/// `when`, `assertEquals` and Mockito functions. JUnit's and AssertJ's `fail`
+/// is left out, and so are MockMvc's (`get`, `status`), whose names say too
+/// little.
+const STATIC_METHODS: &[&str] = &[
+    "org.assertj.core.api.Assertions.assertThat",
+    "org.assertj.core.api.Assertions.assertThatCode",
+    "org.assertj.core.api.Assertions.assertThatExceptionOfType",
+    "org.assertj.core.api.Assertions.assertThatNoException",
+    "org.assertj.core.api.Assertions.assertThatThrownBy",
+    "org.junit.jupiter.api.Assertions.assertAll",
+    "org.junit.jupiter.api.Assertions.assertArrayEquals",
+    "org.junit.jupiter.api.Assertions.assertDoesNotThrow",
+    "org.junit.jupiter.api.Assertions.assertEquals",
+    "org.junit.jupiter.api.Assertions.assertFalse",
+    "org.junit.jupiter.api.Assertions.assertInstanceOf",
+    "org.junit.jupiter.api.Assertions.assertIterableEquals",
+    "org.junit.jupiter.api.Assertions.assertNotEquals",
+    "org.junit.jupiter.api.Assertions.assertNotNull",
+    "org.junit.jupiter.api.Assertions.assertNotSame",
+    "org.junit.jupiter.api.Assertions.assertNull",
+    "org.junit.jupiter.api.Assertions.assertSame",
+    "org.junit.jupiter.api.Assertions.assertThrows",
+    "org.junit.jupiter.api.Assertions.assertTimeout",
+    "org.junit.jupiter.api.Assertions.assertTrue",
+    "org.mockito.BDDMockito.given",
+    "org.mockito.Mockito.doAnswer",
+    "org.mockito.Mockito.doNothing",
+    "org.mockito.Mockito.doReturn",
+    "org.mockito.Mockito.doThrow",
+    "org.mockito.Mockito.mock",
+    "org.mockito.Mockito.never",
+    "org.mockito.Mockito.spy",
+    "org.mockito.Mockito.times",
+    "org.mockito.Mockito.verify",
+    "org.mockito.Mockito.verifyNoInteractions",
+    "org.mockito.Mockito.verifyNoMoreInteractions",
+    "org.mockito.Mockito.when",
+];
+
 /// Other types recognized without an import.
 const TYPES: &[&str] = &[
     "org.springframework.data.jpa.repository.JpaRepository",
@@ -233,6 +299,14 @@ pub fn fixes(language_id: &str, file: &Path, source: &str, byte: usize) -> Vec<P
     {
         return Vec::new();
     }
+    let has_its_own = TEST_LIBRARIES
+        .iter()
+        .filter(|(package, _)| is_in_package(&path, package))
+        .flat_map(|(_, artifacts)| *artifacts)
+        .any(|artifact| build.declares(artifact) == Some(true));
+    if has_its_own {
+        return Vec::new();
+    }
     let Some(artifact) = build.artifact_to_add(library) else {
         return Vec::new();
     };
@@ -240,8 +314,9 @@ pub fn fixes(language_id: &str, file: &Path, source: &str, byte: usize) -> Vec<P
     let (mut english, mut portuguese) =
         (format!("Add {artifact} to {name}"), format!("Adicionar {artifact} ao {name}"));
     if let Some(path) = &import {
-        english.push_str(&format!(" and import {}", simple_name(path)));
-        portuguese.push_str(&format!(" e importar {}", simple_name(path)));
+        let name = name_in_title(path);
+        english.push_str(&format!(" and import {name}"));
+        portuguese.push_str(&format!(" e importar {name}"));
     }
     vec![ProjectFix {
         id: library.artifact.to_string(),
@@ -284,7 +359,8 @@ fn name_at(source: &str, byte: usize) -> Option<&str> {
     (end > 0).then(|| &rest[..end])
 }
 
-/// The qualified name of the well-known annotation or type used at `byte`.
+/// The qualified name of the well-known annotation, type or static method
+/// used at `byte`.
 fn well_known_name_at(language_id: &str, source: &str, byte: usize) -> Option<String> {
     let name = name_at(source, byte)?;
     let named = |paths: &[&str]| paths.iter().find(|path| simple_name(path) == name).map(|path| path.to_string());
@@ -292,13 +368,39 @@ fn well_known_name_at(language_id: &str, source: &str, byte: usize) -> Option<St
     // Kotlin's `@field:NotNull`.
     let before = before.strip_suffix(':').map_or(before, |before| before.trim_end_matches(char::is_alphanumeric));
     if source[byte..].starts_with('@') || before.ends_with('@') {
-        return named(ANNOTATIONS).or_else(|| {
+        let shared = || named(SHARED_ANNOTATIONS).filter(|path| path != LOMBOK_VALUE || is_lombok_value(source, byte));
+        return named(ANNOTATIONS).or_else(shared).or_else(|| {
             let spring = annotations::candidates(language_id).into_iter().find(|candidate| candidate.name == name)?;
             Some(spring.qualified_name)
         });
     }
     // Not a member, nor the end of a qualified name.
-    (!before.ends_with('.')).then(|| named(TYPES)).flatten()
+    if before.trim_end().ends_with('.') {
+        return None;
+    }
+    let is_call = || source[byte + name.len()..].trim_start().starts_with('(');
+    named(TYPES).or_else(|| named(STATIC_METHODS).filter(|_| language_id == JAVA && is_call()))
+}
+
+/// Whether the `@Value` at `byte` is written like Lombok's, which marks a
+/// class; Spring's always says which value (`@Value("${port}")`).
+fn is_lombok_value(source: &str, byte: usize) -> bool {
+    let after = source[byte..].trim_start_matches('@').trim_start_matches("Value").trim_start();
+    after.strip_prefix('(').is_none_or(|arguments| arguments.trim_start().starts_with("staticConstructor"))
+}
+
+/// How the fix's title names what it imports: in full where the simple name
+/// does not say which one, and a static method with its class.
+fn name_in_title(path: &str) -> &str {
+    if SHARED_ANNOTATIONS.contains(&path) {
+        return path;
+    }
+    if STATIC_METHODS.contains(&path)
+        && let Some((class, _)) = path.rsplit_once('.')
+    {
+        return &path[class.len() - simple_name(class).len()..];
+    }
+    simple_name(path)
 }
 
 fn simple_name(path: &str) -> &str {
@@ -318,13 +420,17 @@ fn import_path(line: &str) -> Option<&str> {
     Some(path[..end].trim_end())
 }
 
+/// Whether `path` is in `package` or a subpackage of it.
+fn is_in_package(path: &str, package: &str) -> bool {
+    path.strip_prefix(package).is_some_and(|rest| rest.starts_with('.'))
+}
+
 /// The library with the longest package `path` is in.
 fn library_providing(path: &str) -> Option<&'static Library> {
-    let provides = |package: &str| path.strip_prefix(package).is_some_and(|rest| rest.starts_with('.'));
     LIBRARIES
         .iter()
         .filter_map(|library| {
-            let longest = library.packages.iter().filter(|package| provides(package)).map(|package| package.len()).max()?;
+            let longest = library.packages.iter().filter(|package| is_in_package(path, package)).map(|package| package.len()).max()?;
             Some((longest, library))
         })
         .max_by_key(|(length, _)| *length)
@@ -402,10 +508,17 @@ impl Build {
     fn declares(&self, artifact: &str) -> Option<bool> {
         for text in &self.texts {
             let declared = match self.tool {
-                Tool::Maven => parse_pom(text).ok()?.dependencies.iter().any(|d| d.artifact_id == artifact),
+                Tool::Maven => {
+                    let dependencies = parse_pom(text).ok()?.dependencies;
+                    dependencies.iter().any(|d| d.artifact_id == artifact || brings_in(&d.artifact_id, artifact))
+                }
                 // Also a version catalog's `libs.lombok` and Lombok's own
                 // Gradle plugin.
-                Tool::Gradle => mentions(&without_comments(text), artifact),
+                Tool::Gradle => {
+                    let code = without_comments(text);
+                    let mut words = code.split(|c: char| !c.is_alphanumeric() && c != '-');
+                    mentions(&code, artifact) || words.any(|word| brings_in(word, artifact))
+                }
             };
             if declared {
                 return Some(true);
@@ -462,6 +575,12 @@ impl Build {
         };
         own.or_else(|| self.dirs.iter().find_map(|dir| java_release::detect(dir)).map(|release| release.major))
     }
+}
+
+/// Whether `declared` is one of Spring Boot 4's test starters
+/// (`spring-boot-starter-webmvc-test`), which all depend on the general one.
+fn brings_in(declared: &str, artifact: &str) -> bool {
+    artifact == TEST_STARTER && declared.starts_with("spring-boot-starter-") && declared.ends_with("-test")
 }
 
 /// Whether `text` names `artifact` as a whole: `spring-boot-starter-web` is
