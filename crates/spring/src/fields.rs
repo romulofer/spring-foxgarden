@@ -1,6 +1,7 @@
 use fg_extension::{Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
+use crate::lombok_members::FieldDefaults;
 use crate::methods::formal_parameter;
 use crate::type_names::JAVA_TYPES;
 
@@ -36,17 +37,19 @@ pub struct ClassFields {
 /// `FieldInfo` per variable. `private` fields are skipped unless
 /// `include_private`: accessors and `this.`/`super.` see them, a value of
 /// another type does not. An interface body's `constant_declaration`s count
-/// as fields too.
+/// as fields too. Lombok's `@Value` makes fields `private` and `final`.
 pub(crate) fn fields_in_class_body(body: Node, source: &str, include_static: bool, include_private: bool) -> Vec<FieldInfo> {
+    let defaults = FieldDefaults::of(body, source);
     let mut fields = Vec::new();
     for field_decl in body_members(body) {
         if has_modifier(field_decl, "static") && !include_static {
             continue;
         }
-        if has_modifier(field_decl, "private") && !include_private {
+        if defaults.is_private(field_decl, source) && !include_private {
             continue;
         }
-        fields.extend(fields_of_declaration(field_decl, source));
+        let is_final = defaults.is_final(field_decl, source);
+        fields.extend(fields_of_declaration(field_decl, source).into_iter().map(|field| FieldInfo { is_final, ..field }));
     }
     fields
 }
@@ -63,13 +66,20 @@ pub(crate) fn fields_of_declaration(declaration: Node, source: &str) -> Vec<Fiel
     let mut cursor = declaration.walk();
     declaration
         .children_by_field_name("declarator", &mut cursor)
-        .filter_map(|declarator| declarator.child_by_field_name("name"))
-        .map(|name| FieldInfo {
-            name: source[name.byte_range()].to_string(),
-            java_type: source[type_node.byte_range()].to_string(),
-            is_final: has_modifier(declaration, "final"),
+        .filter_map(|declarator| {
+            Some(FieldInfo {
+                name: source[declarator.child_by_field_name("name")?.byte_range()].to_string(),
+                java_type: declared_type(type_node, declarator, source),
+                is_final: has_modifier(declaration, "final"),
+            })
         })
         .collect()
+}
+
+/// The type `declarator` gives its variable: `int[]` in `int a[]`.
+pub(crate) fn declared_type(type_node: Node, declarator: Node, source: &str) -> String {
+    let dimensions = declarator.child_by_field_name("dimensions").map(|dimensions| &source[dimensions.byte_range()]);
+    source[type_node.byte_range()].to_string() + dimensions.unwrap_or_default()
 }
 
 /// Whether `declaration`'s own `modifiers` child carries the `keyword`

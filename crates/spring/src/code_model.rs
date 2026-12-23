@@ -34,6 +34,7 @@ use crate::library_types::{
     call, is_holder, is_its_receiver, is_made_of_what_is_returned, is_what_is_returned, member_of_holder,
     name_and_arguments, without_wildcard,
 };
+use crate::lombok_members::generated_type;
 use crate::receiver_chain::{Link, chain_before, is_after_new};
 use crate::static_members::{nested_types, static_members};
 use crate::type_names::{JAVA_TYPES, KOTLIN_TYPES, TypeKinds, starts_with_a_capital, type_path};
@@ -177,7 +178,7 @@ pub fn member_type(language_id: &str, tree: &Tree, source: &str, type_name: &str
     let nested = format!("{type_name}.{}", step.name);
     // Kotlin calls a type to create one.
     let view = if step.arguments.is_some() { MemberView::Outside } else { MemberView::Static };
-    if model.types.find(tree, source, &nested).is_some() {
+    if model.declared(&nested).is_some() {
         return Some(model.receiver(nested, view));
     }
     let component = step.name.strip_prefix("component").and_then(|number| number.parse::<usize>().ok()?.checked_sub(1));
@@ -511,7 +512,7 @@ impl<'a> Model<'a> {
         if let Some((name, arguments)) = name_and_arguments(written) {
             let name = type_path(name);
             let is_declared_here = self.types.find(self.tree, self.source, &name).is_some();
-            if !is_declared_here && is_holder(&name, &imported_paths(self.tree, self.source, self.language_id)) {
+            if !is_declared_here && is_holder(&name, &imported_paths(self.tree.root_node(), self.source, self.language_id)) {
                 let arguments: Vec<String> = arguments.iter().map(|written| self.type_named(type_name, written)).collect();
                 return format!("{name}<{}>", arguments.join(", "));
             }
@@ -525,12 +526,21 @@ impl<'a> Model<'a> {
         let mut outer = Some(type_name);
         while let Some(path) = outer {
             let nested = format!("{path}.{written}");
-            if self.types.find(self.tree, self.source, &nested).is_some() {
+            if self.declared(&nested).is_some() {
                 return nested;
             }
             outer = path.rsplit_once('.').map(|(outer, _)| outer);
         }
         written.to_string()
+    }
+
+    /// The whole name of `type_name` when this source has it, be it a builder
+    /// that Lombok adds.
+    fn declared(&self, type_name: &str) -> Option<String> {
+        if let Some(node) = self.types.find(self.tree, self.source, type_name) {
+            return self.types.name_of(node, self.source);
+        }
+        (self.language_id == JAVA).then(|| generated_type(self.tree, self.source, type_name))?
     }
 
     fn receiver(&self, type_name: String, view: MemberView) -> ReceiverType {
@@ -539,10 +549,9 @@ impl<'a> Model<'a> {
             let source_name = name.to_string();
             return ReceiverType { type_name, source_name, view, in_this_file: true, steps: Vec::new() };
         }
-        let found = self.types.find(self.tree, self.source, &type_name);
-        let in_this_file = found.is_some();
-        let whole_name = found.and_then(|node| self.types.name_of(node, self.source));
-        let mut type_name = whole_name.unwrap_or_else(|| self.imported(&type_name));
+        let declared = self.declared(&type_name);
+        let in_this_file = declared.is_some();
+        let mut type_name = declared.unwrap_or_else(|| self.imported(&type_name));
         let mut steps = Vec::new();
         // A constant can be imported by its own name as well as a type.
         if view == MemberView::Static
@@ -565,7 +574,7 @@ impl<'a> Model<'a> {
     /// `Foo.Builder` for `Builder` after `import com.example.Foo.Builder`.
     fn imported(&self, type_name: &str) -> String {
         let (first, rest) = type_name.split_at(type_name.find('.').unwrap_or(type_name.len()));
-        let paths = imported_paths(self.tree, self.source, self.language_id);
+        let paths = imported_paths(self.tree.root_node(), self.source, self.language_id);
         let import = paths.iter().find(|path| path.rsplit('.').next() == Some(first));
         import.map_or_else(|| type_name.to_string(), |path| type_path(path) + rest)
     }

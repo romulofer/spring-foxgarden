@@ -819,3 +819,26 @@ fn a_type_of_the_file_named_like_a_librarys_is_its_own() {
     assert_eq!(followed_in(JAVA, source, "shops.owner.y").as_deref(), Some("Shop"));
     assert_eq!(followed_in(JAVA, source, "shops.get(0).y"), None);
 }
+
+#[test]
+fn a_java_receiver_is_followed_through_what_lombok_adds() {
+    let source = "import lombok.*;\nimport java.util.List;\nclass Shop {\n    List<Order> orders;\n    @Data @Builder static class Order { private Customer customer; @Singular private List<Line> lines; }\n    @Value static class Customer { Line first; }\n    static class Line { }\n    void run(Order order, Order.OrderBuilder builder) {\n        BODY\n    }\n}\n";
+    for (body, expected) in [
+        ("order.getCustomer().y", Some("Shop.Customer")),
+        ("order.getCustomer().getFirst().y", Some("Shop.Line")),
+        ("order.setCustomer(null).y", Some("void")),
+        ("Order.builder().y", Some("Shop.Order.OrderBuilder")),
+        ("new Order.OrderBuilder().y", Some("Shop.Order.OrderBuilder")),
+        ("builder.y", Some("Shop.Order.OrderBuilder")),
+        ("Order.builder().customer(null).line(null).y", Some("Shop.Order.OrderBuilder")),
+        ("Order.builder().customer(null).build().y", Some("Shop.Order")),
+        ("Order.builder().build().getCustomer().y", Some("Shop.Customer")),
+        ("orders.stream().map(Order::getCustomer).findFirst().get().y", Some("Shop.Customer")),
+        ("orders.forEach(o -> o.getLines().get(0).y)", Some("Shop.Line")),
+        ("val customer = order.getCustomer(); customer.y", Some("Shop.Customer")),
+        ("for (val line : order.getLines()) { line.y }", Some("Shop.Line")),
+        ("order.getNothing().y", None),
+    ] {
+        assert_eq!(followed_in(JAVA, source, body).as_deref(), expected, "{body}");
+    }
+}

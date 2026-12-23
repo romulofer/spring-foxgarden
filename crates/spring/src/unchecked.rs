@@ -167,7 +167,7 @@ pub(crate) fn is_unchecked_exception(tree: &Tree, source: &str, name: &str) -> b
         return is_listed(package, simple);
     }
 
-    let imports = imported_paths(tree, source, JAVA);
+    let imports = imported_paths(tree.root_node(), source, JAVA);
     // An import of this very name wins over `java.lang` and over any `.*`.
     if let Some(package) = imports
         .iter()

@@ -3,21 +3,32 @@
 use tree_sitter::{Node, Tree};
 
 use crate::fields::{FieldInfo, body_members, fields_of_declaration, has_modifier, type_body_java};
+use crate::lombok_members::{generated_methods, generated_types, is_utility_class};
 use crate::methods::{MethodSignature, method_signature};
 use crate::type_names::{JAVA_TYPES, declared_name};
 
 /// `type_name`'s enum constants, interface constants and static fields, and
 /// its static methods, `private` ones left out. An enum has two it does not
-/// declare.
+/// declare, and Lombok adds `builder()` and its like.
 pub fn static_members(tree: &Tree, source: &str, type_name: &str) -> (Vec<FieldInfo>, Vec<MethodSignature>) {
     let (mut fields, mut methods) = (Vec::new(), Vec::new());
     let Some(type_node) = JAVA_TYPES.find(tree, source, type_name) else {
         return (fields, methods);
     };
     fields.extend(enum_constants(type_node, source));
-    for member in type_body_java(type_node).into_iter().flat_map(body_members) {
+    let is_utility = is_utility_class(tree, source, type_node);
+    let members = type_body_java(type_node).map(body_members).unwrap_or_default();
+    let written: Vec<MethodSignature> = members.iter().filter_map(|member| method_signature(*member, source)).collect();
+    let generated = generated_methods(tree, source, type_name, &written);
+    methods.extend(
+        generated
+            .into_iter()
+            .filter(|method| method.has_modifier("static") && !method.has_modifier("private"))
+            .map(|generated| generated.method),
+    );
+    for member in members {
         // An interface's constant is static without saying so.
-        let is_static = member.kind() == "constant_declaration" || has_modifier(member, "static");
+        let is_static = member.kind() == "constant_declaration" || has_modifier(member, "static") || is_utility;
         if is_static && !has_modifier(member, "private") {
             fields.extend(fields_of_declaration(member, source));
             methods.extend(method_signature(member, source));
@@ -65,10 +76,13 @@ pub(crate) fn enum_constants(type_node: Node, source: &str) -> Vec<FieldInfo> {
 }
 
 /// The types declared in `type_name`'s body, `private` ones left out, each
-/// with the keyword that declares it.
+/// with the keyword that declares it, and the builders Lombok adds to it.
 pub fn nested_types(tree: &Tree, source: &str, type_name: &str) -> Vec<(String, &'static str)> {
-    let body = JAVA_TYPES.find(tree, source, type_name).and_then(type_body_java);
-    body.into_iter()
+    let Some(type_node) = JAVA_TYPES.find(tree, source, type_name) else {
+        return Vec::new();
+    };
+    let mut types: Vec<(String, &'static str)> = type_body_java(type_node)
+        .into_iter()
         .flat_map(body_members)
         .filter(|member| !has_modifier(*member, "private"))
         .filter_map(|member| {
@@ -82,7 +96,13 @@ pub fn nested_types(tree: &Tree, source: &str, type_name: &str) -> Vec<(String, 
             };
             Some((declared_name(member, source)?, keyword))
         })
-        .collect()
+        .collect();
+    for builder in generated_types(tree, source, type_node) {
+        if !types.iter().any(|(name, _)| *name == builder) {
+            types.push((builder, "class"));
+        }
+    }
+    types
 }
 
 #[cfg(test)]

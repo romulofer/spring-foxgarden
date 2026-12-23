@@ -30,7 +30,7 @@ fn a_language_that_is_not_jvm_gets_no_edit() {
 fn java_existing_imports_strips_the_terminator_and_reports_document_order() {
     let source = "package com.example;\n\nimport java.util.List;\nimport java.util.Map;\n\nclass Foo {}\n";
     let tree = parsed(JAVA, source);
-    let imports = existing_imports(&tree, source, JAVA);
+    let imports = existing_imports(tree.root_node(), source, JAVA);
     assert_eq!(
         imports.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(),
         vec!["java.util.List", "java.util.Map"]
@@ -42,7 +42,7 @@ fn java_existing_imports_strips_the_terminator_and_reports_document_order() {
 fn java_static_import_has_the_static_keyword_stripped_from_its_own_path() {
     let source = "import static org.junit.Assert.assertEquals;\n\nclass Foo {}\n";
     let tree = parsed(JAVA, source);
-    let imports = existing_imports(&tree, source, JAVA);
+    let imports = existing_imports(tree.root_node(), source, JAVA);
     assert_eq!(imports[0].path, "org.junit.Assert.assertEquals");
 }
 
@@ -50,7 +50,7 @@ fn java_static_import_has_the_static_keyword_stripped_from_its_own_path() {
 fn kotlin_existing_imports_has_no_terminator_to_strip() {
     let source = "package com.example\n\nimport java.util.List\n\nclass Foo\n";
     let tree = parsed(KOTLIN, source);
-    let imports = existing_imports(&tree, source, KOTLIN);
+    let imports = existing_imports(tree.root_node(), source, KOTLIN);
     assert_eq!(imports[0].path, "java.util.List");
 }
 
@@ -58,7 +58,7 @@ fn kotlin_existing_imports_has_no_terminator_to_strip() {
 fn a_language_with_no_import_vocabulary_reports_none() {
     let source = "key: value\n";
     let tree = parsed(JAVA, source);
-    assert!(existing_imports(&tree, source, "yaml").is_empty());
+    assert!(existing_imports(tree.root_node(), source, "yaml").is_empty());
 }
 
 #[test]
@@ -127,11 +127,11 @@ fn import_insertion_with_no_existing_imports_reports_after_last_zero() {
 fn a_package_starting_with_static_is_not_mistaken_for_the_modifier() {
     let source = "import staticfiles.Config;\n\nclass Foo {}\n";
     let tree = parsed(JAVA, source);
-    assert_eq!(existing_imports(&tree, source, JAVA)[0].path, "staticfiles.Config");
+    assert_eq!(existing_imports(tree.root_node(), source, JAVA)[0].path, "staticfiles.Config");
 
     let source = "import statistics.Mean\n\nclass Foo\n";
     let tree = parsed(KOTLIN, source);
-    assert_eq!(existing_imports(&tree, source, KOTLIN)[0].path, "statistics.Mean");
+    assert_eq!(existing_imports(tree.root_node(), source, KOTLIN)[0].path, "statistics.Mean");
 }
 
 #[test]

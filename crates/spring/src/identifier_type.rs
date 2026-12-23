@@ -108,11 +108,11 @@ fn declared_by<'a>(node: Node<'a>, source: &str, name: &str) -> Option<Declared<
     }
 }
 
-/// The type a local is declared with. For a `var` it is the one its value is
+/// The type a local is declared with. For a `var`, or Lombok's `val`, it is the one its value is
 /// created with (`new Foo()`), else its value tells it.
 fn variable_type<'a>(type_node: Node, value: Option<Node<'a>>, source: &str) -> Declared<'a> {
     let written = |node: Node| Declared::Type(source[node.byte_range()].to_string());
-    if &source[type_node.byte_range()] != "var" {
+    if !matches!(&source[type_node.byte_range()], "var" | "val") {
         return written(type_node);
     }
     let Some(value) = value else {

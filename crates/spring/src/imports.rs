@@ -9,7 +9,7 @@
 use std::ops::Range;
 
 use fg_extension::ImportEdit;
-use tree_sitter::Tree;
+use tree_sitter::{Node, Tree};
 
 use crate::{JAVA, KOTLIN};
 
@@ -40,16 +40,15 @@ struct ExistingImport {
     byte_range: Range<usize>,
 }
 
-/// Every `import` statement directly in `tree`'s root, in document order.
+/// Every `import` statement directly in `root`, a file's whole tree, in document order.
 /// Empty for a language with no import vocabulary or a file with none.
-fn existing_imports(tree: &Tree, source: &str, language_id: &str) -> Vec<ExistingImport> {
+fn existing_imports(root: Node, source: &str, language_id: &str) -> Vec<ExistingImport> {
     let Some(kind) = import_kind(language_id) else {
         return Vec::new();
     };
 
-    let mut cursor = tree.root_node().walk();
-    tree.root_node()
-        .children(&mut cursor)
+    let mut cursor = root.walk();
+    root.children(&mut cursor)
         .filter(|child| child.kind() == kind)
         .map(|child| {
             let text = &source[child.byte_range()];
@@ -64,8 +63,8 @@ fn existing_imports(tree: &Tree, source: &str, language_id: &str) -> Vec<Existin
 }
 
 /// The dotted path of every import in the file, `.*` included.
-pub(crate) fn imported_paths(tree: &Tree, source: &str, language_id: &str) -> Vec<String> {
-    existing_imports(tree, source, language_id)
+pub(crate) fn imported_paths(root: Node, source: &str, language_id: &str) -> Vec<String> {
+    existing_imports(root, source, language_id)
         .into_iter()
         .map(|import| import.path)
         .collect()
@@ -144,7 +143,7 @@ pub fn import_edit(tree: &Tree, source: &str, language_id: &str, qualified_name:
     import_kind(language_id)?;
     let is_static = language_id == JAVA && names_a_method(qualified_name);
     let (alike, others): (Vec<_>, Vec<_>) =
-        existing_imports(tree, source, language_id).into_iter().partition(|import| import.is_static == is_static);
+        existing_imports(tree.root_node(), source, language_id).into_iter().partition(|import| import.is_static == is_static);
 
     let statement = match language_id {
         JAVA if is_static => format!("import static {qualified_name};"),

@@ -54,6 +54,7 @@ mod java_settings;
 mod kotlin_members;
 mod library_types;
 mod lombok;
+mod lombok_members;
 mod missing_dependency;
 pub mod main_entry;
 pub mod scaffold;

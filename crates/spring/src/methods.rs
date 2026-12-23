@@ -2,6 +2,7 @@ use fg_extension::{Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
 use crate::fields::{body_members, has_modifier, record_components, type_body_java};
+use crate::lombok_members::generated_methods;
 use crate::type_names::{JAVA_TYPES, declared_name};
 
 /// One overridable method found by `methods_in_type` — enough to render a
@@ -177,20 +178,28 @@ pub fn all_methods_in_type(tree: &Tree, source: &str, type_name: &str) -> Vec<Me
     methods_without(tree, source, type_name, &[])
 }
 
-/// The methods directly in `type_name`'s body with none of the `hidden`
-/// modifiers (matched by token, see `fields::has_modifier`).
+/// The methods directly in `type_name`'s body, those Lombok adds to it
+/// included, with none of the `hidden` modifiers (matched by token, see
+/// `fields::has_modifier`).
 fn methods_without(tree: &Tree, source: &str, type_name: &str, hidden: &[&str]) -> Vec<MethodSignature> {
-    let Some(type_node) = JAVA_TYPES.find(tree, source, type_name) else {
-        return Vec::new();
-    };
-    let declared: Vec<MethodSignature> = type_body_java(type_node)
+    let type_node = JAVA_TYPES.find(tree, source, type_name);
+    let members = type_node.and_then(type_body_java).map(body_members).unwrap_or_default();
+    let signature = |member: &Node| method_signature(*member, source);
+    // A hidden one still keeps Lombok from adding its own.
+    let written: Vec<MethodSignature> = members.iter().filter_map(signature).collect();
+    let generated = generated_methods(tree, source, type_name, &written)
         .into_iter()
-        .flat_map(body_members)
-        .filter(|member| !hidden.iter().any(|modifier| has_modifier(*member, modifier)))
-        .filter_map(|member| method_signature(member, source))
+        .filter(|method| !hidden.iter().any(|modifier| method.has_modifier(modifier)))
+        .map(|generated| generated.method);
+    let declared: Vec<MethodSignature> = members
+        .iter()
+        .filter(|member| !hidden.iter().any(|modifier| has_modifier(**member, modifier)))
+        .filter_map(signature)
         .collect();
     let is_declared = |name: &str| declared.iter().any(|method| method.name == name && method.params.is_empty());
-    let mut methods: Vec<MethodSignature> = record_components(type_node, source)
+    let mut methods: Vec<MethodSignature> = type_node
+        .map(|type_node| record_components(type_node, source))
+        .unwrap_or_default()
         .into_iter()
         .filter(|component| !is_declared(&component.name))
         .map(|component| MethodSignature {
@@ -200,6 +209,7 @@ fn methods_without(tree: &Tree, source: &str, type_name: &str, hidden: &[&str]) 
         })
         .collect();
     methods.extend(declared);
+    methods.extend(generated);
     methods
 }
 
