@@ -7,7 +7,8 @@ use fg_extension::{Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
 use crate::identifier_type::{
-    child_by_kind, enclosing_class_kotlin, identifier_and_type_children, property_declaration_type,
+    child_by_kind, enclosing_class_kotlin, expression_after_equals, expression_type_kotlin,
+    identifier_and_type_children, property_declaration_type,
 };
 use crate::fields::FieldInfo;
 use crate::methods::{MethodSignature, simple_name};
@@ -15,7 +16,7 @@ use crate::methods::{MethodSignature, simple_name};
 fn find_class_node<'a>(root: Node<'a>, source: &str, class_name: &str) -> Option<Node<'a>> {
     let mut found = None;
     walk_tree(root, |node, _| {
-        if node.kind() == "class_declaration"
+        if matches!(node.kind(), "class_declaration" | "object_declaration")
             && node
                 .child_by_field_name("name")
                 .is_some_and(|n| &source[n.byte_range()] == class_name)
@@ -56,9 +57,8 @@ pub fn kotlin_superclass_name(tree: &Tree, source: &str, class_name: &str) -> Op
 }
 
 /// `FieldInfo` for every `property_declaration` directly in `body`, in
-/// source order. Skips a property whose type can't be resolved (no
-/// explicit type, and an initializer that isn't a constructor call)
-/// rather than guessing. `private` ones are skipped unless `unfiltered`
+/// source order. One whose type the file does not tell (`val x = f()`) has an
+/// empty `java_type`. `private` ones are skipped unless `unfiltered`
 /// (`this.`/`super.` sees everything, an external receiver does not).
 pub fn kotlin_properties_in_class_body(body: Node, source: &str, unfiltered: bool) -> Vec<FieldInfo> {
     let mut out = Vec::new();
@@ -76,9 +76,7 @@ pub fn kotlin_properties_in_class_body(body: Node, source: &str, unfiltered: boo
         let (Some(ident), _) = identifier_and_type_children(var_decl) else {
             continue;
         };
-        let Some(raw_type) = property_declaration_type(member, source) else {
-            continue;
-        };
+        let raw_type = property_declaration_type(member, source).unwrap_or_default();
         out.push(FieldInfo {
             name: source[ident.byte_range()].to_string(),
             java_type: simple_name(&raw_type),
@@ -145,8 +143,7 @@ pub fn kotlin_properties_in_type(tree: &Tree, source: &str, type_name: &str, unf
 /// Position matters — an extension function's receiver (`fun String.shout()`)
 /// is a type node too, before the name — and so does kind, since a comment
 /// between the signature and the body, or a `where` clause, is also a named
-/// child there. `None` maps to `"Unit"` (Kotlin's default) when there's no
-/// explicit return type.
+/// child there. `None` when it is not written.
 fn return_type_node(node: Node) -> Option<Node> {
     let params_end = child_by_kind(node, "function_value_parameters")?.end_byte();
     let mut cursor = node.walk();
@@ -155,6 +152,19 @@ fn return_type_node(node: Node) -> Option<Node> {
             && !c.is_extra()
             && !matches!(c.kind(), "function_body" | "type_constraints")
     })
+}
+
+/// A function's return type: the written one, else `Unit` for a `{ }` body or
+/// none, else what the expression after `=` tells. Empty when that is nothing.
+fn return_type(node: Node, source: &str) -> String {
+    if let Some(written) = return_type_node(node) {
+        return source[written.byte_range()].to_string();
+    }
+    let expression = child_by_kind(node, "function_body").and_then(expression_after_equals);
+    match expression {
+        Some(expression) => expression_type_kotlin(expression, source).unwrap_or_default(),
+        None => "Unit".to_string(),
+    }
 }
 
 /// Whether `modifiers` declares `private` visibility — read from its
@@ -188,9 +198,7 @@ fn kotlin_function_signature(node: Node, source: &str, unfiltered: bool) -> Opti
     }
 
     let name_node = node.child_by_field_name("name")?;
-    let return_type = return_type_node(node)
-        .map(|n| source[n.byte_range()].to_string())
-        .unwrap_or_else(|| "Unit".to_string());
+    let return_type = return_type(node, source);
 
     let params_node = child_by_kind(node, "function_value_parameters")?;
     let mut params = Vec::new();

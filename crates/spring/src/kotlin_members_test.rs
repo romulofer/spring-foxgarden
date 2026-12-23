@@ -85,14 +85,71 @@ fn kotlin_properties_in_class_body_finds_explicit_and_inferred_typed_properties(
     );
 }
 
-#[test]
-fn kotlin_properties_in_class_body_skips_an_unresolvable_inferred_property() {
-    let source = "class Foo {\n    val x = someFunction()\n}\n";
-    let tree = parsed(source);
-    let class_node = find_class_node(tree.root_node(), source, "Foo").unwrap();
-    let body = child_by_kind(class_node, "class_body").unwrap();
+/// The types of `Foo`'s properties, declared by `body`, by name.
+fn property_types(body: &str) -> Vec<(String, String)> {
+    let source = format!("class Foo {{\n{body}\n}}\n");
+    let tree = parsed(&source);
+    let properties = kotlin_properties_in_type(&tree, &source, "Foo", true);
+    properties.into_iter().map(|p| (p.name, p.java_type)).collect()
+}
 
-    assert_eq!(kotlin_properties_in_class_body(body, source, true), vec![]);
+#[test]
+fn a_property_without_a_declared_type_takes_its_literals() {
+    for (initializer, expected) in [
+        ("1", "Int"),
+        ("-1", "Int"),
+        ("1_000", "Int"),
+        ("0xFF", "Int"),
+        ("0b101", "Int"),
+        ("1L", "Long"),
+        ("3_000_000_000", "Long"),
+        ("0xFFFFFFFF", "Long"),
+        ("1.5", "Double"),
+        ("-1.5f", "Float"),
+        ("true", "Boolean"),
+        ("false", "Boolean"),
+        ("'c'", "Char"),
+        ("\"text\"", "String"),
+        ("\"\"\"text\"\"\"", "String"),
+        ("/* why */ 1", "Int"),
+    ] {
+        assert_eq!(property_types(&format!("val x = {initializer}")), [("x".into(), expected.into())], "{initializer}");
+    }
+}
+
+/// Nothing is guessed, but the property is there all the same.
+#[test]
+fn a_property_whose_type_is_not_told_is_listed_without_one() {
+    for declaration in [
+        "val x = someFunction()",
+        "val x = 1u",
+        "val x = 1 + y",
+        "val x = -y",
+        "val x by lazy { 1 }",
+        "val x get() = 1",
+        "lateinit var x",
+    ] {
+        assert_eq!(property_types(declaration), [("x".into(), String::new())], "{declaration}");
+    }
+}
+
+#[test]
+fn a_function_with_an_expression_body_is_not_taken_for_unit() {
+    let source = "class Foo {\n    fun a() = 1\n    fun b() = other()\n    fun c() = Bar()\n    fun d(): Long = 1\n    fun e() {}\n}\n";
+    let tree = parsed(source);
+    let functions = kotlin_functions_in_type(&tree, source, "Foo");
+    let types: Vec<(&str, &str)> = functions.iter().map(|f| (f.name.as_str(), f.return_type.as_str())).collect();
+    assert_eq!(types, [("a", "Int"), ("b", ""), ("c", "Bar"), ("d", "Long"), ("e", "Unit")]);
+}
+
+#[test]
+fn an_object_has_members_of_its_own() {
+    let source = "class Foo {\n    object Registry {\n        val size: Int = 0\n        fun clear() {}\n    }\n}\n";
+    let tree = parsed(source);
+    let cursor = source.find("clear").unwrap();
+    assert_eq!(kotlin_enclosing_class(&tree, source, cursor), Some("Registry".to_string()));
+    assert_eq!(kotlin_properties_in_type(&tree, source, "Registry", true).len(), 1);
+    assert_eq!(kotlin_functions_in_type(&tree, source, "Registry").len(), 1);
 }
 
 #[test]

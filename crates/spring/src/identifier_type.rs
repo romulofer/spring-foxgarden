@@ -162,10 +162,11 @@ fn enclosing_function_kotlin(node: Node) -> Option<Node> {
     }
 }
 
+/// The class or named `object` around `node`.
 pub(crate) fn enclosing_class_kotlin(node: Node) -> Option<Node> {
     let mut node = node;
     loop {
-        if node.kind() == "class_declaration" {
+        if matches!(node.kind(), "class_declaration" | "object_declaration") {
             return Some(node);
         }
         node = node.parent()?;
@@ -205,13 +206,8 @@ fn primary_constructor_class_parameter_type(class_node: Node, source: &str, name
 
 /// A `property_declaration`'s type: its `variable_declaration` child's own
 /// explicit `type` if there is one, checked *first* and returned without
-/// ever looking at the initializer — otherwise the narrow "looks like a
-/// constructor call" syntactic heuristic against the
-/// `property_declaration`'s own `expression` (initializer) sibling: a
-/// `call_expression` whose callee is a bare, uppercase-leading identifier.
-/// This is not real type inference — anything else as an initializer
-/// (another function call, a literal, an existing variable) resolves to
-/// `None` rather than a wrong guess.
+/// ever looking at the initializer — otherwise what the initializer says by
+/// itself (`expression_type_kotlin`).
 pub(crate) fn property_declaration_type(property: Node, source: &str) -> Option<String> {
     let var_decl = child_by_kind(property, "variable_declaration")?;
     let (_, explicit_type) = identifier_and_type_children(var_decl);
@@ -219,14 +215,63 @@ pub(crate) fn property_declaration_type(property: Node, source: &str) -> Option<
         return Some(source[explicit_type.byte_range()].to_string());
     }
 
-    let initializer = child_by_kind(property, "call_expression")?;
-    let callee = initializer.named_child(0)?;
-    if callee.kind() != "identifier" {
-        return None;
+    expression_type_kotlin(expression_after_equals(property)?, source)
+}
+
+/// The expression after `node`'s own `=`: a property's initializer, or the
+/// body of a function written `fun f() = ...`.
+pub(crate) fn expression_after_equals(node: Node) -> Option<Node> {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .skip_while(|child| child.kind() != "=")
+        .skip(1)
+        .find(|child| !child.is_extra())
+}
+
+/// The type `expression` has by its form alone: a literal's, or the class of
+/// what looks like a constructor call (a bare, uppercase-leading callee). This
+/// is not real type inference — anything else (another function call, an
+/// existing variable) is `None` rather than a wrong guess.
+pub(crate) fn expression_type_kotlin(expression: Node, source: &str) -> Option<String> {
+    let text = &source[expression.byte_range()];
+    let type_name = match expression.kind() {
+        "string_literal" | "multiline_string_literal" => "String",
+        "character_literal" => "Char",
+        // The grammar has no node of their own for these.
+        _ if matches!(text, "true" | "false") => "Boolean",
+        "float_literal" if text.ends_with(['f', 'F']) => "Float",
+        "float_literal" => "Double",
+        "number_literal" => return number_type_kotlin(text).map(str::to_string),
+        // `-1`: the sign changes nothing.
+        "unary_expression" if text.starts_with('-') => {
+            let number = expression.named_child(0)?;
+            return matches!(number.kind(), "number_literal" | "float_literal")
+                .then(|| expression_type_kotlin(number, source))?;
+        }
+        "call_expression" => {
+            let callee = expression.named_child(0).filter(|callee| callee.kind() == "identifier")?;
+            let name = &source[callee.byte_range()];
+            name.starts_with(char::is_uppercase).then_some(name)?
+        }
+        _ => return None,
+    };
+    Some(type_name.to_string())
+}
+
+/// `Int`, or `Long` with an `L` or when the value does not fit. An unsigned
+/// number is `None`.
+fn number_type_kotlin(literal: &str) -> Option<&'static str> {
+    let digits = literal.replace('_', "").to_lowercase();
+    if digits.ends_with('l') {
+        return (!digits.ends_with("ul")).then_some("Long");
     }
-    let callee_text = &source[callee.byte_range()];
-    callee_text.chars().next().filter(|c| c.is_uppercase())?;
-    Some(callee_text.to_string())
+    let value = match (digits.strip_prefix("0x"), digits.strip_prefix("0b")) {
+        (Some(hex), _) => u64::from_str_radix(hex, 16),
+        (_, Some(binary)) => u64::from_str_radix(binary, 2),
+        _ => digits.parse(),
+    }
+    .ok()?;
+    Some(if value <= i32::MAX as u64 { "Int" } else { "Long" })
 }
 
 /// Kotlin's counterpart of `local_variable_type`: the nearest
