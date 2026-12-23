@@ -21,7 +21,10 @@ use crate::kotlin_members::{
     all_kotlin_functions_in_type, kotlin_enclosing_class, kotlin_functions_in_type, kotlin_nested_types,
     kotlin_properties_in_type, kotlin_static_members, kotlin_superclass_name,
 };
-use crate::methods::{MethodSignature, all_methods_in_type, enclosing_class, methods_in_type, superclass_name};
+use crate::methods::{
+    MethodSignature, all_methods_in_type, enclosing_class, inherited_methods, methods_in_type, methods_of_a_value,
+    superclass_name,
+};
 use crate::static_members::{nested_types, static_members};
 use crate::type_names::{JAVA_TYPES, KOTLIN_TYPES, qualifier, starts_with_a_capital, type_path};
 use crate::{JAVA, KOTLIN};
@@ -58,10 +61,8 @@ pub fn supertype(language_id: &str, tree: &Tree, source: &str, type_name: &str) 
 
 /// `type_name`'s own members as `view` sees them.
 ///
-/// Java's `Outside` view lists the methods `methods_in_type` filters to —
-/// no `static`, `private` or `final` ones — which is what dot-completion on
-/// a value of another type has always offered. Kotlin has no
-/// `Overridable` answer: "Override Method" generates Java, so nobody asks.
+/// Kotlin has no `Overridable` answer: "Override Method" generates Java, so
+/// nobody asks.
 pub fn type_members(language_id: &str, tree: &Tree, source: &str, type_name: &str, view: MemberView) -> Vec<TypeMember> {
     let (fields, methods) = match (language_id, view) {
         (JAVA, MemberView::Inside) => (
@@ -70,7 +71,11 @@ pub fn type_members(language_id: &str, tree: &Tree, source: &str, type_name: &st
         ),
         (JAVA, MemberView::Outside) => (
             fields_in_type(tree, source, type_name, false, false),
-            methods_in_type(tree, source, type_name),
+            methods_of_a_value(tree, source, type_name),
+        ),
+        (JAVA, MemberView::Inherited) => (
+            fields_in_type(tree, source, type_name, true, false),
+            inherited_methods(tree, source, type_name),
         ),
         (JAVA, MemberView::Static) => static_members(tree, source, type_name),
         (KOTLIN, MemberView::Static) => kotlin_static_members(tree, source, type_name),
@@ -79,7 +84,8 @@ pub fn type_members(language_id: &str, tree: &Tree, source: &str, type_name: &st
             kotlin_properties_in_type(tree, source, type_name, true),
             all_kotlin_functions_in_type(tree, source, type_name),
         ),
-        (KOTLIN, MemberView::Outside) => (
+        // Kotlin's `private` is all either of them cannot see.
+        (KOTLIN, MemberView::Outside | MemberView::Inherited) => (
             kotlin_properties_in_type(tree, source, type_name, false),
             kotlin_functions_in_type(tree, source, type_name),
         ),
@@ -123,7 +129,7 @@ pub fn receiver_type(language_id: &str, tree: &Tree, source: &str, byte: usize, 
             Some(extended) => (extended, MemberView::Outside),
             None => (this_type()?, MemberView::Inside),
         },
-        ("super", _) => (supertype(language_id, tree, source, &this_type()?)?, MemberView::Inside),
+        ("super", _) => (supertype(language_id, tree, source, &this_type()?)?, MemberView::Inherited),
         (label, _) if is_label => (label.to_string(), MemberView::Inside),
         (nested, Some(outer)) if starts_with_a_capital(nested) => (format!("{outer}.{nested}"), MemberView::Static),
         (name, _) => match identifier_type(language_id, tree, source, byte, name) {

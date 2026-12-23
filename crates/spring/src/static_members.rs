@@ -20,7 +20,7 @@ pub fn static_members(tree: &Tree, source: &str, type_name: &str) -> (Vec<FieldI
         let is_static = member.kind() == "constant_declaration" || has_modifier(member, "static");
         if is_static && !has_modifier(member, "private") {
             fields.extend(fields_of_declaration(member, source));
-            methods.extend(method_signature(member, source, true));
+            methods.extend(method_signature(member, source));
         }
     }
     if type_node.kind() == "enum_declaration"

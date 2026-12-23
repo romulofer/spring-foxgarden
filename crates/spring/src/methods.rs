@@ -1,7 +1,7 @@
 use fg_extension::{Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
-use crate::fields::{body_members, record_components, type_body_java};
+use crate::fields::{body_members, has_modifier, record_components, type_body_java};
 use crate::type_names::{JAVA_TYPES, declared_name};
 
 /// One overridable method found by `methods_in_type` — enough to render a
@@ -95,23 +95,13 @@ pub fn superclass_name(tree: &Tree, source: &str, class_name: &str) -> Option<St
     Some(simple_name(&source[first_type.byte_range()]))
 }
 
-/// One method's signature, if `node` is a `method_declaration` — filtered
-/// down to only what can actually be overridden (`static`/`private`/
-/// `final` methods excluded, detected by modifier token the same way
-/// `fields.rs`'s `fields_in_class_body` detects `static`/`final` fields)
-/// unless `unfiltered` is set, in which case
-/// every method is included regardless of modifiers — completion's
-/// `this.`/`super.` case, where code inside the same class can call any of
-/// its own members.
-pub(crate) fn method_signature(node: Node, source: &str, unfiltered: bool) -> Option<MethodSignature> {
+/// One method's signature, if `node` is a `method_declaration`.
+pub(crate) fn method_signature(node: Node, source: &str) -> Option<MethodSignature> {
     if node.kind() != "method_declaration" {
         return None;
     }
     let type_node = node.child_by_field_name("type")?;
     let name_node = node.child_by_field_name("name")?;
-    if !unfiltered && ["static", "private", "final"].iter().any(|m| crate::fields::has_modifier(node, m)) {
-        return None;
-    }
 
     let params_node = node.child_by_field_name("parameters")?;
     let mut params = Vec::new();
@@ -161,25 +151,43 @@ fn spread_parameter(param: Node, source: &str) -> Option<(String, String)> {
 /// `method_declaration`, so `method_signature`'s own node-kind check
 /// already excludes them without needing a name-based check.
 pub fn methods_in_type(tree: &Tree, source: &str, type_name: &str) -> Vec<MethodSignature> {
-    collect_methods(tree, source, type_name, false)
+    methods_without(tree, source, type_name, &["static", "private", "final"])
+}
+
+/// The methods a value of `type_name` has: completion's listing for a
+/// variable.
+pub fn methods_of_a_value(tree: &Tree, source: &str, type_name: &str) -> Vec<MethodSignature> {
+    methods_without(tree, source, type_name, &["static", "private"])
+}
+
+/// The methods a subtype of `type_name` has from it. An interface keeps its
+/// static ones to itself.
+pub fn inherited_methods(tree: &Tree, source: &str, type_name: &str) -> Vec<MethodSignature> {
+    let is_interface = JAVA_TYPES
+        .find(tree, source, type_name)
+        .is_some_and(|type_node| type_node.kind() == "interface_declaration");
+    let hidden: &[&str] = if is_interface { &["static", "private"] } else { &["private"] };
+    methods_without(tree, source, type_name, hidden)
 }
 
 /// Every method declared directly in `type_name`'s class or interface
-/// body, regardless of visibility/`static`/`final` — completion's
-/// `this.`/`super.` listing, as opposed to
-/// `methods_in_type`'s "what's overridable" filtering.
+/// body, regardless of visibility/`static`/`final` — completion's `this.`
+/// listing, as opposed to `methods_in_type`'s "what's overridable" filtering.
 pub fn all_methods_in_type(tree: &Tree, source: &str, type_name: &str) -> Vec<MethodSignature> {
-    collect_methods(tree, source, type_name, true)
+    methods_without(tree, source, type_name, &[])
 }
 
-fn collect_methods(tree: &Tree, source: &str, type_name: &str, unfiltered: bool) -> Vec<MethodSignature> {
+/// The methods directly in `type_name`'s body with none of the `hidden`
+/// modifiers (matched by token, see `fields::has_modifier`).
+fn methods_without(tree: &Tree, source: &str, type_name: &str, hidden: &[&str]) -> Vec<MethodSignature> {
     let Some(type_node) = JAVA_TYPES.find(tree, source, type_name) else {
         return Vec::new();
     };
     let declared: Vec<MethodSignature> = type_body_java(type_node)
         .into_iter()
         .flat_map(body_members)
-        .filter_map(|member| method_signature(member, source, unfiltered))
+        .filter(|member| !hidden.iter().any(|modifier| has_modifier(*member, modifier)))
+        .filter_map(|member| method_signature(member, source))
         .collect();
     let is_declared = |name: &str| declared.iter().any(|method| method.name == name && method.params.is_empty());
     let mut methods: Vec<MethodSignature> = record_components(type_node, source)

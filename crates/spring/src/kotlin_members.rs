@@ -92,6 +92,10 @@ pub fn kotlin_nested_types(tree: &Tree, source: &str, type_name: &str) -> Vec<(S
 /// entry, same scope limit Java's `superclass_name` already accepts.
 pub fn kotlin_superclass_name(tree: &Tree, source: &str, class_name: &str) -> Option<String> {
     let class_node = KOTLIN_TYPES.find(tree, source, class_name)?;
+    if class_node.kind() == "enum_entry" {
+        // An entry with a body extends its enum.
+        return declared_name(class_node.parent()?.parent()?, source);
+    }
     let delegation_specifiers = child_by_kind(class_node, "delegation_specifiers")?;
     let specifier = delegation_specifiers.named_child(0)?;
     let inner = specifier.named_child(0)?;

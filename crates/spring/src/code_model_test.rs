@@ -28,10 +28,10 @@ fn java_inside_view_sees_every_member_fields_first() {
 }
 
 #[test]
-fn java_outside_view_drops_statics_privates_and_finals() {
+fn java_outside_view_drops_statics_and_privates() {
     let tree = java(JAVA_CLASS);
     let members = type_members(JAVA, &tree, JAVA_CLASS, "Foo", MemberView::Outside);
-    assert_eq!(names(&members), ["run"]);
+    assert_eq!(names(&members), ["locked", "run"]);
 }
 
 #[test]
@@ -63,7 +63,7 @@ fn java_receivers_resolve_this_super_and_variables() {
     assert_eq!((this.type_name.as_str(), this.view, this.in_this_file), ("Foo", MemberView::Inside, true));
 
     let sup = receiver_type(JAVA, &tree, source, byte, "super").unwrap();
-    assert_eq!((sup.type_name.as_str(), sup.view, sup.in_this_file), ("Base", MemberView::Inside, false));
+    assert_eq!((sup.type_name.as_str(), sup.view, sup.in_this_file), ("Base", MemberView::Inherited, false));
 
     let field = receiver_type(JAVA, &tree, source, byte, "bar").unwrap();
     assert_eq!((field.type_name.as_str(), field.view), ("Bar", MemberView::Outside));
@@ -419,4 +419,29 @@ fn a_type_name_lists_the_types_declared_in_it() {
     assert_eq!(names(&members), ["n", "Builder"]);
     assert_eq!((members[1].kind, members[1].type_text.as_str()), (MemberKind::Type, "class"));
     assert_eq!(names(&type_members(JAVA, &tree, source, "Foo", MemberView::Inside)), ["n"]);
+}
+
+/// What a type hands down: everything but its `private` members, and an
+/// interface's static methods.
+#[test]
+fn the_inherited_view_leaves_out_what_a_subtype_does_not_get() {
+    let tree = java(JAVA_CLASS);
+    let members = type_members(JAVA, &tree, JAVA_CLASS, "Foo", MemberView::Inherited);
+    assert_eq!(names(&members), ["locked", "run"]);
+
+    let source = "class Base { static int n; static void of() {} }\ninterface I { int K = 1; static void of() {} void run(); }\n";
+    let tree = java(source);
+    assert_eq!(names(&type_members(JAVA, &tree, source, "Base", MemberView::Inherited)), ["n", "of"]);
+    assert_eq!(names(&type_members(JAVA, &tree, source, "I", MemberView::Inherited)), ["K", "run"]);
+
+    let source = "open class Base(private val a: Int, protected val b: Int) {\n    private fun hidden() {}\n    protected fun shown() {}\n}\n";
+    let tree = kotlin(source);
+    assert_eq!(names(&type_members(KOTLIN, &tree, source, "Base", MemberView::Inherited)), ["b", "shown"]);
+}
+
+#[test]
+fn a_kotlin_enum_entry_extends_its_enum() {
+    let source = "enum class Color {\n    RED {\n        fun only() { inside }\n    };\n\n    fun show() {}\n}\n";
+    let expected = ("Color".to_string(), MemberView::Inherited, true);
+    assert_eq!(kotlin_receiver(source, "inside", "super"), Some(expected));
 }
