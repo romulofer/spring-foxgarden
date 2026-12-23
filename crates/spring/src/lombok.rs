@@ -1,11 +1,57 @@
-//! Lombok support for jdt.ls. Lombok generates constructors, accessors and
-//! the like inside the compiler, so jdt.ls only sees them when Lombok runs as
-//! a Java agent in the server's own JVM; without it every `@Data` getter or
-//! `@AllArgsConstructor` constructor is reported as undefined. The agent is
-//! the project's own dependency, taken from the local Maven or Gradle cache:
-//! nothing is downloaded or bundled here.
+//! Lombok: the annotations it has, and its Java agent for jdt.ls. Lombok
+//! generates constructors, accessors and the like inside the compiler, so
+//! jdt.ls only sees them when Lombok runs as a Java agent in the server's own
+//! JVM; without it every `@Data` getter or `@AllArgsConstructor` constructor
+//! is reported as undefined. The agent is the project's own dependency, taken
+//! from the local Maven or Gradle cache: nothing is downloaded or bundled
+//! here.
 
 use std::path::{Path, PathBuf};
+
+/// Lombok's annotations by their qualified names: what completion offers after
+/// an `@`, and what the missing dependency fix recognizes without an import.
+pub(crate) const ANNOTATIONS: &[&str] = &[
+    "lombok.AllArgsConstructor",
+    "lombok.Builder",
+    "lombok.Cleanup",
+    "lombok.Data",
+    "lombok.EqualsAndHashCode",
+    "lombok.Getter",
+    "lombok.NoArgsConstructor",
+    "lombok.NonNull",
+    "lombok.RequiredArgsConstructor",
+    "lombok.Setter",
+    "lombok.Singular",
+    "lombok.SneakyThrows",
+    "lombok.Synchronized",
+    "lombok.ToString",
+    VALUE,
+    "lombok.With",
+    "lombok.experimental.Accessors",
+    "lombok.experimental.FieldDefaults",
+    "lombok.experimental.FieldNameConstants",
+    "lombok.experimental.SuperBuilder",
+    "lombok.experimental.UtilityClass",
+    "lombok.extern.apachecommons.CommonsLog",
+    "lombok.extern.jackson.Jacksonized",
+    "lombok.extern.java.Log",
+    "lombok.extern.log4j.Log4j2",
+    "lombok.extern.slf4j.Slf4j",
+];
+
+/// Spring has an annotation of this simple name too; `is_value` tells which
+/// one is written.
+pub(crate) const VALUE: &str = "lombok.Value";
+
+/// Those of `ANNOTATIONS` whose simple name other libraries use too.
+pub(crate) const SHARED_ANNOTATIONS: &[&str] = &[VALUE, "lombok.NonNull"];
+
+/// Whether the `@Value` at `byte` is written like Lombok's, which marks a
+/// class; Spring's always says which value (`@Value("${port}")`).
+pub(crate) fn is_value(source: &str, byte: usize) -> bool {
+    let after = source[byte..].trim_start_matches('@').trim_start_matches("Value").trim_start();
+    after.strip_prefix('(').is_none_or(|arguments| arguments.trim_start().starts_with("staticConstructor"))
+}
 
 /// Build files whose text names the Lombok dependency (or a Lombok Gradle
 /// plugin such as `io.freefair.lombok`).

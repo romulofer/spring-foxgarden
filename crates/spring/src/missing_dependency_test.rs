@@ -317,7 +317,7 @@ fn a_jakarta_name_is_imported_only_where_spring_boot_uses_that_package() {
 
 #[test]
 fn every_well_known_name_belongs_to_a_known_library_and_is_listed_once() {
-    let all = || [ANNOTATIONS, SHARED_ANNOTATIONS, STATIC_METHODS, TYPES].into_iter().flatten();
+    let all = || [lombok::ANNOTATIONS, ANNOTATIONS, SHARED_ANNOTATIONS, STATIC_METHODS, TYPES].into_iter().flatten();
     let mut names: Vec<&str> = all().map(|path| simple_name(path)).collect();
     for path in all() {
         assert!(library_providing(path).is_some(), "{path}");

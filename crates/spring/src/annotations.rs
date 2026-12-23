@@ -1,5 +1,8 @@
-//! The Spring Framework annotations offered after an `@` in a Java or Kotlin
-//! file, each with the import that makes it resolve.
+//! The annotations offered after an `@`, each with the import that makes it
+//! resolve: the Spring Framework's in a Java or Kotlin file, and Lombok's
+//! (`lombok::ANNOTATIONS`) in a Java one, as Kotlin code does not see what
+//! Lombok generates. Lombok's are offered whether or not the project declares
+//! it: the missing dependency fix adds it afterwards.
 //!
 //! The table below is scoped to genuine `org.springframework.*`
 //! packages only — verified against real jars on this machine (`spring-
@@ -15,7 +18,8 @@
 
 use fg_extension::ImportCandidate;
 
-use crate::{JAVA, KOTLIN};
+use crate::missing_dependency::simple_name;
+use crate::{JAVA, KOTLIN, lombok};
 
 struct SpringAnnotation {
     name: &'static str,
@@ -243,20 +247,41 @@ const SPRING_ANNOTATIONS: &[SpringAnnotation] = &[
     },
 ];
 
-/// Every known Spring annotation, unfiltered: the editor narrows the list by
-/// what has been typed after the `@`. Empty for any language but the two JVM
+/// Every known annotation, unfiltered: the editor narrows the list by what has
+/// been typed after the `@`. Two of the same name are both listed, Spring's
+/// first (`meant` tells them apart). Empty for any language but the two JVM
 /// ones.
 pub fn candidates(language_id: &str) -> Vec<ImportCandidate> {
     if !matches!(language_id, JAVA | KOTLIN) {
         return Vec::new();
     }
-    SPRING_ANNOTATIONS
-        .iter()
-        .map(|a| ImportCandidate {
-            name: a.name.to_string(),
-            qualified_name: a.import_path.to_string(),
-        })
-        .collect()
+    let lombok = if language_id == JAVA { lombok::ANNOTATIONS } else { &[] };
+    SPRING_ANNOTATIONS.iter().map(|a| a.import_path).chain(lombok.iter().copied()).map(candidate).collect()
+}
+
+/// Which of the candidates of one name the annotation whose `@` is at `at` is,
+/// told by how it is written: `@Value("${port}")` is Spring's, a bare `@Value`
+/// Lombok's. `None` for a name only one library has.
+pub fn meant(language_id: &str, source: &str, at: usize) -> Option<ImportCandidate> {
+    let after = source.get(at..)?.strip_prefix('@')?;
+    let name = after.split(|c: char| !c.is_alphanumeric() && c != '_').next()?;
+    if language_id != JAVA || name != simple_name(lombok::VALUE) {
+        return None;
+    }
+    let path = if lombok::is_value(source, at) { lombok::VALUE } else { spring_annotation(name)? };
+    Some(candidate(path))
+}
+
+/// The qualified name of Spring's annotation `name`.
+pub(crate) fn spring_annotation(name: &str) -> Option<&'static str> {
+    SPRING_ANNOTATIONS.iter().find(|a| a.name == name).map(|a| a.import_path)
+}
+
+fn candidate(path: &str) -> ImportCandidate {
+    ImportCandidate {
+        name: simple_name(path).to_string(),
+        qualified_name: path.to_string(),
+    }
 }
 
 #[cfg(test)]
