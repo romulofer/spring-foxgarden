@@ -37,9 +37,10 @@ const LOMBOK_SOURCE: &str = "package com.example;\nimport lombok.Data;\n@Data\np
 fn fixed(files: &[(&str, &str)], path: &str, source: &str, needle: &str) -> String {
     let (_dir, fixes) = fixes_for(files, path, source, needle);
     assert_eq!(fixes.len(), 1, "{fixes:?}");
-    let text = std::fs::read_to_string(&fixes[0].file).unwrap();
+    let build_file = fixes[0].file.as_deref().expect("the fix names the build file");
+    let text = std::fs::read_to_string(build_file).unwrap();
     let fixed = apply(&fixes[0], &text).expect("the fix applies");
-    std::fs::write(&fixes[0].file, &fixed).unwrap();
+    std::fs::write(build_file, &fixed).unwrap();
     assert_eq!(apply(&fixes[0], &fixed), None, "a second time there is nothing to add");
     fixed
 }
@@ -225,9 +226,18 @@ fn another_extensions_fix_is_not_answered() {
     let fix = ProjectFix {
         id: "something-else".to_string(),
         title: Vec::new(),
-        file: PathBuf::from("/p/pom.xml"),
+        file: Some(PathBuf::from("/p/pom.xml")),
         import: None,
     };
+    assert_eq!(apply(&fix, &pom("")), None);
+}
+
+#[test]
+fn a_fix_that_names_no_file_rewrites_nothing() {
+    let (_dir, mut fixes) = fixes_for(&[("pom.xml", &pom(""))], MAIN, LOMBOK_SOURCE, "lombok");
+    let mut fix = fixes.remove(0);
+    assert!(apply(&fix, &pom("")).is_some());
+    fix.file = None;
     assert_eq!(apply(&fix, &pom("")), None);
 }
 

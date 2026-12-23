@@ -321,20 +321,22 @@ pub fn fixes(language_id: &str, file: &Path, source: &str, byte: usize) -> Vec<P
     vec![ProjectFix {
         id: library.artifact.to_string(),
         title: vec![LocalizedText::new("en-US", &english), LocalizedText::new("pt-BR", &portuguese)],
-        file: build_file,
+        file: Some(build_file),
         import,
     }]
 }
 
 /// `text`, the current text of `fix.file`, with the dependency added. `None`
-/// when it already has it, or cannot be edited safely.
+/// when it already has it, or cannot be edited safely. Also for a fix that
+/// names no file, which only imports: `text` is then no build file to touch.
 pub fn apply(fix: &ProjectFix, text: &str) -> Option<String> {
+    let file = fix.file.as_deref()?;
     let library = LIBRARIES.iter().find(|library| library.artifact == fix.id)?;
-    let build = Build::around(&fix.file, text)?;
+    let build = Build::around(file, text)?;
     let artifact = build.artifact_to_add(library)?;
     match build.tool {
         Tool::Maven => add_to_pom(text, library, artifact, &build),
-        Tool::Gradle => add_to_gradle(text, library, artifact, &build, fix.file.extension().is_some_and(|e| e == "kts")),
+        Tool::Gradle => add_to_gradle(text, library, artifact, &build, file.extension().is_some_and(|e| e == "kts")),
     }
 }
 
