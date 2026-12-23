@@ -82,6 +82,7 @@ fn what_a_function_returns_is_what_a_member_makes() {
             source_name: returned.to_string(),
             view: MemberView::Outside,
             in_this_file: false,
+            library_names: Vec::new(),
             steps: Vec::new(),
         };
         let step = MemberStep { arguments: Some(arguments), returns: Some(Box::new(returns)), ..call(name) };

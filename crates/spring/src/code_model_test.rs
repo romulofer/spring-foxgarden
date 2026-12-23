@@ -79,11 +79,12 @@ fn java_receivers_resolve_this_super_and_variables() {
 }
 
 #[test]
-fn super_without_a_supertype_resolves_to_nothing() {
+fn super_without_a_supertype_is_object() {
     let source = "class Foo {\n    void go() {\n    }\n}\n";
     let tree = java(source);
     let byte = source.find("go").unwrap();
-    assert_eq!(receiver_type(JAVA, &tree, source, byte, "super"), None);
+    let object = receiver_type(JAVA, &tree, source, byte, "super").unwrap();
+    assert_eq!((object.library_names, object.view), (vec!["java.lang.Object".to_string()], MemberView::Inherited));
 }
 
 #[test]
@@ -338,7 +339,7 @@ fn this_in_a_java_anonymous_class_is_the_object() {
     assert_eq!(java_this_members(source, "inside"), ["count", "on"]);
     assert_eq!(java_this_members(source, "argument"), ["run"], "the object does not exist yet");
     assert_eq!(java_super(source, "inside").as_deref(), Some("Base"));
-    assert_eq!(java_super(source, "argument"), None);
+    assert_eq!(java_super(source, "argument").as_deref(), Some("Object"));
 }
 
 #[test]
@@ -744,7 +745,7 @@ fn a_kotlin_chain_goes_on_with_what_a_lambda_returns() {
         ("palette.first().y", Some("Shop.Color")),
         // Whatever they are called on.
         ("any.let{color}.y", Some("Shop.Color")),
-        ("\"a\".let{color}.y", None),
+        ("\"a\".let{color}.y", Some("Shop.Color")),
         ("color.also{print(it)}.y", Some("Shop.Color")),
         ("color.takeIf{true}?.y", Some("Shop.Color")),
         ("shops.first().run{color}.y", Some("Shop.Color")),
@@ -841,4 +842,120 @@ fn a_java_receiver_is_followed_through_what_lombok_adds() {
     ] {
         assert_eq!(followed_in(JAVA, source, body).as_deref(), expected, "{body}");
     }
+}
+
+/// The names a library may know the type of `body`'s `HERE` by, and the steps
+/// left to it.
+fn library_names(language_id: &str, source: &str, receiver: &str) -> (Vec<String>, usize) {
+    let tree = if language_id == JAVA { java(source) } else { kotlin(source) };
+    let byte = source.find(".HERE").unwrap();
+    let found = receiver_type(language_id, &tree, source, byte, receiver).unwrap();
+    (found.library_names, found.steps.len())
+}
+
+#[test]
+fn a_java_type_of_a_library_is_named_in_full() {
+    let source = "import java.util.*;\nimport org.slf4j.Logger;\nimport java.util.Map.Entry;\nimport static java.time.DayOfWeek.MONDAY;\nclass Shop {\n    String name; Logger log; List<Shop> shops; Entry<Long, Shop> entry; Map.Entry<Long, Shop> other;\n    java.time.LocalDate day; Shop next; Comparator<Shop> order; byte[] bytes;\n    void run() { BODY.HERE; }\n}\n";
+    for (body, expected, steps) in [
+        ("name", &["java.util.String", "java.lang.String"][..], 0),
+        ("log", &["org.slf4j.Logger"], 0),
+        ("shops", &["java.util.List<Shop>", "java.lang.List<Shop>"], 0),
+        ("entry", &["java.util.Map.Entry<Long, Shop>"], 0),
+        ("other", &["java.util.Map.Entry<Long, Shop>", "java.lang.Map.Entry<Long, Shop>"], 0),
+        ("day", &["java.time.LocalDate"], 0),
+        ("next", &[], 0),
+        ("order", &["java.util.Comparator<Shop>", "java.lang.Comparator<Shop>"], 0),
+        ("Logger", &["org.slf4j.Logger"], 0),
+        // A constant and a nested type are looked for in the type around.
+        ("MONDAY", &["java.time.DayOfWeek"], 1),
+        ("Entry", &["java.util.Map"], 1),
+        ("\"a \" + \"text\"", &["java.util.String", "java.lang.String"], 0),
+        ("name.trim()", &["java.util.String", "java.lang.String"], 1),
+    ] {
+        let source = source.replace("BODY", body);
+        let receiver = body.rsplit(|c: char| !c.is_alphanumeric()).next().unwrap();
+        let expected = (expected.iter().map(|name| name.to_string()).collect(), steps);
+        assert_eq!(library_names(JAVA, &source, receiver), expected, "{body}");
+    }
+}
+
+#[test]
+fn a_kotlin_type_of_a_library_is_named_unless_it_is_kotlins_own() {
+    let source = "import org.slf4j.Logger as Log\nimport java.time.LocalDate\nimport java.util.*\nclass Shop(val log: Log, val day: LocalDate?, val name: String, val shops: List<Shop>, val id: UUID) {\n    fun run() { BODY.HERE }\n}\n";
+    for (body, expected) in [
+        ("log", &["org.slf4j.Logger"][..]),
+        ("day", &["java.time.LocalDate"]),
+        ("id", &["java.util.UUID", "java.lang.UUID"]),
+        ("name", &[]),
+        ("shops", &[]),
+    ] {
+        let expected = (expected.iter().map(|name| name.to_string()).collect(), 0);
+        assert_eq!(library_names(KOTLIN, &source.replace("BODY", body), body), expected, "{body}");
+    }
+}
+
+#[test]
+fn every_supertype_is_told_with_its_arguments() {
+    let source = "import org.data.JpaRepository;\nclass Shop extends Base<Shop> implements Runnable, a.b.Has<Shop> { interface Orders extends JpaRepository<Shop, Long> { } enum Color { RED { } } record Line(int id) { } Object o = new Base() { }; }\nclass Base<T> { }\n";
+    let tree = java(source);
+    let names = |type_name: &str| -> Vec<(String, Vec<String>)> {
+        let supertypes = supertypes(JAVA, &tree, source, type_name).into_iter();
+        supertypes.map(|supertype| (supertype.type_name, supertype.library_names)).collect()
+    };
+    let named = |type_name: &str, library_names: &[&str]| (type_name.to_string(), library_names.iter().map(|name| name.to_string()).collect::<Vec<_>>());
+    let object = named("Object", &["java.lang.Object"]);
+
+    assert_eq!(names("Shop"), [named("Base", &[]), named("Runnable", &["java.lang.Runnable"]), named("Has", &["a.b.Has<Shop>"]), object.clone()]);
+    assert_eq!(names("Shop.Orders"), [named("JpaRepository", &["org.data.JpaRepository<Shop, Long>"]), object.clone()]);
+    assert_eq!(names("Shop.Color"), [named("Enum", &["java.lang.Enum<Shop.Color>"]), object.clone()]);
+    assert_eq!(names("Shop.Line"), [named("Record", &["java.lang.Record"]), object.clone()]);
+    assert_eq!(names(&format!("enum_constant@{}", source.find("RED").unwrap()))[0], named("Shop.Color", &[]));
+    assert_eq!(names(&format!("object_creation_expression@{}", source.find("new Base").unwrap())), [named("Base", &[]), object]);
+    assert!(names("Nowhere").is_empty());
+
+    let source = "class Shop : Base<Shop>(), Runnable\n";
+    let supertypes = supertypes(KOTLIN, &kotlin(source), source, "Shop");
+    assert_eq!(supertypes.iter().map(|supertype| supertype.type_name.as_str()).collect::<Vec<_>>(), ["Base", "Runnable"]);
+}
+
+/// Its names are in full whatever the file imports.
+#[test]
+fn what_a_library_answers_is_read_in_the_file_it_is_about() {
+    let source = "class Shop { class Order { } }\n";
+    let tree = java(source);
+    let read = |written: &str, view| {
+        let found = written_type(JAVA, &tree, source, written, view).unwrap();
+        (found.type_name, found.library_names, found.in_this_file, found.steps.len())
+    };
+    let stream = "java.util.stream.Stream<java.time.LocalDate>";
+    assert_eq!(read(stream, MemberView::Outside), (stream.to_string(), vec![stream.to_string()], true, 0));
+    assert_eq!(read("Shop.Order", MemberView::Outside), ("Shop.Order".to_string(), vec![], true, 0));
+    assert_eq!(read("java.util.Map.Entry", MemberView::Static), ("Map.Entry".to_string(), vec!["java.util.Map.Entry".to_string()], false, 0));
+
+    // And so is what the extension itself knows of such a type.
+    let first = member_type(JAVA, &tree, source, stream, &call("findFirst")).unwrap();
+    assert_eq!(first.type_name, "Optional<java.time.LocalDate>");
+    assert_eq!(first.library_names[1], "java.util.Optional<java.time.LocalDate>");
+}
+
+#[test]
+fn a_java_array_has_a_length() {
+    let source = "class Shop { Shop[] shops; }\n";
+    let members = type_members(JAVA, &java(source), source, "Array<Shop>", MemberView::Outside);
+    let told: Vec<(&str, &str)> = members.iter().map(|member| (member.name.as_str(), member.type_text.as_str())).collect();
+    assert_eq!(told, [("length", "int"), ("clone", "Shop[]")]);
+}
+
+#[test]
+fn a_list_of_members_shows_types_without_their_packages() {
+    use fg_extension::Extension;
+
+    let source = "@lombok.extern.slf4j.Slf4j class Shop { java.util.List<java.time.LocalDate> days() { return null; } }\n";
+    let told = |view| -> Vec<(String, String)> {
+        let members = crate::SpringExtension.type_members(JAVA, &java(source), source, "Shop", view).into_iter();
+        members.map(|member| (member.name, member.type_text)).collect()
+    };
+    let named = |name: &str, type_text: &str| (name.to_string(), type_text.to_string());
+    assert_eq!(told(MemberView::Inside), [named("log", "Logger"), named("days", "List<LocalDate>")]);
+    assert_eq!(told(MemberView::Overridable), [named("days", "java.util.List<java.time.LocalDate>")]);
 }

@@ -31,7 +31,7 @@ use crate::methods::{
 };
 use crate::imports::imported_paths;
 use crate::library_types::{
-    call, is_holder, is_its_receiver, is_made_of_what_is_returned, is_what_is_returned, member_of_holder,
+    call, holds_others, names_in_library, is_holder, is_its_receiver, is_made_of_what_is_returned, is_what_is_returned, member_of_holder,
     name_and_arguments, without_wildcard,
 };
 use crate::lombok_members::generated_type;
@@ -70,11 +70,47 @@ pub fn supertype(language_id: &str, tree: &Tree, source: &str, type_name: &str) 
     }
 }
 
-/// `type_name`'s own members as `view` sees them.
+/// Every type `type_name` extends or implements, the superclass first, then the
+/// ones Java adds: `Enum` to an enum, `Object` to all.
+pub fn supertypes(language_id: &str, tree: &Tree, source: &str, type_name: &str) -> Vec<ReceiverType> {
+    let Some(model) = Model::of(language_id, tree, source) else {
+        return Vec::new();
+    };
+    let Some(declaration) = model.types.find(tree, source, type_name) else {
+        return Vec::new();
+    };
+    let mut written: Vec<String> = match declaration.kind() {
+        // A constant or an entry with a body extends its enum.
+        "enum_constant" | "enum_entry" => supertype(language_id, tree, source, type_name).into_iter().collect(),
+        _ => written_supertypes(declaration).into_iter().map(|written| source[written.byte_range()].to_string()).collect(),
+    };
+    if language_id == JAVA {
+        match declaration.kind() {
+            "enum_declaration" => written.push(format!("java.lang.Enum<{type_name}>")),
+            "record_declaration" => written.push("java.lang.Record".to_string()),
+            _ => {}
+        }
+        written.push("java.lang.Object".to_string());
+    }
+    let view = MemberView::Inherited;
+    written.iter().map(|written| model.receiver(model.type_named(type_name, written), view)).collect()
+}
+
+/// The type `written` stands for, in an answer of the project's library.
+pub fn written_type(language_id: &str, tree: &Tree, source: &str, written: &str, view: MemberView) -> Option<ReceiverType> {
+    let model = Model::of(language_id, tree, source)?;
+    // Not `receiver` with `view`: a name in full has no constant to look for.
+    Some(ReceiverType { view, ..model.receiver(model.type_named("", written), MemberView::Outside) })
+}
+
+/// `type_name`'s own members as `view` sees them. A Java array has two.
 ///
 /// Kotlin has no `Overridable` answer: "Override Method" generates Java, so
 /// nobody asks.
 pub fn type_members(language_id: &str, tree: &Tree, source: &str, type_name: &str, view: MemberView) -> Vec<TypeMember> {
+    if language_id == JAVA && view == MemberView::Outside && type_name.starts_with("Array<") {
+        return array_members(type_name);
+    }
     let (fields, methods) = match (language_id, view) {
         (JAVA, MemberView::Inside) => (
             fields_in_type(tree, source, type_name, true, true),
@@ -115,6 +151,14 @@ pub fn type_members(language_id: &str, tree: &Tree, source: &str, type_name: &st
         .collect()
 }
 
+/// The members of the array `Model::type_named` names `Array<Order>`.
+fn array_members(type_name: &str) -> Vec<TypeMember> {
+    let element = name_and_arguments(type_name).map(|(_, arguments)| arguments[0]).unwrap_or_default();
+    let length = FieldInfo { name: "length".to_string(), java_type: "int".to_string(), is_final: true };
+    let clone = MethodSignature { name: "clone".to_string(), return_type: format!("{element}[]"), params: Vec::new() };
+    vec![field_member(length), method_member(clone)]
+}
+
 /// What is written before a `.` at `byte`, as a type and the members to follow
 /// from it. The type comes from the first word that tells one: `this` is the
 /// type the cursor sits in or, in a Kotlin extension, the one it extends, and in
@@ -123,7 +167,8 @@ pub fn type_members(language_id: &str, tree: &Tree, source: &str, type_name: &st
 /// a type around. Any other word is a variable whose declared type is looked up
 /// (parameter, then local, then field), else, with a capital, a type's own
 /// name, else a member `this` inherits. A package before a type is skipped.
-/// `new Foo()`, Kotlin's `Foo()` and a cast in parentheses tell theirs too.
+/// `new Foo()`, Kotlin's `Foo()`, a cast in parentheses and a string tell
+/// theirs too.
 ///
 /// A variable declared without a type has its value's.
 ///
@@ -157,7 +202,10 @@ const MAX_CHAINS: usize = 256;
 pub fn member_type(language_id: &str, tree: &Tree, source: &str, type_name: &str, step: &MemberStep) -> Option<ReceiverType> {
     let model = Model::of(language_id, tree, source)?;
     if name_and_arguments(type_name).is_some() {
-        return Some(model.receiver(member_of_holder(type_name, step)?, MemberView::Outside));
+        let told = member_of_holder(type_name, step)?;
+        // The type a chain goes through is seldom imported.
+        let is_holder = holds_others(&told);
+        return Some(model.receiver_among(told, MemberView::Outside, is_holder));
     }
     let kind = if step.arguments.is_some() { MemberKind::Method } else { MemberKind::Field };
     let mut members: Vec<TypeMember> = [MemberView::Static, MemberView::Inside]
@@ -250,7 +298,10 @@ impl<'a> Model<'a> {
             let (type_name, view) = match links[at].name {
                 "this" if !outer.is_empty() => (outer.join("."), MemberView::Inside),
                 "this" => return then(self.this(byte, values_left)?, &links[at + 1..]),
-                _ => (supertype(self.language_id, self.tree, self.source, &self.type_around(byte)?)?, MemberView::Inherited),
+                _ => {
+                    let supertypes = supertypes(self.language_id, self.tree, self.source, &self.type_around(byte)?);
+                    return then(supertypes.into_iter().next()?, &links[at + 1..]);
+                }
             };
             return then(self.receiver(type_name, view), &links[at + 1..]);
         }
@@ -486,8 +537,12 @@ impl<'a> Model<'a> {
         this_kotlin(self.tree.root_node().named_descendant_for_byte_range(byte, byte)?, self.source)
     }
 
-    /// The type of `((Foo) bar)` or `(bar as Foo)`, whose `(` is at `start`.
+    /// The type of `((Foo) bar)`, `(bar as Foo)` or a string, which starts at
+    /// `start`.
     fn cast_type(&self, start: usize) -> Option<String> {
+        if self.source[start..].starts_with('"') {
+            return Some("String".to_string());
+        }
         let mut node = self.tree.root_node().descendant_for_byte_range(start, start + 1)?.parent()?;
         while node.kind() == "parenthesized_expression" {
             node = node.named_child(0)?;
@@ -503,29 +558,31 @@ impl<'a> Model<'a> {
 
     /// The type `written` in the body of `type_name` stands for. One of a
     /// library's that holds others keeps its arguments, `List<Shop.Order>`, an
-    /// array being one too: `Array<Order>`.
+    /// array being one too: `Array<Order>`; so does any other this source does
+    /// not declare. A package before it stays.
     fn type_named(&self, type_name: &str, written: &str) -> String {
         let written = without_wildcard(written);
         if let Some(element) = written.strip_suffix("[]") {
             return format!("Array<{}>", self.type_named(type_name, element));
         }
         if let Some((name, arguments)) = name_and_arguments(written) {
-            let name = type_path(name);
-            let is_declared_here = self.types.find(self.tree, self.source, &name).is_some();
-            if !is_declared_here && is_holder(&name, &imported_paths(self.tree.root_node(), self.source, self.language_id)) {
+            let nearest = self.nearest_type(type_name, name);
+            if self.declared(&nearest).is_none() {
                 let arguments: Vec<String> = arguments.iter().map(|written| self.type_named(type_name, written)).collect();
-                return format!("{name}<{}>", arguments.join(", "));
+                return format!("{nearest}<{}>", arguments.join(", "));
             }
+            return nearest;
         }
-        self.nearest_type(type_name, &type_path(&written.replace(['(', ')'], "")))
+        self.nearest_type(type_name, written.replace(['(', ')'], "").trim_end_matches('?'))
     }
 
     /// `written` in the body of `type_name`: a type declared there or in one
     /// around it, else just what it says.
     fn nearest_type(&self, type_name: &str, written: &str) -> String {
+        let types = type_path(written);
         let mut outer = Some(type_name);
         while let Some(path) = outer {
-            let nested = format!("{path}.{written}");
+            let nested = format!("{path}.{types}");
             if self.declared(&nested).is_some() {
                 return nested;
             }
@@ -543,15 +600,26 @@ impl<'a> Model<'a> {
         (self.language_id == JAVA).then(|| generated_type(self.tree, self.source, type_name))?
     }
 
-    fn receiver(&self, type_name: String, view: MemberView) -> ReceiverType {
-        if let Some((name, _)) = name_and_arguments(&type_name) {
+    /// The type `written`, as `type_named` names it.
+    fn receiver(&self, written: String, view: MemberView) -> ReceiverType {
+        self.receiver_among(written, view, false)
+    }
+
+    /// `receiver`, where `written` may be known to be one of the library's
+    /// types that hold others.
+    fn receiver_among(&self, written: String, view: MemberView, is_known_holder: bool) -> ReceiverType {
+        let imports = || imported_paths(self.tree.root_node(), self.source, self.language_id);
+        let (name, arguments) = written.split_at(written.find('<').unwrap_or(written.len()));
+        let path = type_path(name);
+        if name_and_arguments(&written).is_some() && (is_known_holder || is_holder(name, &imports())) {
             // Its arguments are names of this file.
-            let source_name = name.to_string();
-            return ReceiverType { type_name, source_name, view, in_this_file: true, steps: Vec::new() };
+            let library_names = self.library_names(name, arguments, &imports());
+            return ReceiverType { type_name: written, source_name: path, view, in_this_file: true, library_names, steps: Vec::new() };
         }
-        let declared = self.declared(&type_name);
+        let declared = self.declared(&path);
         let in_this_file = declared.is_some();
-        let mut type_name = declared.unwrap_or_else(|| self.imported(&type_name));
+        let mut library_names = if in_this_file { Vec::new() } else { self.library_names(name, arguments, &imports()) };
+        let mut type_name = declared.unwrap_or_else(|| self.imported(&path));
         let mut steps = Vec::new();
         // A constant can be imported by its own name as well as a type.
         if view == MemberView::Static
@@ -559,6 +627,9 @@ impl<'a> Model<'a> {
             && let Some((first, rest)) = type_name.split_once('.')
         {
             steps.extend(rest.split('.').map(|name| MemberStep { arguments: None, ..call(name) }));
+            for name in &mut library_names {
+                name.truncate(name.len() - name.strip_suffix(rest).map_or(0, |_| rest.len() + 1));
+            }
             type_name = first.to_string();
         }
         ReceiverType {
@@ -566,8 +637,15 @@ impl<'a> Model<'a> {
             type_name,
             view,
             in_this_file,
+            library_names,
             steps,
         }
+    }
+
+    /// What the library may know the type `name<arguments>` by.
+    fn library_names(&self, name: &str, arguments: &str, imports: &[String]) -> Vec<String> {
+        let names = names_in_library(name, imports, self.language_id).into_iter();
+        names.map(|name| name + arguments).collect()
     }
 
     /// `type_name` with the types its first one is imported through:
@@ -615,6 +693,7 @@ fn field_member(field: FieldInfo) -> TypeMember {
         type_text: field.java_type,
         params: Vec::new(),
         read_only: field.is_final,
+        is_common: false,
     }
 }
 
@@ -625,6 +704,7 @@ fn type_member((name, keyword): (String, &str)) -> TypeMember {
         type_text: keyword.to_string(),
         params: Vec::new(),
         read_only: false,
+        is_common: false,
     }
 }
 
@@ -635,6 +715,7 @@ fn method_member(method: MethodSignature) -> TypeMember {
         type_text: method.return_type,
         params: method.params,
         read_only: false,
+        is_common: false,
     }
 }
 

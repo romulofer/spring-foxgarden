@@ -9,6 +9,7 @@ fn field(name: &str, java_type: &str, is_final: bool) -> TypeMember {
         type_text: java_type.to_string(),
         params: Vec::new(),
         read_only: is_final,
+        is_common: false,
     }
 }
 
@@ -22,6 +23,7 @@ fn method(name: &str, return_type: &str, params: Vec<(&str, &str)>) -> TypeMembe
             .map(|(t, n)| (t.to_string(), n.to_string()))
             .collect(),
         read_only: false,
+        is_common: false,
     }
 }
 

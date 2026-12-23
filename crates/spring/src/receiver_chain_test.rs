@@ -101,9 +101,17 @@ fn a_link_tells_where_its_last_argument_starts() {
     assert_eq!(links.last().unwrap().last_argument, source.find('{'));
 }
 
+/// Named by nothing, as an expression in parentheses is.
+#[test]
+fn a_string_starts_a_chain() {
+    assert_eq!(java("\"text\".HERE;").as_deref(), Some(""));
+    assert_eq!(java("\"a.b(\".trim().HERE;").as_deref(), Some(" trim/0"));
+    assert_eq!(java("// \"text\".HERE;"), None);
+}
+
 #[test]
 fn anything_else_is_no_chain() {
-    for expression in ["\"text\".HERE;", "1.HERE;", ").HERE;", "[0].HERE;", "items[].HERE;"] {
+    for expression in ["1.HERE;", ").HERE;", "[0].HERE;", "items[].HERE;"] {
         assert_eq!(java(expression), None, "{expression}");
     }
     assert_eq!(kotlin("for (i in 1..foo.HERE)").as_deref(), Some("foo"));

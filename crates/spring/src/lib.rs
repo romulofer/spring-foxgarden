@@ -30,14 +30,17 @@ use fg_extension::{
     AnalyzerFinding, Capability, CommentTokens, AnalyzerRun, BuildProblem, BuildTask, BuildToolHandle, CodeGeneration, CommandSpec, ConfigProperty, Contributions, CoverageReport,
     ArchiveKind, CompanionFile, Extension, ExtensionManifest, FileIcon, LatestVersionSource, ServerInstall, GrammarContribution, GrammarSource, DocStub, HttpRoute, ImportCandidate, ImportEdit, Snippet, InstalledRuntime, LanguageContribution,
     DebugAdapterContribution, DebugAttach, DebugTarget, HostRuntime, LanguageId, LanguageServerContribution, MemberStep, MemberView, NodeKinds, ProjectRelease, ReceiverType, ResolvedServerStart,
-    RunSpec, RunTarget, ScaffoldSpec, ServerStartContext, TestCase, TestFailureLocation, TypeDeclaration, TypeFields,
+    RunSpec, RunTarget, ScaffoldSpec, ServerStartContext, TestCase, TestFailureLocation, TypeDeclaration, TypeFields, TypeLibrary,
     ProjectFix, TypeMember, VirtualDocuments, CURRENT_SCHEMA_VERSION, ProfileRequest,
 };
+
+use crate::jvm_library::JvmLibrary;
 
 mod analyzers;
 mod annotations;
 mod boilerplate;
 pub mod build_tools;
+mod class_file;
 mod code_model;
 mod codegen;
 pub mod config_metadata;
@@ -50,7 +53,10 @@ mod identifier_type;
 mod imports;
 mod doc_stub;
 pub mod java_release;
+mod jar_index;
 mod java_settings;
+mod jimage;
+mod jvm_library;
 mod kotlin_members;
 mod library_types;
 mod lombok;
@@ -63,7 +69,10 @@ mod methods;
 mod snippets;
 mod static_members;
 mod temp_path;
+#[cfg(test)]
+mod test_classes;
 mod type_names;
+mod type_signature;
 mod unchecked;
 pub mod run;
 mod profiler;
@@ -258,6 +267,7 @@ impl Extension for SpringExtension {
             }],
             scaffolds: scaffold::contributions(),
             http_route_languages: vec![JAVA.to_string(), KOTLIN.to_string()],
+            type_library_languages: vec![JAVA.to_string(), KOTLIN.to_string()],
             source_root_dir_names: vec!["java".to_string(), "kotlin".to_string()],
             workspace_edit_commands: vec!["java.apply.workspaceEdit".to_string()],
             save_actions: Vec::new(),
@@ -433,7 +443,14 @@ impl Extension for SpringExtension {
         type_name: &str,
         view: MemberView,
     ) -> Vec<TypeMember> {
-        code_model::type_members(language_id, tree, source, type_name, view)
+        let mut members = code_model::type_members(language_id, tree, source, type_name, view);
+        // An override is written out, so it keeps the packages; a list is read.
+        if view != MemberView::Overridable {
+            for member in &mut members {
+                member.type_text = type_signature::without_packages(&member.type_text);
+            }
+        }
+        members
     }
 
     fn receiver_type(
@@ -456,6 +473,25 @@ impl Extension for SpringExtension {
         step: &MemberStep,
     ) -> Option<ReceiverType> {
         code_model::member_type(language_id, tree, source, type_name, step)
+    }
+
+    fn supertypes(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, type_name: &str) -> Vec<ReceiverType> {
+        code_model::supertypes(language_id, tree, source, type_name)
+    }
+
+    fn written_type(
+        &self,
+        language_id: &str,
+        tree: &tree_sitter::Tree,
+        source: &str,
+        written: &str,
+        view: MemberView,
+    ) -> Option<ReceiverType> {
+        code_model::written_type(language_id, tree, source, written, view)
+    }
+
+    fn type_library(&self, project_root: &Path, classpath: &[PathBuf]) -> Option<std::sync::Arc<dyn TypeLibrary>> {
+        Some(std::sync::Arc::new(JvmLibrary::open(project_root, classpath, installed_jdk_homes)?))
     }
 
     fn debug_variable_path(
@@ -1074,13 +1110,20 @@ fn installed_runtimes_snapshot() -> Vec<InstalledRuntime> {
     Vec::new()
 }
 
-fn scan_installed_runtimes() -> Vec<InstalledRuntime> {
+/// The home of every JDK found on this machine, `JAVA_HOME`'s and the one on
+/// the `PATH` before the others, and those without a compiler last.
+fn installed_jdk_homes() -> Vec<PathBuf> {
     let mut candidates = jdk_home_candidates(
         std::env::var_os("JAVA_HOME").map(PathBuf::from),
         java_on_path(),
         &jdk_search_roots(),
     );
     compilers_first(&mut candidates);
+    candidates
+}
+
+fn scan_installed_runtimes() -> Vec<InstalledRuntime> {
+    let candidates = installed_jdk_homes();
     let mut runtimes: Vec<InstalledRuntime> = Vec::new();
     for home in candidates {
         let Some(major) = java_major_at(&home) else {

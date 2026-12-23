@@ -1,7 +1,7 @@
 use fg_extension::{Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
-use crate::lombok_members::FieldDefaults;
+use crate::lombok_members::{FieldDefaults, logger};
 use crate::methods::formal_parameter;
 use crate::type_names::JAVA_TYPES;
 
@@ -174,7 +174,7 @@ pub(crate) fn record_components(type_node: Node, source: &str) -> Vec<FieldInfo>
 /// type have," as opposed to `java_classes_with_fields`'s "every class
 /// that has fields" whole-file listing. `include_static` and
 /// `include_private` are threaded straight through to `fields_in_class_body`.
-/// A record's components count as private.
+/// A record's components count as private, and so does the logger Lombok adds.
 pub fn fields_in_type(
     tree: &Tree,
     source: &str,
@@ -191,6 +191,9 @@ pub fn fields_in_type(
     }
     if let Some(body) = type_body_java(type_node) {
         fields.extend(fields_in_class_body(body, source, include_static, include_private));
+    }
+    if include_static && include_private && !fields.iter().any(|field| field.name == "log") {
+        fields.extend(logger(tree, source, type_node));
     }
     fields
 }

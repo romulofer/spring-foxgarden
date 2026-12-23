@@ -10,7 +10,7 @@ use tree_sitter::{Node, Tree};
 /// One link of a chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Link<'a> {
-    /// Empty for an expression in parentheses.
+    /// Empty for an expression in parentheses or a string.
     pub name: &'a str,
     /// Where the name starts, or an index's `[`.
     pub start: usize,
@@ -73,6 +73,15 @@ impl<'a> Text<'_, 'a> {
                 arguments: Some(index.arguments),
                 last_argument: Some(index.last_argument),
             });
+        }
+        if written.ends_with('"') {
+            // The quote is a node of its own, in the string's.
+            let mut node = self.node_before(written.len())?;
+            while let Some(parent) = node.parent().filter(|parent| parent.kind().contains("string")) {
+                node = parent;
+            }
+            let is_string = node.kind().contains("string") && node.end_byte() == written.len();
+            return is_string.then_some(Link { name: "", start: node.start_byte(), arguments: None, last_argument: None });
         }
         // Kotlin's lambda after the parentheses, or without them.
         let lambda = self.open_bracket(written.len(), '{', '}').map(|lambda| lambda.open);

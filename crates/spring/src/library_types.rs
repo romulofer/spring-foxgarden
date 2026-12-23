@@ -4,7 +4,10 @@
 //! the names of its members. Only those are known: a member that gives
 //! anything else is not answered.
 
-use fg_extension::MemberStep;
+use fg_extension::{MemberStep, ReceiverType};
+
+use crate::KOTLIN;
+use crate::type_names::type_path;
 
 /// How a library type holds the ones it is written with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,8 +64,12 @@ fn holds(name: &str) -> Option<(Holds, bool)> {
 }
 
 /// Whether `name` is a library type that holds others, in a file with
-/// `imports`.
+/// `imports`. A name with its package says so by itself.
 pub(crate) fn is_holder(name: &str, imports: &[String]) -> bool {
+    let types = type_path(name);
+    if types != name {
+        return holds(&types).is_some() && LIBRARY_PACKAGES.iter().any(|package| name.starts_with(package));
+    }
     let first = name.split('.').next();
     let import = imports.iter().find(|path| path.rsplit('.').next() == first);
     holds(name).is_some_and(|(_, needs_import)| match import {
@@ -70,6 +77,65 @@ pub(crate) fn is_holder(name: &str, imports: &[String]) -> bool {
         None => !needs_import,
     })
 }
+
+/// Whether `written` is, by its name alone, a library type that holds others.
+pub(crate) fn holds_others(written: &str) -> bool {
+    name_and_arguments(written).is_some_and(|(name, _)| holds(&type_path(name)).is_some())
+}
+
+/// The names in full that `name`, as written in a file with `imports`, may
+/// stand for among the library's types, the likeliest first. An import decides
+/// it when there is one.
+pub(crate) fn names_in_library(name: &str, imports: &[String], language_id: &str) -> Vec<String> {
+    let first = name.split('.').next().unwrap_or(name);
+    if !first.starts_with(char::is_uppercase) {
+        return if name.contains('.') { vec![name.to_string()] } else { Vec::new() };
+    }
+    let imported = imports.iter().find_map(|path| {
+        let (path, called) = path.split_once(" as ").unwrap_or((path, path.rsplit('.').next()?));
+        (called.trim() == first).then(|| path.trim_end())
+    });
+    let mut names: Vec<String> = match imported {
+        Some(path) => vec![path.to_string() + &name[first.len()..]],
+        None => {
+            let packages = imports.iter().filter_map(|path| path.strip_suffix(".*"));
+            let known = package_of(name).filter(|known| packages.clone().all(|package| package != *known));
+            packages.chain(["java.lang"]).chain(known).map(|package| format!("{package}.{name}")).collect()
+        }
+    };
+    if language_id == KOTLIN {
+        // Without an import these are `kotlin.String` and its like.
+        let is_shadowed = |name: &String| KOTLINS_OWN.contains(&name.as_str());
+        if names.iter().any(is_shadowed) {
+            names.clear();
+        }
+    }
+    names
+}
+
+/// The package of a type that a chain can lead to without its name being
+/// written: `Stream` of `orders.stream()`.
+fn package_of(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "ArrayDeque" | "ArrayList" | "Collection" | "Deque" | "HashMap" | "HashSet" | "Iterator" | "LinkedHashMap"
+        | "LinkedHashSet" | "LinkedList" | "List" | "ListIterator" | "Map" | "Map.Entry" | "Optional"
+        | "PriorityQueue" | "Queue" | "Set" | "SortedMap" | "SortedSet" | "TreeMap" | "TreeSet" => "java.util",
+        "Stream" => "java.util.stream",
+        "CompletableFuture" => "java.util.concurrent",
+        "Page" | "Slice" => "org.springframework.data.domain",
+        "Flux" | "Mono" => "reactor.core.publisher",
+        _ => return None,
+    })
+}
+
+/// The JDK's types that Kotlin has its own instead of, with other members.
+const KOTLINS_OWN: &[&str] = &[
+    "java.lang.Boolean", "java.lang.Byte", "java.lang.CharSequence", "java.lang.Character", "java.lang.Cloneable",
+    "java.lang.Comparable", "java.lang.Double", "java.lang.Enum", "java.lang.Float", "java.lang.Integer",
+    "java.lang.Iterable", "java.lang.Long", "java.lang.Number", "java.lang.Object", "java.lang.Short",
+    "java.lang.String", "java.lang.Throwable", "java.util.Collection", "java.util.Iterator", "java.util.List",
+    "java.util.ListIterator", "java.util.Map", "java.util.Map.Entry", "java.util.Set",
+];
 
 /// `List` and `Order` of `List<Order>`, a wildcard before it and Kotlin's `?`
 /// after it aside. `None` for a type written without arguments.
@@ -110,6 +176,8 @@ pub(crate) fn member_of_holder(holder: &str, step: &MemberStep) -> Option<String
 
 fn told_by_holder(holder: &str, step: &MemberStep) -> Option<String> {
     let (name, arguments) = name_and_arguments(holder)?;
+    let name = type_path(name);
+    let name = name.as_str();
     let member = property_name(step);
     let first = *arguments.first()?;
     match holds(name)?.0 {
@@ -190,7 +258,16 @@ fn member_of_values<'a>(name: &'a str, member: &str, arguments: Option<usize>) -
 /// The type of what the function given to `step` returns, `?` when that is not
 /// known.
 fn returned(step: &MemberStep) -> &str {
-    step.returns.as_ref().map_or(UNKNOWN, |returns| &returns.type_name)
+    step.returns.as_ref().map_or(UNKNOWN, |returns| name_in_full(returns))
+}
+
+/// `type_` by the name a library knows it by, once that is settled: its package
+/// may not be imported where the name is read next.
+pub(crate) fn name_in_full(type_: &ReceiverType) -> &str {
+    match &type_.library_names[..] {
+        [name] => name,
+        _ => &type_.type_name,
+    }
 }
 
 const UNKNOWN: &str = "?";

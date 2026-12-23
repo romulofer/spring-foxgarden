@@ -38,6 +38,7 @@ impl Extension for SpringExtension {
 | Scaffolds | New Maven/Gradle projects in Java or Kotlin |
 | Run and debug | Run markers on `main` entry points, and on JUnit/TestNG test classes and `@Test`-style methods (Java and Kotlin; nested classes as `Outer$Inner`); a marker's single test or class runs through Maven's `-Dtest` or Gradle's `--tests` (`jvmTest` in a multiplatform module). Debug support for Java |
 | Type model | Enclosing type, supertype, members, receiver resolution (dot-completion), and code generation: accessors, constructor, `toString`, `equals`/`hashCode`, overrides |
+| Library types | Members of the JDK's and the dependencies' types, read from their class files when asked for (`lib/modules`, `rt.jar`, `ct.sym` for an older release, jars), with type arguments filled in; Kotlin sees getters as properties |
 | Imports | Spring and Lombok annotation candidates after `@` (Lombok's in Java only) and the `import` edit that makes one resolve |
 | Doc comments | Javadoc and KDoc skeletons (`@param`, `@return`, `@throws` for checked exceptions, type parameters) |
 | Editing aids | Live templates and reserved words for both languages; new-file templates (class plus `package` line) |

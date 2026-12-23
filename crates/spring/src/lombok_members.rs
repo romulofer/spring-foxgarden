@@ -1,5 +1,5 @@
 //! The members Lombok adds to a Java type when it is compiled: accessors,
-//! `with` methods, static factories and builders. No source declares them, so
+//! `with` methods, static factories, builders and loggers. No source declares them, so
 //! they are worked out here from the annotations, as Lombok 1.18 does.
 //!
 //! An annotation counts only when the file's imports make it Lombok's: `@Value`
@@ -10,7 +10,7 @@ use std::ops::Range;
 use tree_sitter::{Node, Tree};
 
 use crate::JAVA;
-use crate::fields::{body_members, declared_type, has_modifier, type_body_java};
+use crate::fields::{FieldInfo, body_members, declared_type, has_modifier, type_body_java};
 use crate::imports::imported_paths;
 use crate::library_types::name_and_arguments;
 use crate::methods::{MethodSignature, formal_parameter};
@@ -121,6 +121,25 @@ pub(crate) fn generated_type(tree: &Tree, source: &str, type_name: &str) -> Opti
 pub(crate) fn generated_types(tree: &Tree, source: &str, type_node: Node) -> Vec<String> {
     let builders = Lombok::of(tree, source).map(|lombok| lombok.builders(type_node));
     builders.unwrap_or_default().into_iter().map(|builder| builder.class_name).collect()
+}
+
+/// The annotations that add a logger, each with the type of its `log` field.
+const LOGGERS: &[(&str, &str)] = &[
+    ("Slf4j", "org.slf4j.Logger"),
+    ("Log4j2", "org.apache.logging.log4j.Logger"),
+    ("Log", "java.util.logging.Logger"),
+    ("CommonsLog", "org.apache.commons.logging.Log"),
+    ("Log4j", "org.apache.log4j.Logger"),
+    ("XSlf4j", "org.slf4j.ext.XLogger"),
+    ("JBossLog", "org.jboss.logging.Logger"),
+    ("Flogger", "com.google.common.flogger.FluentLogger"),
+];
+
+/// The `log` field `@Slf4j` and its like add to `type_node`.
+pub(crate) fn logger(tree: &Tree, source: &str, type_node: Node) -> Option<FieldInfo> {
+    let lombok = Lombok::of(tree, source)?;
+    let (_, logger) = LOGGERS.iter().find(|(name, _)| lombok.annotation(type_node, name).is_some())?;
+    Some(FieldInfo { name: "log".to_string(), java_type: logger.to_string(), is_final: true })
 }
 
 /// Whether every member of `type_node` is static, as `@UtilityClass` makes them.

@@ -239,3 +239,19 @@ fn unfinished_code_is_no_problem() {
         }
     }
 }
+
+#[test]
+fn a_logging_annotation_adds_a_log_to_the_class_itself() {
+    let log = |code: &str| {
+        let source = format!("import lombok.extern.slf4j.Slf4j;\nimport lombok.extern.java.*;\n{code}\n");
+        let fields = fields_in_type(&parse(&source), &source, "A", true, true);
+        fields.into_iter().find(|field| field.name == "log").map(|field| field.java_type)
+    };
+    assert_eq!(log("@Slf4j class A { }").as_deref(), Some("org.slf4j.Logger"));
+    assert_eq!(log("@Log class A { }").as_deref(), Some("java.util.logging.Logger"));
+    assert_eq!(log("@Slf4j class A { int log; }").as_deref(), Some("int"));
+    let others = "import shop.Slf4j;\nimport lombok.Data;\n@Slf4j class A { }\n";
+    assert!(fields_in_type(&parse(others), others, "A", true, true).is_empty(), "not Lombok's");
+    let source = "@lombok.extern.slf4j.Slf4j class A { }\n";
+    assert!(fields_in_type(&parse(source), source, "A", false, false).is_empty(), "it is private");
+}
