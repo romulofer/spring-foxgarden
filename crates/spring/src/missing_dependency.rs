@@ -17,6 +17,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 
 use crate::maven::parse_pom;
+use crate::java_settings::JavaSettings;
 use crate::{JAVA, KOTLIN, annotations, java_release, lombok};
 
 const GRADLE_FILES: [&str; 2] = ["build.gradle", "build.gradle.kts"];
@@ -26,7 +27,7 @@ const LOMBOK_VERSION: &str = "1.18.48";
 
 /// The first release whose `javac` runs a processor found on the classpath
 /// only when told to.
-const PROCESSING_OFF_BY_DEFAULT: u32 = 23;
+pub(crate) const PROCESSING_OFF_BY_DEFAULT: u32 = 23;
 
 /// How a dependency is used, which decides its Maven scope and its Gradle
 /// configuration.
@@ -38,11 +39,11 @@ enum Usage {
     AnnotationProcessor,
 }
 
-struct Library {
+pub(crate) struct Library {
     /// The packages it provides, their subpackages included.
     packages: &'static [&'static str],
     group: &'static str,
-    artifact: &'static str,
+    pub artifact: &'static str,
     usage: Usage,
     /// Written when nothing manages the version. `None`: offered only where
     /// Spring Boot does.
@@ -56,14 +57,16 @@ const WEB_STARTER_BOOT_4: &str = "spring-boot-starter-webmvc";
 
 const TEST_STARTER: &str = "spring-boot-starter-test";
 
+pub(crate) const LOMBOK: Library = Library {
+    packages: &["lombok"],
+    group: "org.projectlombok",
+    artifact: "lombok",
+    usage: Usage::AnnotationProcessor,
+    version: Some(LOMBOK_VERSION),
+};
+
 const LIBRARIES: &[Library] = &[
-    Library {
-        packages: &["lombok"],
-        group: "org.projectlombok",
-        artifact: "lombok",
-        usage: Usage::AnnotationProcessor,
-        version: Some(LOMBOK_VERSION),
-    },
+    LOMBOK,
     starter(&["org.springframework.web", "org.springframework.http"], "spring-boot-starter-web", Usage::Compile),
     starter(&["org.springframework.web.reactive"], "spring-boot-starter-webflux", Usage::Compile),
     starter(&["jakarta.persistence", "org.springframework.data.jpa"], "spring-boot-starter-data-jpa", Usage::Compile),
@@ -418,12 +421,18 @@ fn static_imports(language_id: &str, file: &Path, source: &str, byte: usize) -> 
 /// when it already has it, or cannot be edited safely. Also for a fix that
 /// names no file, which only imports: `text` is then no build file to touch.
 pub fn apply(fix: &ProjectFix, text: &str) -> Option<String> {
+    let module = fix.file.as_deref()?.parent()?;
+    apply_with(fix, text, JavaSettings::load_for_maven_module(module).compiler_major())
+}
+
+/// `apply`, where the build runs on a JDK of release `compiler`.
+fn apply_with(fix: &ProjectFix, text: &str, compiler: Option<u32>) -> Option<String> {
     let file = fix.file.as_deref()?;
     let library = LIBRARIES.iter().find(|library| library.artifact == fix.id)?;
     let build = Build::around(file, text)?;
     let artifact = build.artifact_to_add(library)?;
     match build.tool {
-        Tool::Maven => add_to_pom(text, library, artifact, &build),
+        Tool::Maven => add_to_pom(text, library, artifact, &build, compiler),
         Tool::Gradle => add_to_gradle(text, library, artifact, &build, file.extension().is_some_and(|e| e == "kts")),
     }
 }
@@ -535,7 +544,7 @@ fn is_test_source(file: &Path) -> bool {
 }
 
 /// The build file of the module `dir` is in: the nearest one up.
-fn module_build_file(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn module_build_file(dir: &Path) -> Option<PathBuf> {
     dir.ancestors().find_map(build_file_in)
 }
 
@@ -548,23 +557,23 @@ fn build_file_in(dir: &Path) -> Option<PathBuf> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tool {
+pub(crate) enum Tool {
     Maven,
     Gradle,
 }
 
 /// A module's build file and those of the folders above it, which a
 /// multi-module build shares dependencies and versions through.
-struct Build {
-    tool: Tool,
+pub(crate) struct Build {
+    pub tool: Tool,
     /// The module's own first.
-    texts: Vec<String>,
-    dirs: Vec<PathBuf>,
+    pub texts: Vec<String>,
+    pub dirs: Vec<PathBuf>,
 }
 
 impl Build {
     /// `None` for a build file this module has no safe edit for.
-    fn around(build_file: &Path, text: &str) -> Option<Self> {
+    pub fn around(build_file: &Path, text: &str) -> Option<Self> {
         let tool = if build_file.file_name()? == "pom.xml" { Tool::Maven } else { Tool::Gradle };
         // A Kotlin Multiplatform module declares dependencies per source set.
         if tool == Tool::Gradle && text.contains("multiplatform") {
@@ -598,25 +607,31 @@ impl Build {
     /// Whether the module or one it inherits from declares `artifact`. `None`
     /// when a POM cannot be read.
     fn declares(&self, artifact: &str) -> Option<bool> {
-        for text in &self.texts {
-            let declared = match self.tool {
-                Tool::Maven => {
-                    let dependencies = parse_pom(text).ok()?.dependencies;
-                    dependencies.iter().any(|d| d.artifact_id == artifact || brings_in(&d.artifact_id, artifact))
-                }
-                // Also a version catalog's `libs.lombok` and Lombok's own
-                // Gradle plugin.
-                Tool::Gradle => {
-                    let code = without_comments(text);
-                    let mut words = code.split(|c: char| !c.is_alphanumeric() && c != '-');
-                    mentions(&code, artifact) || words.any(|word| brings_in(word, artifact))
-                }
-            };
-            if declared {
+        for at in 0..self.texts.len() {
+            if self.declares_in(at, artifact)? {
                 return Some(true);
             }
         }
         Some(false)
+    }
+
+    /// Whether the build file `at` declares `artifact`. `None` when it is a POM
+    /// that cannot be read.
+    pub fn declares_in(&self, at: usize, artifact: &str) -> Option<bool> {
+        let text = &self.texts[at];
+        Some(match self.tool {
+            Tool::Maven => {
+                let dependencies = parse_pom(text).ok()?.dependencies;
+                dependencies.iter().any(|d| d.artifact_id == artifact || brings_in(&d.artifact_id, artifact))
+            }
+            // Also a version catalog's `libs.lombok` and Lombok's own
+            // Gradle plugin.
+            Tool::Gradle => {
+                let code = without_comments(text);
+                let mut words = code.split(|c: char| !c.is_alphanumeric() && c != '-');
+                mentions(&code, artifact) || words.any(|word| brings_in(word, artifact))
+            }
+        })
     }
 
     /// Whether it declares by itself the library of the test starter's that
@@ -696,27 +711,43 @@ fn line_ending(text: &str) -> &'static str {
     if text.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
+const COMPILER_PLUGIN: &str = "maven-compiler-plugin";
+
 /// Where the elements an edit needs are in a POM, as byte offsets.
 #[derive(Default)]
-struct PomLayout {
+pub(crate) struct PomLayout {
     /// The project's own dependencies: not `<dependencyManagement>`'s, a
     /// plugin's or a profile's.
     dependencies_start: Option<usize>,
     dependencies_end: Option<usize>,
-    properties_end: Option<usize>,
     /// Every `</annotationProcessorPaths>` of the project's own build.
-    processor_paths_ends: Vec<usize>,
+    pub processor_paths_ends: Vec<usize>,
     build_start: Option<usize>,
+    build_end: Option<usize>,
+    /// `</plugins>` of the build itself, not of its `<pluginManagement>`.
+    plugins_end: Option<usize>,
+    compiler_plugin: Option<PluginLayout>,
     project_end: Option<usize>,
     /// `<proc>` or `<maven.compiler.proc>`: the project already says whether
     /// to run annotation processors.
-    says_proc: bool,
+    pub says_proc: bool,
 }
 
-fn pom_layout(xml: &str) -> Option<PomLayout> {
+/// Where one of the build's `<plugin>`s ends.
+#[derive(Default)]
+struct PluginLayout {
+    end: usize,
+    configuration_end: Option<usize>,
+    /// It has a `<configuration/>`, with no end tag to write before.
+    is_configuration_empty: bool,
+}
+
+pub(crate) fn pom_layout(xml: &str) -> Option<PomLayout> {
     let mut reader = Reader::from_str(xml);
     let mut path: Vec<String> = Vec::new();
     let mut layout = PomLayout::default();
+    let mut plugin = PluginLayout::default();
+    let (mut content_start, mut is_compiler) = (0, false);
     loop {
         let start = reader.buffer_position() as usize;
         let event = reader.read_event().ok()?;
@@ -724,9 +755,11 @@ fn pom_layout(xml: &str) -> Option<PomLayout> {
             Event::Eof => break,
             Event::Start(element) => {
                 path.push(String::from_utf8_lossy(element.local_name().as_ref()).into_owned());
+                content_start = reader.buffer_position() as usize;
                 let names: Vec<&str> = path.iter().map(String::as_str).collect();
                 match names.as_slice() {
                     ["project", "build"] => layout.build_start = Some(start),
+                    ["project", "build", "plugins", "plugin"] => (plugin, is_compiler) = (PluginLayout::default(), false),
                     ["project", "dependencies"] => layout.dependencies_start = Some(start),
                     ["project", "build", .., "proc"] | ["project", "properties", "maven.compiler.proc"] => {
                         layout.says_proc = true;
@@ -735,13 +768,28 @@ fn pom_layout(xml: &str) -> Option<PomLayout> {
                 }
             }
             // Rare enough not to have an edit of its own.
-            Event::Empty(element) if path == ["project"] && element.local_name().as_ref() == b"dependencies" => return None,
+            Event::Empty(element) if path == ["project"] && matches!(element.local_name().as_ref(), b"dependencies" | b"build") => {
+                return None;
+            }
+            Event::Empty(element) if path == ["project", "build"] && element.local_name().as_ref() == b"plugins" => return None,
+            Event::Empty(element) if path == ["project", "build", "plugins", "plugin"] => {
+                plugin.is_configuration_empty |= element.local_name().as_ref() == b"configuration";
+            }
             Event::End(_) => {
                 let names: Vec<&str> = path.iter().map(String::as_str).collect();
                 match names.as_slice() {
                     ["project"] => layout.project_end = Some(start),
                     ["project", "dependencies"] => layout.dependencies_end = Some(start),
-                    ["project", "properties"] => layout.properties_end = Some(start),
+                    ["project", "build"] => layout.build_end = Some(start),
+                    ["project", "build", "plugins"] => layout.plugins_end = Some(start),
+                    ["project", "build", "plugins", "plugin", "artifactId"] => {
+                        is_compiler = xml[content_start..start].trim() == COMPILER_PLUGIN;
+                    }
+                    ["project", "build", "plugins", "plugin", "configuration"] => plugin.configuration_end = Some(start),
+                    ["project", "build", "plugins", "plugin"] if is_compiler => {
+                        plugin.end = start;
+                        layout.compiler_plugin = Some(std::mem::take(&mut plugin));
+                    }
                     ["project", "build", .., "annotationProcessorPaths"] => layout.processor_paths_ends.push(start),
                     _ => {}
                 }
@@ -754,7 +802,7 @@ fn pom_layout(xml: &str) -> Option<PomLayout> {
 }
 
 /// One change to a build file: `text` in place of `range`.
-struct Splice {
+pub(crate) struct Splice {
     range: Range<usize>,
     text: String,
 }
@@ -762,7 +810,7 @@ struct Splice {
 /// `lines` as the last children of the element whose end tag starts at
 /// `end`, each one level (`unit`) further in than that tag. A line's own
 /// leading tabs are more levels.
-fn insert_before_end_tag(text: &str, end: usize, unit: &str, lines: &[String]) -> Splice {
+pub(crate) fn insert_before_end_tag(text: &str, end: usize, unit: &str, lines: &[String]) -> Splice {
     let newline = line_ending(text);
     let line_start = text[..end].rfind('\n').map_or(0, |at| at + 1);
     let before = &text[line_start..end];
@@ -786,11 +834,9 @@ fn insert_before_end_tag(text: &str, end: usize, unit: &str, lines: &[String]) -
     }
 }
 
-fn add_to_pom(xml: &str, library: &Library, artifact: &str, build: &Build) -> Option<String> {
+fn add_to_pom(xml: &str, library: &Library, artifact: &str, build: &Build, compiler: Option<u32>) -> Option<String> {
     let layout = pom_layout(xml)?;
-    let project_end = layout.project_end?;
     let unit = pom_indent(xml);
-    let newline = line_ending(xml);
     let version = build.version_to_write(library);
 
     let mut dependency = vec![
@@ -806,32 +852,10 @@ fn add_to_pom(xml: &str, library: &Library, artifact: &str, build: &Build) -> Op
     }
     dependency.push("</dependency>".to_string());
 
-    // Where an element the project does not have yet goes: before this one,
-    // else at the end of the project.
-    let next = layout.dependencies_start.or(layout.build_start);
-    let new_element = |name: &str, children: &[String]| {
-        let children: String = children
-            .iter()
-            .map(|line| {
-                let content = line.trim_start_matches('\t');
-                format!("{}{content}{newline}", unit.repeat(2 + line.len() - content.len()))
-            })
-            .collect();
-        let element = format!("<{name}>{newline}{children}{unit}</{name}>");
-        let at = next.unwrap_or(project_end);
-        Splice {
-            range: at..at,
-            text: match next {
-                Some(_) => format!("{element}{newline}{unit}"),
-                None => format!("{unit}{element}{newline}"),
-            },
-        }
-    };
-
     // Several at one place end up in the reverse of the order listed here.
     let mut splices = vec![match layout.dependencies_end {
         Some(end) => insert_before_end_tag(xml, end, &unit, &dependency),
-        None => new_element("dependencies", &dependency),
+        None => new_element(xml, &layout, "dependencies", &dependency)?,
     }];
 
     if library.usage == Usage::AnnotationProcessor {
@@ -842,29 +866,96 @@ fn add_to_pom(xml: &str, library: &Library, artifact: &str, build: &Build) -> Op
             // property is named.
             let from_boot_parent = build.texts.iter().any(|text| text.contains("spring-boot-starter-parent"));
             let version = version.or(from_boot_parent.then_some("${lombok.version}"));
-            let mut path = vec![
-                "<path>".to_string(),
-                format!("\t<groupId>{}</groupId>", library.group),
-                format!("\t<artifactId>{artifact}</artifactId>"),
-            ];
-            path.extend(version.map(|version| format!("\t<version>{version}</version>")));
-            path.push("</path>".to_string());
+            let path = processor_path(version);
             for end in layout.processor_paths_ends {
                 splices.push(insert_before_end_tag(xml, end, &unit, &path));
             }
-        } else if !layout.says_proc && build.release().is_some_and(|release| release >= PROCESSING_OFF_BY_DEFAULT) {
-            let property = "<maven.compiler.proc>full</maven.compiler.proc>".to_string();
-            splices.push(match layout.properties_end {
-                Some(end) => insert_before_end_tag(xml, end, &unit, &[property]),
-                None => new_element("properties", &[property]),
-            });
+        } else if !layout.says_proc
+            && [build.release(), compiler].into_iter().flatten().any(|release| release >= PROCESSING_OFF_BY_DEFAULT)
+        {
+            // First: a new `<build>` then comes after new `<dependencies>`.
+            splices.splice(0..0, processing_turned_on(xml, &layout));
         }
     }
     Some(splice_all(xml, splices))
 }
 
+/// Lombok among the `<annotationProcessorPaths>`.
+pub(crate) fn processor_path(version: Option<&str>) -> Vec<String> {
+    let mut path = vec![
+        "<path>".to_string(),
+        format!("\t<groupId>{}</groupId>", LOMBOK.group),
+        format!("\t<artifactId>{}</artifactId>", LOMBOK.artifact),
+    ];
+    path.extend(version.map(|version| format!("\t<version>{version}</version>")));
+    path.push("</path>".to_string());
+    path
+}
+
+/// What has `javac` run the processors on the classpath, in the compiler
+/// plugin's own configuration: the property `maven.compiler.proc` says the same
+/// only from version 3.13 of the plugin on, and Maven 3.9.3 still brings 3.11.
+pub(crate) fn processing_turned_on(xml: &str, layout: &PomLayout) -> Option<Splice> {
+    let mut lines = vec!["<proc>full</proc>".to_string()];
+    let mut wrap = |element: &str, before: &[String]| {
+        let inside = before.iter().chain(&lines).map(|line| format!("\t{line}"));
+        lines = [format!("<{element}>")].into_iter().chain(inside).chain([format!("</{element}>")]).collect();
+    };
+    let end = match &layout.compiler_plugin {
+        Some(plugin) if plugin.is_configuration_empty => return None,
+        Some(plugin) => plugin.configuration_end.unwrap_or_else(|| {
+            wrap("configuration", &[]);
+            plugin.end
+        }),
+        None => {
+            wrap("configuration", &[]);
+            let name = [
+                "<groupId>org.apache.maven.plugins</groupId>".to_string(),
+                format!("<artifactId>{COMPILER_PLUGIN}</artifactId>"),
+            ];
+            wrap("plugin", &name);
+            match (layout.plugins_end, layout.build_end) {
+                (Some(end), _) => end,
+                (None, Some(end)) => {
+                    wrap("plugins", &[]);
+                    end
+                }
+                (None, None) => {
+                    wrap("plugins", &[]);
+                    wrap("build", &[]);
+                    layout.project_end?
+                }
+            }
+        }
+    };
+    Some(insert_before_end_tag(xml, end, &pom_indent(xml), &lines))
+}
+
+/// An element the project does not have yet, with `children` in it: before its
+/// dependencies or its build, else at its end.
+fn new_element(xml: &str, layout: &PomLayout, name: &str, children: &[String]) -> Option<Splice> {
+    let (unit, newline) = (pom_indent(xml), line_ending(xml));
+    let next = layout.dependencies_start.or(layout.build_start);
+    let children: String = children
+        .iter()
+        .map(|line| {
+            let content = line.trim_start_matches('\t');
+            format!("{}{content}{newline}", unit.repeat(2 + line.len() - content.len()))
+        })
+        .collect();
+    let element = format!("<{name}>{newline}{children}{unit}</{name}>");
+    let at = next.or(layout.project_end)?;
+    Some(Splice {
+        range: at..at,
+        text: match next {
+            Some(_) => format!("{element}{newline}{unit}"),
+            None => format!("{unit}{element}{newline}"),
+        },
+    })
+}
+
 /// The POM's own indentation: what its first indented element starts with.
-fn pom_indent(xml: &str) -> String {
+pub(crate) fn pom_indent(xml: &str) -> String {
     xml.lines()
         .skip_while(|line| !line.contains("<project"))
         .find_map(|line| {
@@ -875,7 +966,7 @@ fn pom_indent(xml: &str) -> String {
         .unwrap_or_else(|| "    ".to_string())
 }
 
-fn splice_all(text: &str, mut splices: Vec<Splice>) -> String {
+pub(crate) fn splice_all(text: &str, mut splices: Vec<Splice>) -> String {
     splices.sort_by_key(|splice| std::cmp::Reverse(splice.range.start));
     let mut out = text.to_string();
     for splice in splices {
@@ -966,7 +1057,7 @@ fn dependencies_block(code: &str) -> Option<Range<usize>> {
 }
 
 /// `text` with each comment's bytes replaced by spaces, line breaks kept.
-fn without_comments(text: &str) -> String {
+pub(crate) fn without_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.char_indices().peekable();
     let mut quote = None;

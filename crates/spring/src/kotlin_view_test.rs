@@ -150,6 +150,7 @@ fn a_chain_goes_through_kotlins_types_and_functions() {
                 in_this_file: false,
                 library_names: Vec::new(),
                 steps: Vec::new(),
+                is_the_receivers: false,
             })
         });
         let step = MemberStep { arguments, returns, ..call(name) };
@@ -203,6 +204,7 @@ fn a_call_gives_what_the_values_it_is_given_tell() {
                 in_this_file: false,
                 library_names: Vec::new(),
                 steps: Vec::new(),
+                is_the_receivers: false,
             }),
         });
         MemberStep { arguments: Some(given.len()), given: given.collect(), ..call(name) }
@@ -289,4 +291,24 @@ fn the_real_standard_library_tells_its_types_members() {
         }
         assert!(!listed.iter().any(|listed| listed.starts_with("sumBy") || listed.starts_with("toUpperCase")), "{type_name}");
     }
+}
+
+#[test]
+fn every_overload_of_a_function_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = open(dir.path());
+    let told = |type_name: &str, view: MemberView, name: &str| -> Vec<String> {
+        let overloads = library.overloads(KOTLIN, type_name, view, name).into_iter();
+        let types = |member: &TypeMember| member.params.iter().map(|(type_, _)| type_.clone()).collect::<Vec<_>>().join(", ");
+        overloads.map(|member| format!("{}({})", member.name, types(&member))).collect()
+    };
+    assert_eq!(told("kotlin.String", MemberView::Outside, "trim"), ["trim()", "trim((Char) -> Boolean)"]);
+    assert_eq!(told("kotlin.collections.List<shop.Order>", MemberView::Outside, "filter"), ["filter((Order) -> Boolean)"]);
+    // The JDK's method, which Kotlin's type has too.
+    let map = "kotlin.collections.MutableMap<kotlin.Int, kotlin.Long>";
+    assert_eq!(told(map, MemberView::Outside, "putIfAbsent"), ["putIfAbsent(Int, Long)"]);
+    assert_eq!(told("shop.Orders", MemberView::Static, "firstOf"), ["firstOf(List<out T>)", "firstOf(Int)"]);
+    assert_eq!(told("shop.Order", MemberView::Static, "open"), ["open()"], "of the companion");
+    // What a file calls by name alone.
+    assert_eq!(told("static ", MemberView::Inside, "listOf"), ["listOf(T)", "listOf(T...)"]);
 }

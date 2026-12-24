@@ -164,7 +164,8 @@ fn this_in_a_kotlin_extension_is_what_it_extends() {
             (declaration.to_string(), false),
             (format!("class Other {{\n    {declaration}\n}}\nclass Foo\n"), true),
         ] {
-            let expected = ("Foo".to_string(), MemberView::Outside, in_this_file);
+            let name = if declaration.contains("Foo<T>") { "Foo<T>" } else { "Foo" };
+            let expected = (name.to_string(), MemberView::Outside, in_this_file);
             assert_eq!(kotlin_receiver(&source, "inside", "this"), Some(expected), "{source}");
         }
     }
@@ -345,7 +346,7 @@ fn this_in_a_java_anonymous_class_is_the_object() {
     let source = "class Foo {\n    void run() {\n        listen(new a.Base<String>(argument) {\n            int count;\n            void on() { inside; }\n        });\n    }\n}\n";
     assert_eq!(java_this_members(source, "inside"), ["count", "on"]);
     assert_eq!(java_this_members(source, "argument"), ["run"], "the object does not exist yet");
-    assert_eq!(java_super(source, "inside").as_deref(), Some("Base"));
+    assert_eq!(java_super(source, "inside").as_deref(), Some("Base<java.lang.String>"));
     assert_eq!(java_super(source, "argument").as_deref(), Some("Object"));
 }
 
@@ -582,7 +583,7 @@ fn a_java_variable_without_a_type_has_its_values() {
         ("var x = 1 + \"a\"; x.y;", Some("String")),
         ("var x = 2L; x.y;", Some("long")),
         ("var x = !any; x.y;", Some("boolean")),
-        ("var x = Shop.class; x.y;", Some("Class")),
+        ("var x = Shop.class; x.y;", Some("Class<Shop>")),
         ("var x = new Shop[3]; x.y;", Some("Array<Shop>")),
         ("var x = new Shop[3][]; x.y;", Some("Array<Array<Shop>>")),
         ("var x = any == null ? null : next; x.y;", Some("Shop")),
@@ -631,8 +632,8 @@ fn a_kotlin_variable_without_a_type_has_its_values() {
         ("val x = 1 + 2\n        x.y", Some("Int.plus")),
         ("val x = any == 2\n        x.y", Some("Boolean")),
         ("val x = any is Shop\n        x.y", Some("Boolean")),
-        ("val x = Shop::class.java\n        x.y", Some("Class")),
-        ("val x = Shop::class\n        x.y", Some("KClass")),
+        ("val x = Shop::class.java\n        x.y", Some("Class<Shop>")),
+        ("val x = Shop::class\n        x.y", Some("KClass<Shop>")),
         ("val x = if (any == 1) find(1) else null\n        x.y", Some("Shop")),
         ("val x = if (any == 1) { run(2); color } else { color }\n        x.y", Some("Shop.Color")),
         ("val x = if (any == 1) color else this\n        x.y", None),
@@ -841,7 +842,7 @@ fn a_repository_gives_the_entity_it_is_written_with() {
 #[test]
 fn a_type_of_the_file_named_like_a_librarys_is_its_own() {
     let source = "class Shop {\n    List<Shop> shops;\n    static class List<T> { Shop owner; }\n    void run() {\n        BODY\n    }\n}\n";
-    assert_eq!(followed_in(JAVA, source, "shops.y").as_deref(), Some("Shop.List"));
+    assert_eq!(followed_in(JAVA, source, "shops.y").as_deref(), Some("Shop.List<Shop>"));
     assert_eq!(followed_in(JAVA, source, "shops.owner.y").as_deref(), Some("Shop"));
     assert_eq!(followed_in(JAVA, source, "shops.get(0).y"), None);
 }
@@ -867,6 +868,36 @@ fn a_java_receiver_is_followed_through_what_lombok_adds() {
     ] {
         assert_eq!(followed_in(JAVA, source, body).as_deref(), expected, "{body}");
     }
+}
+
+#[test]
+fn a_java_receiver_is_followed_through_more_of_lombok() {
+    let source = "import lombok.experimental.*;\nimport java.util.List;\nclass Shop {\n    @FieldNameConstants(asEnum = true) static class Order { @Delegate List<Line> lines; }\n    static class Line { }\n    static class Shape<S extends Shape<S>> { S shade() { return null; } Line line() { return null; } }\n    void run(Order order) {\n        BODY\n    }\n}\n";
+    for (body, expected) in [
+        ("order.get(0).y", Some("Shop.Line")),
+        ("for (var line : order.lines) { line.y }", Some("Shop.Line")),
+        ("Order.Fields.y", Some("Shop.Order.Fields")),
+        ("Order.Fields.lines.y", Some("Shop.Order.Fields")),
+        ("Order.Fields.valueOf(null).y", Some("Shop.Order.Fields")),
+        ("Order.Other.y", None),
+    ] {
+        assert_eq!(followed_in(JAVA, source, body).as_deref(), expected, "{body}");
+    }
+}
+
+#[test]
+fn a_method_that_returns_its_receiver_says_so() {
+    let source = "import lombok.experimental.SuperBuilder;\n@SuperBuilder class A extends Base { int a; }\nclass Shape<T, S extends Shape<T, S>> { S shade() { return null; } T of() { return null; } Shape<T, S> plain() { return null; } }\n";
+    let tree = java(source);
+    let returns_itself = |type_name: &str, name: &str, arguments: usize| {
+        let step = MemberStep { arguments: Some(arguments), ..call(name) };
+        member_type(JAVA, &tree, source, type_name, &step).map(|found| found.is_the_receivers)
+    };
+    assert_eq!(returns_itself("A.ABuilder", "a", 1), Some(true));
+    assert_eq!(returns_itself("A.ABuilder", "build", 0), Some(false));
+    assert_eq!(returns_itself("Shape", "shade", 0), Some(true));
+    assert_eq!(returns_itself("Shape", "of", 0), Some(false));
+    assert_eq!(returns_itself("Shape", "plain", 0), Some(false));
 }
 
 /// The names a library may know the type of `body`'s `HERE` by, and the steps
@@ -996,17 +1027,27 @@ fn every_supertype_is_told_with_its_arguments() {
     let named = |type_name: &str, library_names: &[&str]| (type_name.to_string(), library_names.iter().map(|name| name.to_string()).collect::<Vec<_>>());
     let object = named("Object", &["java.lang.Object"]);
 
-    assert_eq!(names("Shop"), [named("Base", &[]), named("Runnable", &["java.lang.Runnable"]), named("Has", &["a.b.Has<Shop>"]), object.clone()]);
-    assert_eq!(names("Shop.Orders"), [named("JpaRepository", &["org.data.JpaRepository<Shop, Long>"]), object.clone()]);
-    assert_eq!(names("Shop.Color"), [named("Enum", &["java.lang.Enum<Shop.Color>"]), object.clone()]);
+    assert_eq!(names("Shop"), [named("Base<Shop>", &[]), named("Runnable", &["java.lang.Runnable"]), named("Has<Shop>", &["a.b.Has<Shop>"]), object.clone()]);
+    assert_eq!(names("Shop.Orders"), [named("JpaRepository<Shop, java.lang.Long>", &["org.data.JpaRepository<Shop, Long>"]), object.clone()]);
+    assert_eq!(names("Shop.Color"), [named("Enum<Shop.Color>", &["java.lang.Enum<Shop.Color>"]), object.clone()]);
     assert_eq!(names("Shop.Line"), [named("Record", &["java.lang.Record"]), object.clone()]);
     assert_eq!(names(&format!("enum_constant@{}", source.find("RED").unwrap()))[0], named("Shop.Color", &[]));
     assert_eq!(names(&format!("object_creation_expression@{}", source.find("new Base").unwrap())), [named("Base", &[]), object]);
     assert!(names("Nowhere").is_empty());
 
+    let source = "import lombok.experimental.*;\nimport java.util.List;\nclass Shop { @SuperBuilder @FieldNameConstants(asEnum = true) static class Order extends Sale<Shop> { @Delegate List<Shop> shops; } static class Sale<T> { } }\n";
+    let tree = java(source);
+    let seen = |type_name: &str| -> Vec<(String, MemberView)> {
+        supertypes(JAVA, &tree, source, type_name).into_iter().map(|supertype| (supertype.type_name, supertype.view)).collect()
+    };
+    let inherited = |name: &str| (name.to_string(), MemberView::Inherited);
+    assert_eq!(seen("Shop.Order"), [inherited("Shop.Sale<Shop>"), inherited("Object"), ("List<Shop>".to_string(), MemberView::Outside)]);
+    assert_eq!(seen("Shop.Order.OrderBuilder"), [inherited("Shop.Sale.SaleBuilder"), inherited("Object")]);
+    assert_eq!(seen("Shop.Order.Fields"), [inherited("Enum<Shop.Order.Fields>"), inherited("Object")]);
+
     let source = "class Shop : Base<Shop>(), Runnable\n";
     let supertypes = supertypes(KOTLIN, &kotlin(source), source, "Shop");
-    assert_eq!(supertypes.iter().map(|supertype| supertype.type_name.as_str()).collect::<Vec<_>>(), ["Base", "Runnable", "Object"]);
+    assert_eq!(supertypes.iter().map(|supertype| supertype.type_name.as_str()).collect::<Vec<_>>(), ["Base<Shop>", "Runnable", "Object"]);
     let source = "enum class Color { RED }\n";
     let supertypes = super::supertypes(KOTLIN, &kotlin(source), source, "Color");
     assert_eq!(supertypes[0].library_names, ["java.lang.Enum<Color>"]);

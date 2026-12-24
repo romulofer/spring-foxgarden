@@ -56,6 +56,32 @@ pub(crate) fn in_java(type_name: &str) -> String {
     java_name(name.trim_end_matches('?')).unwrap_or(name).to_string() + arguments
 }
 
+/// `written` with the JDK's type for each of Kotlin's that is named in full in
+/// it, a primitive's being the class it is boxed in.
+pub(crate) fn in_java_words(written: &str) -> String {
+    let boxed = |name: &str| PRIMITIVES.iter().find(|(.., kotlin)| *kotlin == name).map(|(_, boxed, _)| *boxed);
+    let mut translated = String::with_capacity(written.len());
+    let mut rest = written;
+    while let Some(c) = rest.chars().next() {
+        let end = rest.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.'))).unwrap_or(rest.len());
+        let (word, after) = rest.split_at(end.max(c.len_utf8()));
+        translated += java_name(word).or_else(|| boxed(word)).unwrap_or(word);
+        rest = after;
+    }
+    translated
+}
+
+/// The name in full of the type that every file in Kotlin, or in Java, calls
+/// `name` without an import, when it is one that the other language has too.
+pub(crate) fn known_everywhere(name: &str, is_kotlin: bool) -> Option<String> {
+    let packages: &[&str] = if is_kotlin { &["kotlin", "kotlin.collections"] } else { &["java.lang"] };
+    let mut names = packages.iter().map(|package| format!("{package}.{name}"));
+    names.find(|name| {
+        let is_primitive = PRIMITIVES.iter().any(|(_, boxed, kotlin)| *boxed == name || *kotlin == name);
+        is_primitive || if is_kotlin { java_name(name).is_some() } else { SAME.iter().any(|(java, _)| *java == name) }
+    })
+}
+
 /// `written`, by Java or Kotlin, as Kotlin has it.
 pub(crate) fn in_kotlin(written: &str) -> String {
     translated(written, &|name| {

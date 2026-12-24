@@ -44,6 +44,21 @@ pub(crate) fn chain_before<'a>(tree: &Tree, source: &'a str, end: usize) -> Opti
     Some(links)
 }
 
+/// The links of what is called by the parenthesis at `open`, the last of them
+/// its name: `foo` and `bar` of `foo.<Order>bar(`.
+pub(crate) fn callee_before<'a>(tree: &Tree, source: &'a str, open: usize) -> Option<Vec<Link<'a>>> {
+    let end = Text { tree, source }.skip_blanks(open);
+    let links = chain_before(tree, source, before_type_arguments(&source[..end]))?;
+    let first = links.first()?.start;
+    let owner = &source[..before_type_arguments(&source[..first])];
+    let Some(owner) = owner.strip_suffix('.').filter(|_| owner.len() < first) else {
+        return Some(links);
+    };
+    let mut whole = chain_before(tree, source, owner.len())?;
+    whole.extend(links);
+    Some(whole)
+}
+
 /// Whether the word `new` comes right before `start`.
 pub(crate) fn is_after_new(source: &str, start: usize) -> bool {
     let before = source[..start].trim_end();

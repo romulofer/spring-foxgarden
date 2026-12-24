@@ -7,7 +7,7 @@
 use fg_extension::{MemberStep, ReceiverType};
 
 use crate::KOTLIN;
-use crate::kotlin_names::in_kotlin;
+use crate::kotlin_names::{in_java_words, in_kotlin};
 use crate::type_names::type_path;
 
 /// How a library type holds the ones it is written with.
@@ -90,7 +90,13 @@ pub(crate) fn holds_others(written: &str) -> bool {
 pub(crate) fn names_in_library(name: &str, imports: &[String], language_id: &str) -> Vec<String> {
     let first = name.split('.').next().unwrap_or(name);
     if !first.starts_with(char::is_uppercase) {
-        return if name.contains('.') { vec![name.to_string()] } else { Vec::new() };
+        if !name.contains('.') {
+            return Vec::new();
+        }
+        // Kotlin's own are the JDK's where its library is not known.
+        let of_jdk = in_java_words(name);
+        let others = (of_jdk != name).then_some(of_jdk);
+        return [name.to_string()].into_iter().chain(others).collect();
     }
     let imported = imports.iter().find_map(|path| {
         let (path, called) = path.split_once(" as ").unwrap_or((path, path.rsplit('.').next()?));
@@ -137,7 +143,7 @@ pub(crate) fn is_kotlins_own(name: &str) -> bool {
 
 /// The package of a type that a chain can lead to without its name being
 /// written: `Stream` of `orders.stream()`.
-fn package_of(name: &str) -> Option<&'static str> {
+pub(crate) fn package_of(name: &str) -> Option<&'static str> {
     Some(match name {
         "ArrayDeque" | "ArrayList" | "Collection" | "Deque" | "HashMap" | "HashSet" | "Iterator" | "LinkedHashMap"
         | "LinkedHashSet" | "LinkedList" | "List" | "ListIterator" | "Map" | "Map.Entry" | "Optional"

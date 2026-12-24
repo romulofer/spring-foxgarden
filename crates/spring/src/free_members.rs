@@ -13,7 +13,9 @@ use crate::identifier_type::{child_by_kind, expression_after_equals, property_va
 use crate::imports::package_of;
 use crate::kotlin_members::{has_private_modifier, kotlin_function_signature, kotlin_member_property};
 use crate::kotlin_view::with_arguments;
-use crate::library_types::{UNKNOWN, name_and_arguments};
+use crate::library_types::{UNKNOWN, holds_others, name_and_arguments};
+use crate::type_names::type_path;
+use crate::type_parameters::type_parameters;
 use crate::type_signature::{TypeArguments, without_packages};
 
 /// The type every other one extends.
@@ -105,7 +107,7 @@ fn extended_names(model: &Model, declaration: Node, receiver: &str, source: &str
     let parameters = type_parameters(declaration, source);
     let receiver = receiver.trim_matches(['(', ')']).trim_end_matches('?').trim();
     let written = match parameters.iter().find(|(name, _)| name == receiver) {
-        Some((_, bound)) => bound.trim_end_matches('?').to_string(),
+        Some((_, bound)) => bound.as_deref().unwrap_or(ANY).trim_end_matches('?').to_string(),
         None => receiver.to_string(),
     };
     let unknown: TypeArguments = parameters.into_iter().map(|(name, _)| (name, UNKNOWN.to_string())).collect();
@@ -113,32 +115,24 @@ fn extended_names(model: &Model, declaration: Node, receiver: &str, source: &str
     [extended.type_name].into_iter().chain(extended.library_names).collect()
 }
 
-/// Those of `declaration` itself, each with its bound.
-fn type_parameters(declaration: Node, source: &str) -> TypeArguments {
-    let Some(parameters) = child_by_kind(declaration, "type_parameters") else {
-        return Vec::new();
-    };
-    let mut cursor = parameters.walk();
-    let parameters = parameters.named_children(&mut cursor).filter(|part| part.kind() == "type_parameter");
-    parameters.filter_map(|parameter| {
-        let mut cursor = parameter.walk();
-        let mut parts = parameter.named_children(&mut cursor).filter(|part| !part.is_extra() && !part.kind().contains("modifier"));
-        let name = source[parts.next()?.byte_range()].to_string();
-        Some((name, parts.next().map_or(ANY, |bound| &source[bound.byte_range()]).to_string()))
-    }).collect()
-}
-
 /// Whether a value of `type_` is one of `extended`, which may leave some of its
 /// arguments open: `List<Order>` is a `List<?>`.
 fn is_one(type_: &str, extended: &str) -> bool {
-    if extended == UNKNOWN || type_ == extended {
+    // One of them may be named without its package.
+    let is_same = |one: &str, other: &str| {
+        one == other || ((type_path(one) == one || type_path(other) == other) && type_path(one) == type_path(other))
+    };
+    if extended == UNKNOWN {
         return true;
     }
+    // The arguments of a type may not be known: of `Box(order)` they are not
+    // told, and of a library's type that is taken for another one.
     let (name, arguments) = name_and_arguments(type_).unwrap_or((type_, Vec::new()));
-    let Some((extended, wanted)) = name_and_arguments(extended) else { return false };
-    // The arguments of a type may not be known.
+    let (extended_name, wanted) = name_and_arguments(extended).unwrap_or((extended, Vec::new()));
+    let is_open = arguments.is_empty() && !holds_others(extended);
     let mut arguments = arguments.into_iter();
-    name == extended && wanted.into_iter().all(|wanted| is_one(arguments.next().unwrap_or_default(), wanted))
+    is_same(name, extended_name)
+        && (is_open || wanted.into_iter().all(|wanted| is_one(arguments.next().unwrap_or_default(), wanted)))
 }
 
 #[cfg(test)]

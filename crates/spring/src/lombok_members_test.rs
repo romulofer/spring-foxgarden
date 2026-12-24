@@ -201,6 +201,80 @@ fn english_plurals_have_the_singular_lombok_gives_them() {
     }
 }
 
+/// The constants and the methods `type_name` has by its name alone.
+fn statics(type_name: &str, code: &str) -> (Vec<String>, Vec<String>) {
+    let source = format!("import lombok.*;\nimport lombok.experimental.*;\n{code}\n");
+    let (fields, methods) = static_members(&parse(&source), &source, type_name);
+    (fields.into_iter().map(|field| format!("{} {}", field.java_type, field.name)).collect(), written(methods))
+}
+
+fn nested(type_name: &str, code: &str) -> Vec<(String, &'static str)> {
+    let source = format!("import lombok.*;\nimport lombok.experimental.*;\n{code}\n");
+    nested_types(&parse(&source), &source, type_name)
+}
+
+#[test]
+fn the_names_of_the_fields_are_constants_of_a_type_of_their_own() {
+    let fields = "{ String name; final int fin = 1; transient int tr; static int count; String $skipped; @FieldNameConstants.Exclude int out; @FieldNameConstants.Include static int in; }";
+    let code = format!("@FieldNameConstants class A {fields}");
+    assert_eq!(statics("A.Fields", &code), (vec!["String name".into(), "String fin".into(), "String tr".into(), "String in".into()], vec![]));
+    assert_eq!(nested("A", &code), [("Fields".to_string(), "class")]);
+    let code = format!("@FieldNameConstants(onlyExplicitlyIncluded = true) class A {fields}");
+    assert_eq!(statics("A.Fields", &code).0, ["String in"]);
+    assert_eq!(statics("A.Fields", "@FieldNameConstants record A(String one, int two) { }").0, ["String one", "String two"]);
+    assert_eq!(statics("A.Fields", "@FieldNameConstants enum A { X, Y; int shade; }").0, ["String shade"]);
+
+    let code = "@FieldNameConstants(asEnum = true, innerTypeName = \"Names\") class A { String name; int size; }";
+    let (constants, methods) = statics("A.Names", code);
+    assert_eq!(constants, ["Names name", "Names size"]);
+    assert_eq!(methods, ["Names[] values()", "Names valueOf(String)"]);
+    assert_eq!(nested("A", code), [("Names".to_string(), "enum")]);
+    assert_eq!(statics("A.Fields", code), (vec![], vec![]));
+
+    let hidden = "@FieldNameConstants(level = AccessLevel.PRIVATE) class A { int a; }";
+    assert_eq!(nested("A", hidden), [], "a private type is its own class's alone");
+    assert_eq!(statics("A.Fields", hidden).0, ["String a"]);
+    assert_eq!(nested("A", "@FieldNameConstants(level = AccessLevel.NONE) class A { int a; }"), []);
+}
+
+#[test]
+fn a_type_declared_for_the_names_gets_those_it_lacks() {
+    let code = "@FieldNameConstants class A { String a; String b; static class Fields { static final Object a = 1; } }";
+    assert_eq!(statics("A.Fields", code).0, ["Object a", "String b"]);
+    assert_eq!(nested("A", code).len(), 1);
+}
+
+#[test]
+fn a_super_builder_extends_the_superclasss() {
+    let extended = |type_name: &str, code: &str| {
+        let source = format!("import lombok.experimental.*;\n{code}\n");
+        let found = extended_builder(&parse(&source), &source, type_name)?;
+        Some((found.owner, found.superclass, found.class_name))
+    };
+    let names = |owner: &str, superclass: &str, class_name: &str| Some((owner.to_string(), superclass.to_string(), class_name.to_string()));
+    let code = "class Out { @SuperBuilder static class A extends shop.Base<String> { int a; } @SuperBuilder static class B { int b; } }";
+    assert_eq!(extended("Out.A.ABuilder", code), names("Out.A", "shop.Base", "BaseBuilder"));
+    assert_eq!(extended("Out.B.BBuilder", code), None);
+    assert_eq!(extended("Out.A", code), None);
+    // `@Builder` leaves the superclass's fields out.
+    assert_eq!(extended("A.ABuilder", "import lombok.Builder;\n@Builder class A extends Base { int a; }"), None);
+}
+
+#[test]
+fn a_delegate_is_named_by_its_annotation_or_by_its_own_type() {
+    let of = |body: &str| {
+        let source = format!("import lombok.experimental.Delegate;\nclass A {{ {body} }}\n");
+        let tree = parse(&source);
+        delegates(&tree, &source, JAVA_TYPES.find(&tree, &source, "A").unwrap())
+    };
+    assert_eq!(of("@Delegate private final List<String> names = null; int other;"), ["List<String>"]);
+    assert_eq!(of("@Delegate Store store() { return null; }"), ["Store"]);
+    assert_eq!(of("@Delegate(types = Collection.class) List<String> names;"), ["Collection"]);
+    assert_eq!(of("@Delegate(types = {Runnable.class, shop.Store.class}, excludes = Names.class) Object all;"), ["Runnable", "shop.Store"]);
+    assert_eq!(of("@Delegate(excludes = Names.class) Store store;"), ["Store"]);
+    assert_eq!(of("@Delegate static Store store;"), [""; 0]);
+}
+
 #[test]
 fn a_utility_class_has_only_static_members() {
     let source = "import lombok.experimental.UtilityClass;\n@UtilityClass class A { int count; private int hidden; int twice(int x) { return x; } }";
@@ -227,14 +301,19 @@ fn only_lomboks_annotations_count() {
 /// Every keystroke leaves a file like these.
 #[test]
 fn unfinished_code_is_no_problem() {
-    let source = "import lombok.*;\nimport lombok.experimental.*;\n@Data @Accessors(prefix = {\"m\", ) @Builder(builderClassName = ) class Aé<T { @Singular List< names; @Getter( int é = ; @Builder A( }\n@Singular(";
+    let source = "import lombok.*;\nimport lombok.experimental.*;\n@Data @Accessors(prefix = {\"m\", ) @Builder(builderClassName = ) class Aé<T { @Singular List< names; @Getter( int é = ; @Builder A( }\n@Singular(\n@FieldNameConstants(innerTypeName = ) @SuperBuilder class B extends { @Delegate(types = {A.class, ) int b; @Delegate(types = ) A a; }";
     for end in (0..=source.len()).filter(|end| source.is_char_boundary(*end)) {
         let typed = &source[..end];
         let tree = parse(typed);
-        for type_name in ["Aé", "Aé.AéBuilder", "A", ".", ""] {
+        for type_name in ["Aé", "Aé.AéBuilder", "A", "B", "B.BBuilder", "B.Fields", ".", ""] {
             all_methods_in_type(&tree, typed, type_name);
             static_members(&tree, typed, type_name);
             nested_types(&tree, typed, type_name);
+            extended_builder(&tree, typed, type_name);
+            field_name_constants(&tree, typed, type_name);
+            if let Some(type_node) = JAVA_TYPES.find(&tree, typed, type_name) {
+                delegates(&tree, typed, type_node);
+            }
             fields_in_type(&tree, typed, type_name, true, true);
         }
     }

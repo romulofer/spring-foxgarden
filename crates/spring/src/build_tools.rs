@@ -117,6 +117,9 @@ pub fn command(tool_id: &str, project_root: &Path, task: BuildTask) -> Option<Co
                 .arg("-B")
                 .arg("compile"),
         ),
+        (MAVEN, BuildTask::Rebuild) => Some(
+            CommandSpec::new(maven_program(project_root), project_root).args(["-B", "clean", "compile"]),
+        ),
         (MAVEN, BuildTask::Test) => Some(
             CommandSpec::new(maven_program(project_root), project_root)
                 .arg("-B")
@@ -127,6 +130,10 @@ pub fn command(tool_id: &str, project_root: &Path, task: BuildTask) -> Option<Co
             CommandSpec::new(gradle_program(project_root), project_root)
                 .arg("--console=plain")
                 .arg(gradle_compile_task(project_root)),
+        ),
+        (GRADLE, BuildTask::Rebuild) => Some(
+            CommandSpec::new(gradle_program(project_root), project_root)
+                .args(["--console=plain", "clean", gradle_compile_task(project_root)]),
         ),
         (GRADLE, BuildTask::Test) => Some(
             CommandSpec::new(gradle_program(project_root), project_root)

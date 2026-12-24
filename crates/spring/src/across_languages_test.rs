@@ -224,3 +224,11 @@ fn a_kotlin_array_is_java_s() {
     assert_eq!(listed(KOTLIN, source, &array, MemberView::Outside), ["length: int", "clone(): Order[]"]);
     assert_eq!(listed(JAVA, "class Shop { }\n", "Array<Order>", MemberView::Outside), [""; 0]);
 }
+
+#[test]
+fn constructors_are_written_in_the_readers_language() {
+    let java = "class Order { Order(int id, Object... tags) { } }";
+    assert_eq!(listed(JAVA, java, "Order", MemberView::Constructors), ["Order(Int, Any...): "]);
+    let kotlin = "class Order(id: Int, name: String?, vararg tags: Long)";
+    assert_eq!(listed(KOTLIN, kotlin, "Order", MemberView::Constructors), ["Order(int, String, long...): "]);
+}

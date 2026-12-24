@@ -3,16 +3,23 @@
 use tree_sitter::{Node, Tree};
 
 use crate::fields::{FieldInfo, body_members, fields_of_declaration, has_modifier, type_body_java};
-use crate::lombok_members::{generated_methods, generated_types, is_utility_class};
+use crate::lombok_members::{field_name_constants, generated_methods, generated_types, is_utility_class};
 use crate::methods::{MethodSignature, method_signature};
 use crate::type_names::{JAVA_TYPES, declared_name};
 
 /// `type_name`'s enum constants, interface constants and static fields, and
 /// its static methods, `private` ones left out. An enum has two it does not
-/// declare, and Lombok adds `builder()` and its like.
+/// declare, and Lombok adds `builder()` and its like, or the whole type
+/// (`Order.Fields`).
 pub fn static_members(tree: &Tree, source: &str, type_name: &str) -> (Vec<FieldInfo>, Vec<MethodSignature>) {
     let (mut fields, mut methods) = (Vec::new(), Vec::new());
+    let field_names = field_name_constants(tree, source, type_name);
     let Some(type_node) = JAVA_TYPES.find(tree, source, type_name) else {
+        if let Some((names, is_enum)) = field_names {
+            fields.extend(names);
+            let name = type_name.rsplit('.').next().filter(|_| is_enum);
+            methods.extend(name.into_iter().flat_map(|name| implicit_enum_methods(name, format!("{name}[]"))));
+        }
         return (fields, methods);
     };
     fields.extend(enum_constants(type_node, source));
@@ -32,6 +39,12 @@ pub fn static_members(tree: &Tree, source: &str, type_name: &str) -> (Vec<FieldI
         if is_static && !has_modifier(member, "private") {
             fields.extend(fields_of_declaration(member, source));
             methods.extend(method_signature(member, source));
+        }
+    }
+    // A type declared for them has those it lacks added.
+    for name in field_names.map(|(names, _)| names).unwrap_or_default() {
+        if !fields.iter().any(|field| field.name == name.name) {
+            fields.push(name);
         }
     }
     if type_node.kind() == "enum_declaration"
@@ -76,7 +89,7 @@ pub(crate) fn enum_constants(type_node: Node, source: &str) -> Vec<FieldInfo> {
 }
 
 /// The types declared in `type_name`'s body, `private` ones left out, each
-/// with the keyword that declares it, and the builders Lombok adds to it.
+/// with the keyword that declares it, and those Lombok adds to it.
 pub fn nested_types(tree: &Tree, source: &str, type_name: &str) -> Vec<(String, &'static str)> {
     let Some(type_node) = JAVA_TYPES.find(tree, source, type_name) else {
         return Vec::new();
@@ -97,9 +110,9 @@ pub fn nested_types(tree: &Tree, source: &str, type_name: &str) -> Vec<(String, 
             Some((declared_name(member, source)?, keyword))
         })
         .collect();
-    for builder in generated_types(tree, source, type_node) {
-        if !types.iter().any(|(name, _)| *name == builder) {
-            types.push((builder, "class"));
+    for generated in generated_types(tree, source, type_node) {
+        if !types.iter().any(|(name, _)| *name == generated.0) {
+            types.push(generated);
         }
     }
     types

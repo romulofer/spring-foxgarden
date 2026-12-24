@@ -40,6 +40,7 @@ pub(crate) struct Callable {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Argument {
+    pub name: String,
     /// Of a `vararg`, the type of one value.
     pub type_: String,
     pub is_optional: bool,
@@ -282,6 +283,7 @@ impl<'a> Scope<'a> {
             .map(|argument| {
                 let repeated = scope.type_at(argument, 4, 6, 0);
                 Argument {
+                    name: argument.number(2).map(|name| self.names.text(name)).unwrap_or_default(),
                     is_optional: argument.number(1).unwrap_or(0) & 2 != 0,
                     is_variadic: repeated.is_some(),
                     type_: repeated.or_else(|| scope.type_at(argument, 3, 5, 0)).unwrap_or_default(),

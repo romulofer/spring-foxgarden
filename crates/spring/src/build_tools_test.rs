@@ -173,6 +173,10 @@ fn builds_the_batch_mode_compile_and_test_invocations_each_tool_needs() {
 
     let gradle = command(GRADLE, dir.path(), BuildTask::Test).unwrap();
     assert_eq!(gradle.args, vec!["--console=plain", "test"]);
+
+    let rebuilt = |tool| command(tool, dir.path(), BuildTask::Rebuild).unwrap().args;
+    assert_eq!(rebuilt(MAVEN), ["-B", "clean", "compile"]);
+    assert_eq!(rebuilt(GRADLE)[..2], ["--console=plain", "clean"]);
 }
 
 #[test]

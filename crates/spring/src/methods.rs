@@ -105,22 +105,24 @@ pub(crate) fn method_signature(node: Node, source: &str) -> Option<MethodSignatu
     let name_node = node.child_by_field_name("name")?;
 
     let params_node = node.child_by_field_name("parameters")?;
-    let mut params = Vec::new();
-    let mut param_cursor = params_node.walk();
-    for param in params_node.children(&mut param_cursor) {
-        let param = match param.kind() {
-            "formal_parameter" => formal_parameter(param, source),
-            "spread_parameter" => spread_parameter(param, source),
-            _ => None,
-        };
-        params.extend(param);
-    }
 
     Some(MethodSignature {
         name: source[name_node.byte_range()].to_string(),
         return_type: source[type_node.byte_range()].to_string(),
-        params,
+        params: parameters(params_node, source),
     })
+}
+
+/// The type and name of each parameter in `list`, a method's or a
+/// constructor's.
+pub(crate) fn parameters(list: Node, source: &str) -> Vec<(String, String)> {
+    let mut cursor = list.walk();
+    let parameter = |param: Node| match param.kind() {
+        "formal_parameter" => formal_parameter(param, source),
+        "spread_parameter" => spread_parameter(param, source),
+        _ => None,
+    };
+    list.children(&mut cursor).filter_map(parameter).collect()
 }
 
 pub(crate) fn formal_parameter(param: Node, source: &str) -> Option<(String, String)> {

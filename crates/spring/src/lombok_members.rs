@@ -1,5 +1,6 @@
 //! The members Lombok adds to a Java type when it is compiled: accessors,
-//! `with` methods, static factories, builders and loggers. No source declares them, so
+//! `with` methods, static factories, builders, loggers, the methods of a
+//! `@Delegate` and the names of the fields. No source declares them, so
 //! they are worked out here from the annotations, as Lombok 1.18 does.
 //!
 //! An annotation counts only when the file's imports make it Lombok's: `@Value`
@@ -83,6 +84,26 @@ struct Builder<'a> {
     /// The type `build()` returns.
     built: String,
     is_static: bool,
+    /// `@SuperBuilder`'s, which extends the builder of the superclass.
+    is_open: bool,
+}
+
+/// The type `@FieldNameConstants` adds, with a constant for each field.
+struct FieldNames {
+    /// Its own name, without the type it is declared in.
+    class_name: String,
+    is_enum: bool,
+    access: Access,
+    names: Vec<String>,
+}
+
+/// The builder that a builder extends.
+pub(crate) struct ExtendedBuilder {
+    /// The type the builder that extends it is in.
+    pub owner: String,
+    /// The type it is in itself, as `owner` names its superclass.
+    pub superclass: String,
+    pub class_name: String,
 }
 
 /// A Java source that uses Lombok.
@@ -110,17 +131,89 @@ pub(crate) fn generated_methods(tree: &Tree, source: &str, type_name: &str, decl
     methods
 }
 
-/// The whole name of the builder `type_name` that Lombok adds to a type of this
-/// source, `Order.OrderBuilder`.
-pub(crate) fn generated_type(tree: &Tree, source: &str, type_name: &str) -> Option<String> {
-    let (owner, builder) = Lombok::of(tree, source)?.builder_named(tree, type_name)?;
-    Some(format!("{}.{}", JAVA_TYPES.name_of(owner, source)?, builder.class_name))
+/// What each constructor that Lombok adds to `type_node` takes. `None` when it
+/// adds none; one that others cannot call, as a static method stands for it,
+/// is left out. `has_own` tells whether the type declares any.
+pub(crate) fn generated_constructors(tree: &Tree, source: &str, type_node: Node, has_own: bool) -> Option<Vec<Vec<(String, String)>>> {
+    let lombok = Lombok::of(tree, source)?;
+    let mut added = lombok.written_constructors(type_node);
+    let has = |name: &str| lombok.annotation(type_node, name).is_some();
+    if added.is_empty() && !has_own {
+        // The first is private, the second takes the builder.
+        if has("UtilityClass") || has("SuperBuilder") {
+            return Some(Vec::new());
+        }
+        if has("Builder") {
+            return Some(vec![lombok.given_to("AllArgsConstructor", type_node)]);
+        }
+        added.extend(lombok.implied_constructor(type_node));
+    }
+    added.retain(|(_, annotation)| lombok.access(*annotation, "access").is_some());
+    if added.is_empty() {
+        return None;
+    }
+    let by_others = added.into_iter().filter(|(_, annotation)| lombok.factory_name(*annotation).is_none());
+    Some(by_others.map(|(name, _)| lombok.given_to(name, type_node)).collect())
 }
 
-/// The names of the builders Lombok adds to the body of `type_node`.
-pub(crate) fn generated_types(tree: &Tree, source: &str, type_node: Node) -> Vec<String> {
-    let builders = Lombok::of(tree, source).map(|lombok| lombok.builders(type_node));
-    builders.unwrap_or_default().into_iter().map(|builder| builder.class_name).collect()
+/// The whole name of the type `type_name` that Lombok adds to one of this
+/// source: a builder, `Order.OrderBuilder`, or the names of its fields,
+/// `Order.Fields`.
+pub(crate) fn generated_type(tree: &Tree, source: &str, type_name: &str) -> Option<String> {
+    let lombok = Lombok::of(tree, source)?;
+    let builder = lombok.builder_named(tree, type_name).map(|(owner, builder)| (owner, builder.class_name));
+    let (owner, class_name) =
+        builder.or_else(|| lombok.field_names_named(tree, type_name).map(|(owner, names)| (owner, names.class_name)))?;
+    Some(format!("{}.{class_name}", JAVA_TYPES.name_of(owner, source)?))
+}
+
+/// The types Lombok adds to the body of `type_node`, `private` ones left out,
+/// each with the keyword that would declare it.
+pub(crate) fn generated_types(tree: &Tree, source: &str, type_node: Node) -> Vec<(String, &'static str)> {
+    let Some(lombok) = Lombok::of(tree, source) else {
+        return Vec::new();
+    };
+    let builders = lombok.builders(type_node).into_iter().map(|builder| (builder.class_name, "class"));
+    let names = lombok.field_names(type_node).filter(|names| names.access != Access::Private);
+    builders.chain(names.map(|names| (names.class_name, if names.is_enum { "enum" } else { "class" }))).collect()
+}
+
+/// The constants of `type_name` when `@FieldNameConstants` adds it, and whether
+/// it is an enum.
+pub(crate) fn field_name_constants(tree: &Tree, source: &str, type_name: &str) -> Option<(Vec<FieldInfo>, bool)> {
+    let (_, names) = Lombok::of(tree, source)?.field_names_named(tree, type_name)?;
+    let java_type = if names.is_enum { names.class_name } else { "String".to_string() };
+    let constant = |name| FieldInfo { name, java_type: java_type.clone(), is_final: true };
+    Some((names.names.into_iter().map(constant).collect(), names.is_enum))
+}
+
+/// What the builder `type_name` of a `@SuperBuilder` extends. `None` for any
+/// other type, and when the type it is in extends none.
+pub(crate) fn extended_builder(tree: &Tree, source: &str, type_name: &str) -> Option<ExtendedBuilder> {
+    let lombok = Lombok::of(tree, source)?;
+    let (owner, _) = lombok.builder_named(tree, type_name).filter(|(_, builder)| builder.is_open)?;
+    let superclass = owner.child_by_field_name("superclass")?.named_child(0)?;
+    let superclass = source[superclass.byte_range()].split('<').next()?.trim().to_string();
+    let class_name = capitalized(simple_type_name(&superclass)) + "Builder";
+    Some(ExtendedBuilder { owner: JAVA_TYPES.name_of(owner, source)?, superclass, class_name })
+}
+
+/// Whether a method of the builder `type_name` that returns `returned` gives the
+/// builder it is called on, which may be one that extends it: a
+/// `@SuperBuilder`'s do.
+pub(crate) fn returns_its_builder(tree: &Tree, source: &str, type_name: &str, returned: &str) -> bool {
+    // Before the file's annotations are read: most methods are no builder's.
+    if type_name.rsplit('.').next() != Some(type_path(returned).as_str()) {
+        return false;
+    }
+    let builder = Lombok::of(tree, source).and_then(|lombok| lombok.builder_named(tree, type_name));
+    builder.is_some_and(|(_, builder)| builder.is_open)
+}
+
+/// The types whose methods `@Delegate` gives `type_node`, as written there.
+pub(crate) fn delegates(tree: &Tree, source: &str, type_node: Node) -> Vec<String> {
+    let lombok = Lombok::of(tree, source).filter(|_| source.contains("Delegate"));
+    lombok.map(|lombok| lombok.delegates(type_node)).unwrap_or_default()
 }
 
 /// The annotations that add a logger, each with the type of its `log` field.
@@ -393,38 +486,50 @@ impl<'a> Lombok<'a> {
     /// The static methods that stand for constructors: `of` for
     /// `@Data(staticConstructor = "of")`.
     fn factories(&self, type_node: Node) -> Vec<Generated> {
-        const CONSTRUCTORS: [&str; 3] = ["AllArgsConstructor", "RequiredArgsConstructor", "NoArgsConstructor"];
-        let fields = self.fields(type_node);
-        let given = |constructor: &str| -> Vec<(String, String)> {
-            let is_given = |(declaration, field): &&(Node, Field)| {
-                let is_needed = field.is_final || self.is_non_null(*declaration);
-                !field.is_static
-                    && !field.name.starts_with('$')
-                    && match constructor {
-                        "AllArgsConstructor" | "Value" => !(field.is_final && field.is_initialized),
-                        "RequiredArgsConstructor" | "Data" => is_needed && !field.is_initialized,
-                        _ => false,
-                    }
-            };
-            fields.iter().filter(is_given).map(|(_, field)| (field.java_type.clone(), field.name.clone())).collect()
+        let mut constructors = self.written_constructors(type_node);
+        if constructors.is_empty() {
+            constructors.extend(self.implied_constructor(type_node));
+        }
+        let factory = |(constructor, annotation): (&str, Node)| {
+            let name = self.factory_name(annotation)?.to_string();
+            let access = self.access(annotation, "access")?;
+            Some(Generated::new(access, true, self.written_type(type_node), name, self.given_to(constructor, type_node)))
         };
-        let constructors: Vec<(&str, Node)> =
-            CONSTRUCTORS.into_iter().filter_map(|name| Some((name, self.annotation(type_node, name)?))).collect();
-        let of_type = ["Data", "Value"]
-            .into_iter()
-            .filter(|_| constructors.is_empty())
-            .find_map(|name| Some((name, self.annotation(type_node, name)?)));
-        constructors
-            .iter()
-            .copied()
-            .chain(of_type)
-            .filter_map(|(constructor, annotation)| {
-                let name = self.text(annotation, "staticName").or_else(|| self.text(annotation, "staticConstructor"))?;
-                let access = self.access(annotation, "access")?;
-                let name = Some(name).filter(|name| !name.is_empty())?.to_string();
-                Some(Generated::new(access, true, self.written_type(type_node), name, given(constructor)))
-            })
-            .collect()
+        constructors.into_iter().filter_map(factory).collect()
+    }
+
+    /// The annotations of `type_node` that add nothing but a constructor.
+    fn written_constructors<'t>(&self, type_node: Node<'t>) -> Vec<(&'static str, Node<'t>)> {
+        let names = ["AllArgsConstructor", "RequiredArgsConstructor", "NoArgsConstructor"];
+        names.into_iter().filter_map(|name| Some((name, self.annotation(type_node, name)?))).collect()
+    }
+
+    /// The one that adds a constructor among other things.
+    fn implied_constructor<'t>(&self, type_node: Node<'t>) -> Option<(&'static str, Node<'t>)> {
+        ["Data", "Value"].into_iter().find_map(|name| Some((name, self.annotation(type_node, name)?)))
+    }
+
+    /// The static method that stands for the constructor `annotation` adds.
+    fn factory_name(&self, annotation: Node) -> Option<&'a str> {
+        let name = self.text(annotation, "staticName").or_else(|| self.text(annotation, "staticConstructor"));
+        name.filter(|name| !name.is_empty())
+    }
+
+    /// What the constructor that the annotation `name` adds to `type_node`
+    /// takes.
+    fn given_to(&self, name: &str, type_node: Node) -> Vec<(String, String)> {
+        let is_given = |(declaration, field): &(Node, Field)| {
+            let is_needed = field.is_final || self.is_non_null(*declaration);
+            !field.is_static
+                && !field.name.starts_with('$')
+                && match name {
+                    "AllArgsConstructor" | "Value" => !(field.is_final && field.is_initialized),
+                    "RequiredArgsConstructor" | "Data" => is_needed && !field.is_initialized,
+                    _ => false,
+                }
+        };
+        let fields = self.fields(type_node).into_iter().filter(is_given);
+        fields.map(|(_, field)| (field.java_type, field.name)).collect()
     }
 
     /// `@NonNull` of Lombok or of another library, which Lombok heeds too.
@@ -480,6 +585,7 @@ impl<'a> Lombok<'a> {
             annotation,
             declaration,
             class_name: named.map_or_else(|| capitalized(&type_path(&built)) + "Builder", str::to_string),
+            is_open,
             type_arguments: if is_open { "<?, ?>".to_string() } else { self.type_arguments(method.unwrap_or(type_node)) },
             built,
             is_static: method.is_none_or(|method| has_modifier(method, "static")),
@@ -532,6 +638,56 @@ impl<'a> Lombok<'a> {
         let build = self.text(builder.annotation, "buildMethodName").unwrap_or("build").to_string();
         methods.push(Generated::new(Access::Wider, false, builder.built.clone(), build, Vec::new()));
         methods
+    }
+
+    /// What `@FieldNameConstants` adds to `type_node`.
+    fn field_names(&self, type_node: Node) -> Option<FieldNames> {
+        let annotation = self.annotation(type_node, "FieldNameConstants")?;
+        let named = self.text(annotation, "innerTypeName").filter(|name| !name.is_empty());
+        let only_included = self.flag(annotation, "onlyExplicitlyIncluded") == Some(true);
+        let is_named = |(declaration, field): &(Node, Field)| {
+            let says = |what: &str| self.annotation(*declaration, what).is_some();
+            let is_ordinary = !field.is_static && !field.name.starts_with('$') && !only_included;
+            says("FieldNameConstants.Include") || (is_ordinary && !says("FieldNameConstants.Exclude"))
+        };
+        Some(FieldNames {
+            class_name: named.unwrap_or("Fields").to_string(),
+            is_enum: self.flag(annotation, "asEnum") == Some(true),
+            access: self.access(annotation, "level")?,
+            names: self.fields(type_node).into_iter().filter(is_named).map(|(_, field)| field.name).collect(),
+        })
+    }
+
+    /// The names of fields `type_name` (`Order.Fields`) and the type they are in.
+    fn field_names_named<'t>(&self, tree: &'t Tree, type_name: &str) -> Option<(Node<'t>, FieldNames)> {
+        if !self.source.contains("FieldNameConstants") {
+            return None;
+        }
+        let (owner, class_name) = type_name.rsplit_once('.')?;
+        let owner = JAVA_TYPES.find(tree, self.source, owner)?;
+        let names = self.field_names(owner).filter(|names| names.class_name == class_name)?;
+        Some((owner, names))
+    }
+
+    /// The types the fields and methods of `type_node` with a `@Delegate` hand
+    /// their methods on from: those it names, else their own.
+    fn delegates(&self, type_node: Node) -> Vec<String> {
+        let mut delegates = Vec::new();
+        for member in type_body_java(type_node).map(body_members).unwrap_or_default() {
+            let Some(annotation) = self.annotation(member, "Delegate").filter(|_| !has_modifier(member, "static")) else {
+                continue;
+            };
+            let own_type = member.child_by_field_name("type").map(|written| self.source[written.byte_range()].to_string());
+            let named = |class: Node| self.source[class.byte_range()].strip_suffix(".class").map(|name| name.trim().to_string());
+            match self.value(annotation, "types") {
+                Some(list) if list.kind() == "element_value_array_initializer" => {
+                    delegates.extend(list.named_children(&mut list.walk()).filter_map(named));
+                }
+                Some(class) => delegates.extend(named(class)),
+                None => delegates.extend(own_type),
+            }
+        }
+        delegates
     }
 
     /// `type_node`'s name with its own type parameters: `Box<T>`.
@@ -643,6 +799,11 @@ fn without_prefix(name: &str, prefixes: Option<&[String]>) -> Option<String> {
         let goes_on = prefix.ends_with(char::is_alphabetic) && rest.starts_with(char::is_lowercase);
         (!goes_on).then(|| with_first(rest, |first| first.to_lowercase().collect()))
     })
+}
+
+/// `Order` of `shop.Order`.
+fn simple_type_name(path: &str) -> &str {
+    path.rsplit('.').next().unwrap_or(path)
 }
 
 fn capitalized(name: &str) -> String {

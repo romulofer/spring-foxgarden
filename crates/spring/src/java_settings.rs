@@ -236,12 +236,13 @@ impl JavaSettings {
     }
 
     /// The release of the JDK the build tool will run on: the chosen one, else
-    /// `JAVA_HOME`'s. `None` when neither says.
-    fn compiler_major(&self) -> Option<u32> {
-        match &self.jdk {
-            Some(home) => jdk_major(home),
-            None => jdk_major(Path::new(&std::env::var_os("JAVA_HOME")?)),
-        }
+    /// `JAVA_HOME`'s, else the one on the `PATH`. `None` when none says.
+    pub fn compiler_major(&self) -> Option<u32> {
+        let ambient = || match std::env::var_os("JAVA_HOME") {
+            Some(home) => Some(PathBuf::from(home)),
+            None => Some(crate::java_on_path()?.parent()?.parent()?.to_path_buf()),
+        };
+        jdk_major(&self.jdk.clone().or_else(ambient)?)
     }
 
     fn gradle_args(&self) -> Vec<String> {

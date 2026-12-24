@@ -280,26 +280,36 @@ pub(crate) fn kotlin_function_signature(node: Node, source: &str, unfiltered: bo
     let return_type = return_type(node, source);
 
     let params_node = child_by_kind(node, "function_value_parameters")?;
-    let mut params = Vec::new();
     let mut cursor = params_node.walk();
-    for param in params_node.named_children(&mut cursor) {
-        if param.kind() != "parameter" {
-            continue;
-        }
-        let (ident, ty) = identifier_and_type_children(param);
-        if let (Some(ident), Some(ty)) = (ident, ty) {
-            params.push((
-                source[ty.byte_range()].to_string(),
-                source[ident.byte_range()].to_string(),
-            ));
-        }
-    }
+    let given = params_node.named_children(&mut cursor).collect();
 
     Some(MethodSignature {
         name: source[name_node.byte_range()].to_string(),
         return_type,
-        params,
+        params: kotlin_parameters(given, source),
     })
+}
+
+/// The type and name of each parameter among the children of a function's or a
+/// constructor's list. A `vararg`'s type has Java's `...` after it.
+pub(crate) fn kotlin_parameters(list: Vec<Node>, source: &str) -> Vec<(String, String)> {
+    let is_variadic = |modifiers: Node| source[modifiers.byte_range()].split_whitespace().any(|modifier| modifier == "vararg");
+    let mut parameters = Vec::new();
+    // A function's are written before the parameter's node, a constructor's
+    // in it.
+    let mut before = None;
+    for node in list {
+        if !matches!(node.kind(), "parameter" | "class_parameter") {
+            before = Some(node).filter(|node| node.kind() == "parameter_modifiers");
+            continue;
+        }
+        let modifiers = before.take().or_else(|| child_by_kind(node, "modifiers"));
+        if let (Some(name), Some(type_)) = identifier_and_type_children(node) {
+            let repeated = if modifiers.is_some_and(is_variadic) { "..." } else { "" };
+            parameters.push((source[type_.byte_range()].to_string() + repeated, source[name.byte_range()].to_string()));
+        }
+    }
+    parameters
 }
 
 fn collect_kotlin_functions(tree: &Tree, source: &str, type_name: &str, unfiltered: bool) -> Vec<MethodSignature> {

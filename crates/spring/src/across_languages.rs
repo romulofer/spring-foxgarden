@@ -5,7 +5,7 @@
 use fg_extension::{MemberKind, MemberStep, MemberView, ReceiverType, TypeMember};
 use tree_sitter::{Node, Tree};
 
-use crate::code_model;
+use crate::code_model::{self, Model};
 use crate::fields::record_components;
 use crate::identifier_type::{child_by_kind, receiver_type_node, type_body_kotlin};
 use crate::jvm_library::{kotlin_property, shown};
@@ -15,6 +15,7 @@ use crate::kotlin_members::{
 use crate::library_types::{call, name_and_arguments, without_wildcard};
 use crate::static_members::implicit_enum_methods;
 use crate::type_names::{JAVA_TYPES, KOTLIN_TYPES, declared_name};
+use crate::type_parameters::fill;
 use crate::{JAVA, KOTLIN};
 
 /// `code_model::type_members`, as a file of the language `reader` writes them.
@@ -26,10 +27,16 @@ pub fn type_members(
     type_name: &str,
     view: MemberView,
 ) -> Vec<TypeMember> {
-    if reader == language_id {
-        return code_model::type_members(language_id, tree, source, type_name, view);
-    }
-    seen_from(reader, language_id, tree, source, type_name, view).into_iter().map(|seen| seen.member).collect()
+    let Some((type_name, arguments)) = Model::of(language_id, tree, source).map(|model| model.with_its_arguments(type_name)) else {
+        return Vec::new();
+    };
+    let mut members = if reader == language_id {
+        code_model::type_members(language_id, tree, source, type_name, view)
+    } else {
+        seen_from(reader, language_id, tree, source, type_name, view).into_iter().map(|seen| seen.member).collect()
+    };
+    members.iter_mut().for_each(|member| fill(member, &arguments, reader));
+    members
 }
 
 /// `code_model::member_type`, for a `step` in a file of the language `reader`.
@@ -42,8 +49,12 @@ pub fn member_type(
     step: &MemberStep,
 ) -> Option<ReceiverType> {
     let own = |step: &MemberStep| code_model::member_type(language_id, tree, source, type_name, step);
+    if reader == language_id {
+        return own(step);
+    }
+    let (type_name, _) = Model::of(language_id, tree, source)?.with_its_arguments(type_name);
     // A library's type is the same one to both.
-    if reader == language_id || name_and_arguments(type_name).is_some() {
+    if name_and_arguments(type_name).is_some() {
         return own(step);
     }
     let seen = [MemberView::Static, MemberView::Outside]
@@ -107,6 +118,15 @@ fn seen_from(reader: &str, language_id: &str, tree: &Tree, source: &str, type_na
     match (reader, language_id, view) {
         // Nobody asks: "Override Method" stays in one language.
         (.., MemberView::Overridable) => Vec::new(),
+        (.., MemberView::Constructors) => {
+            let written = |type_: &str| if reader == JAVA { java_type(type_) } else { shown(type_, true) };
+            let constructors = code_model::type_members(language_id, tree, source, type_name, view).into_iter();
+            let seen = constructors.map(|member| {
+                let params = member.params.iter().map(|(type_, name)| (written(type_), name.clone())).collect();
+                Seen { member: TypeMember { params, ..member }, told_by: ToldBy::Itself }
+            });
+            seen.collect()
+        }
         (KOTLIN, JAVA, _) => java_seen_from_kotlin(tree, source, type_name, view).unwrap_or_default(),
         (JAVA, KOTLIN, MemberView::Static) => kotlin_statics_seen_from_java(tree, source, type_name).unwrap_or_default(),
         // Kotlin's arrays are Java's.
@@ -293,6 +313,9 @@ fn is_seen(modifiers: &[&str]) -> bool {
 
 /// The Kotlin type `written` in Java's notation.
 fn java_type(written: &str) -> String {
+    if let Some(repeated) = written.strip_suffix("...") {
+        return java_type(repeated) + "...";
+    }
     let written = without_wildcard(written);
     let (name, is_nullable) = written.strip_suffix('?').map_or((written, false), |name| (name, true));
     match name {

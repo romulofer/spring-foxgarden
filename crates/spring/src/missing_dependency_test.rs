@@ -33,6 +33,11 @@ const MAIN: &str = "src/main/java/com/example/Task.java";
 const TEST: &str = "src/test/java/com/example/TaskTest.java";
 const LOMBOK_SOURCE: &str = "package com.example;\nimport lombok.Data;\n@Data\npublic class Task {}\n";
 
+/// Where nothing says which JDK the build runs on.
+fn apply(fix: &ProjectFix, text: &str) -> Option<String> {
+    apply_with(fix, text, None)
+}
+
 /// The build file after the only fix offered for `source`'s `needle`.
 fn fixed(files: &[(&str, &str)], path: &str, source: &str, needle: &str) -> String {
     let (_dir, fixes) = fixes_for(files, path, source, needle);
@@ -93,20 +98,20 @@ fn other_dependencies_elements_of_a_pom_are_left_alone() {
 
 #[test]
 fn a_java_23_pom_is_told_to_run_processors() {
-    let property = "<maven.compiler.proc>full</maven.compiler.proc>";
+    let told = "<proc>full</proc>";
     let release = |release: u32| {
         pom(&format!("  <properties>\n    <maven.compiler.release>{release}</maven.compiler.release>\n  </properties>\n"))
     };
     let text = fixed(&[("pom.xml", &release(25))], MAIN, LOMBOK_SOURCE, "lombok");
-    assert!(text.contains(&format!("</maven.compiler.release>\n    {property}\n  </properties>\n")), "{text}");
-    assert!(!fixed(&[("pom.xml", &release(21))], MAIN, LOMBOK_SOURCE, "lombok").contains(property));
+    assert!(text.contains(told), "{text}");
+    assert!(!fixed(&[("pom.xml", &release(21))], MAIN, LOMBOK_SOURCE, "lombok").contains(told));
 
-    // Said by the parent: the module has no `<properties>` yet.
+    // Said by the parent: the module has neither dependencies nor a build yet.
     let module = pom("");
     let files = [("pom.xml", release(25)), ("app/pom.xml", module)];
     let files: Vec<(&str, &str)> = files.iter().map(|(name, text)| (*name, text.as_str())).collect();
     let text = fixed(&files, &format!("app/{MAIN}"), LOMBOK_SOURCE, "lombok");
-    assert!(text.contains(&format!("  <properties>\n    {property}\n  </properties>\n  <dependencies>\n")), "{text}");
+    assert!(text.contains(told) && text.contains("  </dependencies>\n  <build>\n    <plugins>\n"), "{text}");
 }
 
 #[test]
@@ -120,7 +125,7 @@ fn a_pom_listing_its_processors_gets_lombok_in_every_list() {
         text.contains("            </path>\n            <path>\n              <groupId>org.projectlombok</groupId>\n              <artifactId>lombok</artifactId>\n              <version>${lombok.version}</version>\n            </path>\n          </annotationProcessorPaths>"),
         "{text}"
     );
-    assert!(!text.contains("maven.compiler.proc"));
+    assert!(!text.contains("<proc>"));
 }
 
 #[test]
@@ -460,4 +465,14 @@ fn a_static_method_that_is_imported_already_offers_nothing() {
     for import in ["org.mockito.Mockito.verify", "org.mockito.Mockito.*"] {
         assert!(titles_with(TEST_STARTER, &format!("import static {import};\n"), "verify(a);", "verify").is_empty(), "{import}");
     }
+}
+
+#[test]
+fn lombok_is_made_to_run_on_a_jdk_newer_than_the_release() {
+    let before = pom(&format!("{BOOT_4_PARENT}  <properties>\n    <java.version>21</java.version>\n  </properties>\n"));
+    let (_dir, fixes) = fixes_for(&[("pom.xml", &before)], MAIN, LOMBOK_SOURCE, "lombok");
+    let says_proc = |compiler| apply_with(&fixes[0], &before, compiler).unwrap().contains("<proc>full<");
+    assert!(says_proc(Some(26)));
+    assert!(!says_proc(Some(21)));
+    assert!(!says_proc(None));
 }

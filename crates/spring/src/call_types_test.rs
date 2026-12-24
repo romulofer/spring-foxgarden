@@ -48,6 +48,7 @@ fn told_for(signatures: &[&str], given: &[&str]) -> Option<String> {
             in_this_file: false,
             library_names: Vec::new(),
             steps: Vec::new(),
+            is_the_receivers: false,
         };
         GivenValue { range: 0..0, is_function: written.starts_with("->"), type_: (*written != "_").then_some(type_) }
     });

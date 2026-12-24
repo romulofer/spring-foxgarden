@@ -269,6 +269,33 @@ impl Type {
         self.class.nested.iter().any(|(nested, _)| nested == name)
     }
 
+    /// The methods `name` it declares itself, as `view` shows them to a type
+    /// that inherits them.
+    pub fn overloads(&self, view: MemberView, name: &str, is_kotlin: bool) -> impl Iterator<Item = TypeMember> {
+        self.overloads_as(false, view, name, is_kotlin)
+    }
+
+    fn overloads_as(&self, is_own: bool, view: MemberView, name: &str, is_kotlin: bool) -> impl Iterator<Item = TypeMember> {
+        let methods = self.methods_that(move |method| method.name == name && is_seen(method.access, self, is_own, view));
+        methods.map(move |method| listed(with_repeated(method), is_kotlin)).filter(|member| member.kind == MemberKind::Method)
+    }
+
+    /// What creates a value of it: of an abstract class, for a subclass to
+    /// call.
+    fn constructors(&self, is_kotlin: bool) -> Vec<TypeMember> {
+        let wanted = if self.is(ABSTRACT) { PUBLIC | PROTECTED } else { PUBLIC };
+        let name = self.class.name.rsplit(['/', '$']).next().unwrap_or_default();
+        let constructors = self.class.methods.iter().filter(|method| {
+            method.name == "<init>" && method.access & wanted != 0 && method.access & SYNTHETIC == 0
+        });
+        let created = constructors.filter_map(|member| {
+            let type_ = method_type(&member.signature, &self.arguments)?;
+            let member = listed(with_repeated(Method { member, type_ }), is_kotlin);
+            Some(TypeMember { name: name.to_string(), type_text: String::new(), ..member })
+        });
+        created.collect()
+    }
+
     fn is(&self, flag: u16) -> bool {
         self.class.access & flag != 0
     }
@@ -305,6 +332,8 @@ fn is_seen(access: u16, owner: &Type, is_own: bool, view: MemberView) -> bool {
         MemberView::Inside | MemberView::Inherited => {
             access & (PUBLIC | PROTECTED) != 0 && !(is_static && owner.is(INTERFACE))
         }
+        // `Type::constructors`
+        MemberView::Constructors => false,
         MemberView::Overridable => access & (PUBLIC | PROTECTED) != 0 && access & (STATIC | FINAL) == 0,
     }
 }
@@ -334,6 +363,27 @@ impl TypeLibrary for JvmLibrary {
         let mut members = object.map_or_else(Vec::new, |object| self.members_seen(object, MemberView::Outside, is_kotlin));
         members.extend(self.statics(&found, is_kotlin));
         Some(members)
+    }
+
+    fn overloads(&self, language_id: &str, type_name: &str, view: MemberView, name: &str) -> Vec<TypeMember> {
+        let is_kotlin = language_id == KOTLIN;
+        let kotlin = self.kotlin.as_ref().filter(|_| is_kotlin);
+        if let Some(types) = imported_from(type_name) {
+            let mut found: Vec<TypeMember> =
+                types.flat_map(|type_name| self.overloads(language_id, type_name, MemberView::Static, name)).collect();
+            let functions = kotlin.map(|kotlin| kotlin.functions(name)).unwrap_or_default();
+            found.extend(functions.iter().map(|function| member_of(function, &Vec::new(), false)));
+            return found;
+        }
+        if let Some(kotlin) = kotlin {
+            return kotlin.view(self).overloads(type_name, view, name);
+        }
+        let Some(mut found) = self.find(&in_java(type_name)) else { return Vec::new() };
+        if view == MemberView::Constructors && name_and_arguments(type_name).is_none() {
+            // `E`, rather than what any `E` is.
+            found.arguments.clear();
+        }
+        self.overloads_of(&found, view, name, is_kotlin)
     }
 
     fn member_type(&self, language_id: &str, type_name: &str, step: &MemberStep) -> Option<(String, MemberView)> {
@@ -440,6 +490,21 @@ impl JvmLibrary {
         listed.members
     }
 
+    /// The methods `name` that `found` declares or inherits, or what creates a
+    /// value of it.
+    pub(crate) fn overloads_of(&self, found: &Type, view: MemberView, name: &str, is_kotlin: bool) -> Vec<TypeMember> {
+        if view == MemberView::Constructors {
+            return found.constructors(is_kotlin);
+        }
+        let mut all: Vec<TypeMember> = Vec::new();
+        for (at, owner) in self.with_supertypes(found.clone()).iter().enumerate() {
+            let is_handed_down = |member: &TypeMember| !all.iter().any(|known| known.params == member.params);
+            let own: Vec<TypeMember> = owner.overloads_as(at == 0, view, name, is_kotlin).filter(is_handed_down).collect();
+            all.extend(own);
+        }
+        all
+    }
+
     /// What `found` has without a value of it: the types declared inside it and
     /// its static members.
     pub(crate) fn statics(&self, found: &Type, is_kotlin: bool) -> Vec<TypeMember> {
@@ -526,6 +591,17 @@ impl Listed {
             None => self.members.push(member),
         }
     }
+}
+
+/// `method` with `...` for the array it can be given one by one.
+fn with_repeated(mut method: Method) -> Method {
+    if method.member.access & VARARGS != 0
+        && let Some(last) = method.type_.arguments.last_mut()
+        && let Some(repeated) = last.strip_suffix("[]")
+    {
+        *last = format!("{repeated}...");
+    }
+    method
 }
 
 /// `method` as a list shows it. To Kotlin a getter is a property, and a

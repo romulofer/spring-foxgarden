@@ -132,6 +132,7 @@ fn a_members_type_has_the_types_arguments_in_it() {
                 in_this_file: false,
                 library_names: Vec::new(),
                 steps: Vec::new(),
+                is_the_receivers: false,
             })
         });
         let step = MemberStep { arguments, returns, ..call(name) };
@@ -177,6 +178,7 @@ fn given(name: &str, given: &[&str]) -> MemberStep {
             in_this_file: false,
             library_names: Vec::new(),
             steps: Vec::new(),
+            is_the_receivers: false,
         }),
     });
     MemberStep { arguments: Some(given.len()), given: given.collect(), ..call(name) }
@@ -382,4 +384,32 @@ fn the_cost_of_the_names_of_real_libraries() {
             println!("{language_id} {prefix}: {took:?} {} {first:?}", names.len());
         }
     }
+}
+
+#[test]
+fn every_overload_of_a_method_is_told() {
+    let project = Project::new().with_jar(&[
+        ("shop/Base", "shop/Base <T:Ljava/lang/Object;>Ljava/lang/Object;\n <init> (TT;)V\n add (TT;)V\n static of (I)V"),
+        (
+            "shop/Order",
+            "shop/Order Lshop/Base<Ljava/lang/String;>;\n <init> ()V\n varargs <init> (I[Ljava/lang/String;)V\n private <init> (J)V\n add (I)V\n add (IJ)V\n add (Ljava/lang/String;)V\n getTotal ()I",
+        ),
+    ]);
+    let library = project.library();
+    let told = |language_id: &str, type_name: &str, view: MemberView, name: &str| -> Vec<String> {
+        let overloads = library.overloads(language_id, type_name, view, name).into_iter();
+        let types = |member: &TypeMember| member.params.iter().map(|(type_, _)| type_.clone()).collect::<Vec<_>>().join(", ");
+        overloads.map(|member| format!("{}({})", member.name, types(&member))).collect()
+    };
+    assert_eq!(told(JAVA, "java.lang.String", MemberView::Outside, "split"), ["split(String)", "split(String, int)"]);
+    assert_eq!(told(JAVA, "java.lang.String", MemberView::Static, "format"), ["format(String, Object...)"]);
+    assert_eq!(told(JAVA, "java.util.List<Order>", MemberView::Outside, "remove"), ["remove(int)", "remove(Object)"]);
+    // What is overridden once.
+    assert_eq!(told(JAVA, "shop.Order", MemberView::Outside, "add"), ["add(int)", "add(int, long)", "add(String)"]);
+    assert_eq!(told(JAVA, "shop.Order", MemberView::Constructors, "Order"), ["Order()", "Order(int, String...)"]);
+    assert_eq!(told(KOTLIN, "shop.Order", MemberView::Constructors, "Order"), ["Order()", "Order(Int, String...)"]);
+    assert_eq!(told(JAVA, "shop.Base", MemberView::Constructors, "Base"), ["Base(T)"]);
+    assert_eq!(told(JAVA, "shop.Base<Long>", MemberView::Constructors, "Base"), ["Base(Long)"]);
+    assert_eq!(told(JAVA, "static java.lang.String|shop.Base", MemberView::Inside, "format"), ["format(String, Object...)"]);
+    assert_eq!(told(JAVA, "shop.Nowhere", MemberView::Outside, "add"), [""; 0]);
 }

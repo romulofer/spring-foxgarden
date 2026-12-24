@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use fg_extension::{
-    AnalyzerFinding, Capability, CommentTokens, AnalyzerRun, BuildProblem, BuildTask, BuildToolHandle, CodeGeneration, CommandSpec, ConfigProperty, Contributions, CoverageReport,
+    AnalyzerFinding, CallTarget, Capability, CommentTokens, AnalyzerRun, BuildProblem, BuildTask, BuildToolHandle, CodeGeneration, CommandSpec, ConfigProperty, Contributions, CoverageReport,
     ArchiveKind, CompanionFile, Extension, ExtensionManifest, FileIcon, LatestVersionSource, ServerInstall, GrammarContribution, GrammarSource, DocStub, HttpRoute, ImportCandidate, ImportEdit, Snippet, InstalledRuntime, LanguageContribution,
     DebugAdapterContribution, DebugAttach, DebugTarget, HostRuntime, LanguageId, LanguageServerContribution, MemberStep, MemberView, NodeKinds, ProjectRelease, ReceiverType, ResolvedServerStart,
     RunSpec, RunTarget, ScaffoldSpec, ServerStartContext, TestCase, TestFailureLocation, TypeDeclaration, TypeFields, TypeLibrary,
@@ -41,10 +41,12 @@ mod analyzers;
 mod annotations;
 mod boilerplate;
 pub mod build_tools;
+mod call_targets;
 mod call_types;
 mod class_file;
 mod code_model;
 mod codegen;
+mod constructors;
 pub mod config_metadata;
 pub mod coverage;
 mod debug_variables;
@@ -84,8 +86,10 @@ mod temp_path;
 #[cfg(test)]
 mod test_classes;
 mod type_names;
+mod type_parameters;
 mod type_signature;
 mod unchecked;
+mod unprocessed_lombok;
 pub mod run;
 mod profiler;
 mod receiver_chain;
@@ -547,6 +551,14 @@ impl Extension for SpringExtension {
         code_model::argument_type(language_id, tree, source, range)
     }
 
+    fn call_targets(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, start: usize) -> Vec<CallTarget> {
+        call_targets::call_targets(language_id, tree, source, start)
+    }
+
+    fn parameter_text(&self, language_id: &str, type_text: &str, name: &str) -> Option<String> {
+        call_targets::parameter_text(language_id, type_text, name)
+    }
+
     fn written_type(
         &self,
         language_id: &str,
@@ -609,8 +621,12 @@ impl Extension for SpringExtension {
         missing_dependency::fixes(language_id, file, source, byte)
     }
 
+    fn failed_build_fixes(&self, _tool_id: &str, project_root: &Path, problems: &[BuildProblem]) -> Vec<ProjectFix> {
+        unprocessed_lombok::fixes(project_root, problems)
+    }
+
     fn apply_project_fix(&self, fix: &ProjectFix, text: &str) -> Option<String> {
-        missing_dependency::apply(fix, text)
+        missing_dependency::apply(fix, text).or_else(|| unprocessed_lombok::apply(fix, text))
     }
 
     fn annotation_candidates(&self, language_id: &str) -> Vec<ImportCandidate> {
@@ -849,6 +865,9 @@ fn jdtls_initialization_options(
     let mut java = serde_json::json!({
         "configuration": { "runtimes": jdtls_runtimes(ctx, settings) },
         "completion": { "favoriteStaticMembers": FAVORITE_STATIC_MEMBERS },
+        // Off by default: it then offers `textDocument/signatureHelp` and
+        // answers nothing.
+        "signatureHelp": { "enabled": true },
     });
     if let Some(chosen) = settings.jdtls_settings() {
         merge_json(&mut java, chosen);

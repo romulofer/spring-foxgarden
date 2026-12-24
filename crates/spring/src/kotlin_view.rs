@@ -91,6 +91,50 @@ impl<'a> KotlinView<'a> {
         Some(members)
     }
 
+    /// `TypeLibrary::overloads`
+    pub fn overloads(&self, type_name: &str, view: MemberView, name: &str) -> Vec<TypeMember> {
+        let type_name = in_kotlin(type_name);
+        let owners = self.owners(&type_name);
+        let Some(first) = owners.first() else { return Vec::new() };
+        if matches!(view, MemberView::Static | MemberView::Constructors) {
+            let companion = self.companion(first).filter(|_| view == MemberView::Static);
+            let mut found = companion.map(|companion| self.overloads(&companion, MemberView::Outside, name)).unwrap_or_default();
+            if let Declared::ClassFile(type_) = &first.declared {
+                found.extend(self.jvm.overloads_of(type_, view, name, true));
+            }
+            return found;
+        }
+        let mut found: Vec<TypeMember> = Vec::new();
+        let mut add = |member: TypeMember| {
+            let is_known = found.iter().any(|known| {
+                known.params.iter().map(|(type_, _)| type_).eq(member.params.iter().map(|(type_, _)| type_))
+            });
+            if !is_known {
+                found.push(member);
+            }
+        };
+        let is_it = |callable: &Callable| callable.is_function && callable.name == name;
+        for owner in owners.iter() {
+            match &owner.declared {
+                Declared::ClassFile(type_) => type_.overloads(view, name, true).for_each(&mut add),
+                Declared::Kotlin(class, arguments) => {
+                    class.members.iter().filter(|member| is_it(member)).for_each(|member| add(member_of(member, arguments, false)));
+                    if SEEN_OF_JAVAS.iter().any(|(of, seen)| *of == owner.name && seen.contains(&name))
+                        && let Some(java) = self.of_java(owner)
+                    {
+                        java.overloads(MemberView::Outside, name, true).for_each(&mut add);
+                    }
+                }
+            }
+        }
+        if view == MemberView::Outside {
+            for (extension, arguments, _) in self.extensions(&owners, |extension| !extension.is_deprecated && is_it(&extension.callable)) {
+                add(member_of(&extension.callable, &arguments, false));
+            }
+        }
+        found
+    }
+
     /// `TypeLibrary::member_type`
     pub fn member_type(&self, type_name: &str, step: &MemberStep) -> Option<(String, MemberView)> {
         let type_name = in_kotlin(type_name);
@@ -471,7 +515,7 @@ pub(crate) fn member_of(callable: &Callable, arguments: &TypeArguments, is_commo
     let shown = |written: &str| shown_in_kotlin(&with_arguments(written, arguments));
     let params = callable.arguments.iter().map(|argument| {
         let type_text = shown(&argument.type_);
-        (if argument.is_variadic { type_text + "..." } else { type_text }, String::new())
+        (if argument.is_variadic { type_text + "..." } else { type_text }, argument.name.clone())
     });
     TypeMember {
         name: callable.name.clone(),
