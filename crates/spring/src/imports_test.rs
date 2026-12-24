@@ -265,3 +265,13 @@ fn a_type_is_not_imported_over_another_of_its_name() {
     let method = "import static a.A.get;\n\nclass T {}\n";
     assert!(import_edit(&parsed(JAVA, method), method, JAVA, "b.B.get").is_some());
 }
+
+#[test]
+fn a_name_of_the_files_own_package_needs_no_import() {
+    for (language_id, source) in [(KOTLIN, "package com.example.shop\n\nclass A\n"), (JAVA, "package com.example.shop;\n\nclass A {}\n")] {
+        let tree = parsed(language_id, source);
+        assert_eq!(import_edit(&tree, source, language_id, "com.example.shop.Order"), None);
+        assert!(import_edit(&tree, source, language_id, "com.example.shop.data.Order").is_some());
+        assert!(import_edit(&tree, source, language_id, "com.example.Order").is_some());
+    }
+}

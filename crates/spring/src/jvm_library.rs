@@ -304,6 +304,16 @@ impl TypeLibrary for JvmLibrary {
         Some((told.filter(|told| told != "void")?, MemberView::Outside))
     }
 
+    fn type_and_supertypes(&self, language_id: &str, type_name: &str) -> Vec<String> {
+        if imported_from(type_name).is_some() {
+            return Vec::new();
+        }
+        match self.kotlin.as_ref().filter(|_| language_id == KOTLIN) {
+            Some(kotlin) => kotlin.view(self).with_supertypes(type_name),
+            None => Types::with_supertypes(self, &in_java(type_name)),
+        }
+    }
+
     fn depends_on_arguments(&self, language_id: &str, type_name: &str, step: &MemberStep) -> bool {
         let is_kotlin = language_id == KOTLIN;
         let kotlin = self.kotlin.as_ref().filter(|_| is_kotlin);

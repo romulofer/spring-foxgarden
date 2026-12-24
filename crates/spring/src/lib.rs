@@ -31,7 +31,7 @@ use fg_extension::{
     ArchiveKind, CompanionFile, Extension, ExtensionManifest, FileIcon, LatestVersionSource, ServerInstall, GrammarContribution, GrammarSource, DocStub, HttpRoute, ImportCandidate, ImportEdit, Snippet, InstalledRuntime, LanguageContribution,
     DebugAdapterContribution, DebugAttach, DebugTarget, HostRuntime, LanguageId, LanguageServerContribution, MemberStep, MemberView, NodeKinds, ProjectRelease, ReceiverType, ResolvedServerStart,
     RunSpec, RunTarget, ScaffoldSpec, ServerStartContext, TestCase, TestFailureLocation, TypeDeclaration, TypeFields, TypeLibrary,
-    ProjectFix, TypeMember, VirtualDocuments, CURRENT_SCHEMA_VERSION, ProfileRequest,
+    FreeMember, ProjectFix, TypeMember, VirtualDocuments, CURRENT_SCHEMA_VERSION, ProfileRequest,
 };
 
 use crate::jvm_library::JvmLibrary;
@@ -49,7 +49,8 @@ pub mod config_metadata;
 pub mod coverage;
 mod debug_variables;
 mod fields;
-pub mod gradle;
+pub mod free_members;
+mod gradle;
 pub mod http_routes;
 mod identifier_type;
 mod imported_functions;
@@ -275,6 +276,7 @@ impl Extension for SpringExtension {
             scaffolds: scaffold::contributions(),
             http_route_languages: vec![JAVA.to_string(), KOTLIN.to_string()],
             type_library_languages: vec![JAVA.to_string(), KOTLIN.to_string()],
+            free_member_languages: vec![KOTLIN.to_string()],
             source_root_dir_names: vec!["java".to_string(), "kotlin".to_string()],
             workspace_edit_commands: vec!["java.apply.workspaceEdit".to_string()],
             save_actions: Vec::new(),
@@ -494,6 +496,28 @@ impl Extension for SpringExtension {
 
     fn supertypes(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, type_name: &str) -> Vec<ReceiverType> {
         code_model::supertypes(language_id, tree, source, type_name)
+    }
+
+    fn free_members(&self, language_id: &str, path: &Path, tree: &tree_sitter::Tree, source: &str) -> Vec<FreeMember> {
+        free_members::free_members(language_id, path, tree, source)
+    }
+
+    fn may_have_free_members(&self, language_id: &str, source: &str) -> bool {
+        language_id != KOTLIN || free_members::may_have_any(source)
+    }
+
+    fn extended_type(&self, language_id: &str, member: &FreeMember, types: &[String]) -> Option<usize> {
+        (language_id == KOTLIN).then(|| free_members::extended_type(member, types))?
+    }
+
+    fn free_member_type(
+        &self,
+        language_id: &str,
+        tree: &tree_sitter::Tree,
+        source: &str,
+        member: &FreeMember,
+    ) -> Option<ReceiverType> {
+        free_members::free_member_type(language_id, tree, source, member)
     }
 
     fn argument_type(

@@ -202,7 +202,7 @@ pub fn receiver_type(language_id: &str, tree: &Tree, source: &str, byte: usize, 
 
 /// How many variables set to another, and lambdas after another, are followed:
 /// `val a = b` and `val b = a` are possible in code still typed.
-const MAX_VALUES: usize = 16;
+pub(crate) const MAX_VALUES: usize = 16;
 
 /// How many chains are read for one answer. In `a.map { }.map { }.map { }` the
 /// last lambda's value is read through the first's twice, and so on.
@@ -276,7 +276,7 @@ fn written_supertypes(declaration: Node) -> Vec<Node> {
 }
 
 /// One source and the types its language declares.
-struct Model<'a> {
+pub(crate) struct Model<'a> {
     language_id: &'a str,
     types: &'static TypeKinds,
     tree: &'a Tree,
@@ -285,7 +285,7 @@ struct Model<'a> {
 }
 
 impl<'a> Model<'a> {
-    fn of(language_id: &'a str, tree: &'a Tree, source: &'a str) -> Option<Self> {
+    pub fn of(language_id: &'a str, tree: &'a Tree, source: &'a str) -> Option<Self> {
         let types = match language_id {
             JAVA => &JAVA_TYPES,
             KOTLIN => &KOTLIN_TYPES,
@@ -371,7 +371,13 @@ impl<'a> Model<'a> {
         if is_type(&links[0]) && links[0].arguments.is_none() {
             return then(self.receiver(in_package(links[0].name), MemberView::Static), &links[1..]);
         }
-        then(self.owner_of(&links[0], byte, values_left)?, links)
+        let owner = self.owner_of(&links[0], byte, values_left)?;
+        let steps_before = owner.steps.len();
+        let mut found = then(owner, links)?;
+        if let Some(step) = found.steps.get_mut(steps_before) {
+            step.is_unqualified = true;
+        }
+        Some(found)
     }
 
     /// What the member `link`, written alone at `byte`, is a member of. In
@@ -395,8 +401,10 @@ impl<'a> Model<'a> {
             true => around(),
             false => self.this(byte, values_left).or_else(|| around().filter(|_| is_value)),
         };
-        let functions = type_of_imported_functions(&imports, self.language_id).filter(|_| link.arguments.is_some());
-        let Some(functions) = functions else { return this };
+        let functions = type_of_imported_functions(&imports, self.language_id);
+        let Some(functions) = functions.filter(|_| link.arguments.is_some() || (this.is_none() && self.language_id == KOTLIN)) else {
+            return this;
+        };
         match this {
             Some(this) if !(this.in_this_file && this.library_names.is_empty() && this.steps.is_empty()) => {
                 // One type can be told to have more, not a value's.
@@ -427,6 +435,7 @@ impl<'a> Model<'a> {
             arguments: link.arguments,
             returns: returns.map(Box::new),
             given: link.given.iter().map(|range| self.given(range.clone())).collect(),
+            is_unqualified: false,
         }]
     }
 
@@ -530,7 +539,7 @@ impl<'a> Model<'a> {
     /// The type of the expression `value`, when it is a chain, a cast or an
     /// object created there; Kotlin's `value ?: other` and `value!!` are
     /// `value`'s.
-    fn value_type(&self, value: Node, values_left: usize) -> Option<ReceiverType> {
+    pub fn value_type(&self, value: Node, values_left: usize) -> Option<ReceiverType> {
         let values_left = values_left.checked_sub(1)?;
         let around = || self.type_around(value.start_byte()).unwrap_or_default();
         let written = |node: Node| self.type_named(&around(), &self.source[node.byte_range()]);
@@ -693,7 +702,7 @@ impl<'a> Model<'a> {
     /// library's that holds others keeps its arguments, `List<Shop.Order>`, an
     /// array being one too: `Array<Order>`; so does any other this source does
     /// not declare. A package before it stays.
-    fn type_named(&self, type_name: &str, written: &str) -> String {
+    pub fn type_named(&self, type_name: &str, written: &str) -> String {
         let written = without_wildcard(written);
         if written == UNKNOWN {
             return written.to_string();
@@ -737,7 +746,7 @@ impl<'a> Model<'a> {
     }
 
     /// The type `written`, as `type_named` names it.
-    fn receiver(&self, written: String, view: MemberView) -> ReceiverType {
+    pub fn receiver(&self, written: String, view: MemberView) -> ReceiverType {
         self.receiver_among(written, view, false)
     }
 

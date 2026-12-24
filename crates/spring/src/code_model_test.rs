@@ -196,7 +196,10 @@ fn a_kotlin_type_name_lists_what_it_has_without_a_value() {
 
     let foo = Some(("Foo".to_string(), MemberView::Outside, true));
     assert_eq!(kotlin_receiver(source, "inside", "foo"), foo, "a top-level function's parameter");
-    assert_eq!(kotlin_receiver(source, "inside", "unknown"), None);
+    // It may be a property that another file declares outside of a type.
+    let unknown = receiver_type(KOTLIN, &tree, source, source.rfind("inside").unwrap(), "unknown").unwrap();
+    assert_eq!(unknown.type_name, "");
+    assert!(matches!(&unknown.steps[..], [step] if step.name == "unknown" && step.is_unqualified));
 }
 
 #[test]

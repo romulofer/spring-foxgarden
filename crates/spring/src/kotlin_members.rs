@@ -257,7 +257,7 @@ pub(crate) fn modifiers_of<'a>(declaration: Node, source: &'a str) -> Vec<&'a st
 }
 
 /// Whether `declaration`'s own `modifiers` child declares `private`.
-fn has_private_modifier(declaration: Node, source: &str) -> bool {
+pub(crate) fn has_private_modifier(declaration: Node, source: &str) -> bool {
     child_by_kind(declaration, "modifiers").is_some_and(|modifiers| is_private(modifiers, source))
 }
 

@@ -451,7 +451,7 @@ fn as_kotlin(found: Found) -> Found {
 }
 
 /// `written` with the type parameters in it that `arguments` has replaced.
-fn with_arguments(written: &str, arguments: &TypeArguments) -> String {
+pub(crate) fn with_arguments(written: &str, arguments: &TypeArguments) -> String {
     let mut replaced = String::with_capacity(written.len());
     let mut rest = written;
     while let Some(c) = rest.chars().next() {

@@ -368,6 +368,7 @@ pub(crate) fn call(name: &str) -> MemberStep {
         arguments: Some(0),
         returns: None,
         given: Vec::new(),
+        is_unqualified: false,
     }
 }
 

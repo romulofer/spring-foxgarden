@@ -136,11 +136,15 @@ fn names_a_method(qualified_name: &str) -> bool {
 }
 
 /// The edit that imports `qualified_name` into `source`, or `None` when it
-/// already is, or `language_id` is not a JVM language. A class's method gets
+/// already is, `source` is of the same package or `language_id` is not a JVM
+/// language. A class's method gets
 /// Java's `import static`. Static imports and the others are kept in blocks of
 /// their own, each in order.
 pub fn import_edit(tree: &Tree, source: &str, language_id: &str, qualified_name: &str) -> Option<ImportEdit> {
     import_kind(language_id)?;
+    if qualified_name.rsplit_once('.').is_some_and(|(package, _)| Some(package) == package_of(tree.root_node(), source)) {
+        return None;
+    }
     let is_static = language_id == JAVA && names_a_method(qualified_name);
     let (alike, others): (Vec<_>, Vec<_>) =
         existing_imports(tree.root_node(), source, language_id).into_iter().partition(|import| import.is_static == is_static);
@@ -160,6 +164,16 @@ pub fn import_edit(tree: &Tree, source: &str, language_id: &str, qualified_name:
         (ImportInsertion::AfterLast(_), None) => first_import_insertion_point(tree, &statement),
     };
     Some(ImportEdit { byte, text })
+}
+
+/// The package the file says it is of.
+pub(crate) fn package_of<'a>(root: Node, source: &'a str) -> Option<&'a str> {
+    let mut cursor = root.walk();
+    let declaration = root.children(&mut cursor).find(|child| matches!(child.kind(), "package_declaration" | "package_header"))?;
+    // An annotation may come before Java's.
+    let mut cursor = declaration.walk();
+    let name = declaration.named_children(&mut cursor).filter(|part| !part.is_extra()).last()?;
+    Some(&source[name.byte_range()])
 }
 
 /// Where to put the file's very first import: right after the `package`
