@@ -51,7 +51,7 @@ pub(crate) fn type_named(qualified_name: String, visibility: Visibility) -> Free
         params: Vec::new(),
         read_only: true,
         is_common: false,
-        takes_lambda: false,
+        lambda: None,
     };
     FreeMember { member, extends: Vec::new(), qualified_name, visibility }
 }

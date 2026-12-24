@@ -8,15 +8,46 @@ use crate::type_names::type_path;
 /// The types of the values that a function of the type `written` takes. `None`
 /// when only the declaration of the type tells.
 pub(crate) fn values_of_function(written: &str) -> Option<Vec<String>> {
+    Some(named_values_of_function(written)?.into_iter().map(|(_, type_)| type_).collect())
+}
+
+/// The same, each with the name it has there, `""` for none: `line` of
+/// `(line: Line) -> Unit`.
+pub(crate) fn named_values_of_function(written: &str) -> Option<Vec<(&str, String)>> {
     if let Some((before, _)) = around_arrow(written) {
         // The `Order` of `Order.(Line) -> Unit` is `this`.
         let list = &before[opening_of_last(before)? + 1..before.len() - 1];
-        // `line: Line`
-        let type_of = |value: &str| value.split_once(':').map_or(value, |(_, type_)| type_).trim().to_string();
-        let wrapped = format!("F<{list}>");
-        let (_, values) = name_and_arguments(&wrapped)?;
-        return Some(values.into_iter().filter(|value| !value.is_empty()).map(type_of).collect());
+        return Some(parts_of(list).filter(|value| !value.is_empty()).map(named).collect());
     }
+    Some(values_of_jdks(written)?.into_iter().map(|type_| ("", type_)).collect())
+}
+
+/// `line: Line`, or a type alone, which may have a `:` in it:
+/// `(line: Line) -> Unit`.
+fn named(value: &str) -> (&str, String) {
+    let is_name = |name: &str| name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '`' | ' '));
+    let (name, type_) = value.split_once(':').filter(|(name, _)| is_name(name)).unwrap_or(("", value));
+    (name.trim(), type_.trim().to_string())
+}
+
+/// What the commas of `list` outside of any bracket separate.
+fn parts_of(list: &str) -> impl Iterator<Item = &str> {
+    let (mut depth, mut previous) = (0isize, ' ');
+    let parts = list.split(move |c: char| {
+        match c {
+            '(' | '<' => depth += 1,
+            ')' => depth -= 1,
+            '>' if previous != '-' => depth -= 1,
+            _ => {}
+        }
+        previous = c;
+        c == ',' && depth == 0
+    });
+    parts.map(str::trim)
+}
+
+/// `values_of_function` of an interface, by its name.
+fn values_of_jdks(written: &str) -> Option<Vec<String>> {
     if type_path(written.trim_end_matches('?')) == "Runnable" {
         return Some(Vec::new());
     }

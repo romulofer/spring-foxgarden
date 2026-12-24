@@ -433,7 +433,8 @@ impl Metadata {
         message
     }
 
-    /// `kotlin.Function1<this T, R>` is a `T.() -> R`, and what starts with
+    /// `kotlin.Function1<this T, R>` is a `T.() -> R`,
+    /// `kotlin.Function1<at: T, R>` an `(at: T) -> R`, and what starts with
     /// `suspend ` a function that is one.
     fn type_(&mut self, written: &str, parameters: &[&str]) -> Vec<u8> {
         let nullable = if written.ends_with('?') { number(3, 1) } else { Vec::new() };
@@ -455,11 +456,20 @@ impl Metadata {
                     message.extend(field(100, &mark));
                     (2, type_)
                 }
+                Some((name, type_)) if name.ends_with(':') => (2, type_),
                 _ => (2, argument),
             };
             message.extend(field(2, &match argument {
                 "*" => number(1, 3),
-                _ => [number(1, projection), field(2, &self.type_(type_, parameters))].concat(),
+                _ => {
+                    let mut type_ = self.type_(type_, parameters);
+                    if let Some((name, _)) = argument.split_once(": ") {
+                        let text = field(2, &[number(1, 9), number(5, self.text(name))].concat());
+                        let mark = [number(1, self.class("kotlin.ParameterName")), field(2, &text)].concat();
+                        type_.extend(field(100, &mark));
+                    }
+                    [number(1, projection), field(2, &type_)].concat()
+                }
             }));
         }
         message.extend(nullable);

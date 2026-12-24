@@ -52,6 +52,9 @@ pub(crate) struct Argument {
     pub type_: String,
     pub is_optional: bool,
     pub is_variadic: bool,
+    /// Of a function's type, the names its parameters have, `""` for none:
+    /// `index` of `(index: Int, T) -> Unit`.
+    pub names: Vec<String>,
 }
 
 /// The functions and properties a file declares outside of a class, from the
@@ -313,6 +316,26 @@ impl<'a> Scope<'a> {
         if type_.number(3) == Some(1) { written + "?" } else { written }
     }
 
+    /// The names in the type of `argument`, a function's, that the values given
+    /// to it have.
+    fn names_in_function(&self, argument: Message<'a>) -> Vec<String> {
+        let own = argument.message(3);
+        let Some(type_) = own.or_else(|| self.shared.get(argument.number(5)? as usize).copied()) else { return Vec::new() };
+        let has_mark = |type_: Message<'a>, name: &str| type_.messages(100).find(|mark| mark.number(1).is_some_and(|mark| self.names.class(mark) == name));
+        // The first is `this`, the last what it returns, after the
+        // `Continuation` of a `suspend` one.
+        let first = usize::from(has_mark(type_, "kotlin.ExtensionFunctionType").is_some());
+        let after = 1 + (type_.number(1).unwrap_or(0) & 1) as usize;
+        let name_of = |value: Message<'a>| {
+            let type_ = value.message(2).or_else(|| self.shared.get(value.number(3)? as usize).copied())?;
+            let written = has_mark(type_, "kotlin.ParameterName")?.message(2)?.message(2)?;
+            Some(self.names.text(written.number(5)?))
+        };
+        let names: Vec<String> = type_.messages(2).map(|value| name_of(value).unwrap_or_default()).collect();
+        let names = names.get(first..names.len().saturating_sub(after)).unwrap_or_default();
+        if names.iter().all(String::is_empty) { Vec::new() } else { names.to_vec() }
+    }
+
     /// The public functions and properties in these fields of `message`.
     fn callables(&self, message: Message<'a>, functions: u64, properties: u64) -> Vec<Callable> {
         let functions = message.messages(functions).filter_map(|function| self.function(function));
@@ -334,6 +357,7 @@ impl<'a> Scope<'a> {
                     name: argument.number(2).map(|name| self.names.text(name)).unwrap_or_default(),
                     is_optional: argument.number(1).unwrap_or(0) & 2 != 0,
                     is_variadic: repeated.is_some(),
+                    names: scope.names_in_function(argument),
                     type_: repeated.or_else(|| scope.type_at(argument, 3, 5, 0)).unwrap_or_default(),
                 }
             })

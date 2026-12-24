@@ -83,7 +83,9 @@ fn opening_bracket(text: &str) -> Option<usize> {
     None
 }
 
-fn names_for(type_text: &str) -> Option<Vec<String>> {
+/// The names for a value of the type `type_text`, the likeliest first. `None` when
+/// that is no type's name.
+pub(crate) fn names_for(type_text: &str) -> Option<Vec<String>> {
     let element = type_text.trim_end_matches(['.', '[', ']', ' ']);
     let is_array = element.len() < type_text.len();
     let (path, arguments) = name_and_arguments(element).unwrap_or((element, Vec::new()));

@@ -214,7 +214,7 @@ pub(crate) fn hands_down_statics(language_id: &str, tree: &Tree, source: &str, t
 fn array_members(type_name: &str) -> Vec<TypeMember> {
     let element = name_and_arguments(type_name).map(|(_, arguments)| arguments[0]).unwrap_or_default();
     let length = FieldInfo { name: "length".to_string(), java_type: "int".to_string(), is_final: true };
-    let clone = MethodSignature { name: "clone".to_string(), return_type: format!("{element}[]"), params: Vec::new(), takes_lambda: false };
+    let clone = MethodSignature { name: "clone".to_string(), return_type: format!("{element}[]"), params: Vec::new(), lambda: None };
     vec![field_member(length), method_member(clone)]
 }
 
@@ -1504,7 +1504,7 @@ fn field_member(field: FieldInfo) -> TypeMember {
         params: Vec::new(),
         read_only: field.is_final,
         is_common: false,
-        takes_lambda: false,
+        lambda: None,
     }
 }
 
@@ -1516,7 +1516,7 @@ fn type_member((name, keyword): (String, &str)) -> TypeMember {
         params: Vec::new(),
         read_only: false,
         is_common: false,
-        takes_lambda: false,
+        lambda: None,
     }
 }
 
@@ -1528,7 +1528,7 @@ fn method_member(method: MethodSignature) -> TypeMember {
         params: method.params,
         read_only: false,
         is_common: false,
-        takes_lambda: method.takes_lambda,
+        lambda: method.lambda,
     }
 }
 

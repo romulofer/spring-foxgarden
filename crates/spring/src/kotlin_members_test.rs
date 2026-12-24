@@ -1,4 +1,5 @@
 use super::*;
+use crate::lambda_names::lambda_names_test::as_written;
 
 /// Parses with this extension's own grammar — in real use the editor does
 /// the parsing, so what these tests need is any tree of the right grammar.
@@ -232,10 +233,10 @@ fn kotlin_functions_in_type_reads_return_type_and_parameters() {
 }
 
 #[test]
-fn a_function_is_called_with_a_lambda_alone_when_nothing_else_is_needed() {
-    let takes_lambda = |params: &str| {
+fn a_function_is_called_with_the_lambda_it_is_given_last() {
+    let given = |params: &str| {
         let source = format!("class Foo {{\n    fun edit({params}) {{\n    }}\n}}\n");
-        kotlin_functions_in_type(&parsed(&source), &source, "Foo")[0].takes_lambda
+        as_written(&kotlin_functions_in_type(&parsed(&source), &source, "Foo")[0].lambda)
     };
     for params in [
         "by: Order.() -> Unit",
@@ -247,20 +248,24 @@ fn a_function_is_called_with_a_lambda_alone_when_nothing_else_is_needed() {
         "by: Consumer<Order>",
         "by: Runnable",
     ] {
-        assert!(takes_lambda(params), "{params}");
+        assert_eq!(given(params), "{ }", "{params}");
     }
     for params in [
         "",
         "id: Long",
-        "id: Long, by: () -> Unit",
-        "id: Long = 1, name: String, by: () -> Unit",
         "by: () -> Unit, id: Long",
         "by: () -> Unit = { }",
         "vararg by: () -> Unit",
         "orders: List<() -> Unit>",
     ] {
-        assert!(!takes_lambda(params), "{params}");
+        assert_eq!(given(params), "", "{params}");
     }
+    // Something else has to be given before it.
+    for params in ["id: Long, by: () -> Unit", "id: Long = 1, name: String, by: () -> Unit"] {
+        assert_eq!(given(params), "() { }", "{params}");
+    }
+    assert_eq!(given("by: (index: Int, Order) -> Unit"), "{ index, order -> }");
+    assert_eq!(given("first: Int, by: Order.(Int, Line) -> Unit"), "() { i, line -> }");
 }
 
 #[test]

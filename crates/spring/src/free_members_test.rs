@@ -1,6 +1,7 @@
 use super::*;
 use crate::JAVA;
 use crate::library_types::call;
+use crate::lambda_names::lambda_names_test::as_written;
 
 fn kotlin(source: &str) -> Tree {
     let mut parser = tree_sitter::Parser::new();
@@ -224,8 +225,9 @@ fun plain(data: Order): Order = data
 }
 
 #[test]
-fn a_function_tells_whether_a_lambda_is_all_it_needs() {
+fn a_function_tells_the_lambda_it_is_given() {
     let declared = members("fun order(by: Order.() -> Unit) = Order()\nfun Order.edit(id: Int = 1, by: () -> Unit) { }\nfun find(id: Int, by: () -> Unit) { }\nval by: () -> Unit = { }\n");
-    let given: Vec<&str> = declared.iter().filter(|free| free.member.takes_lambda).map(|free| free.member.name.as_str()).collect();
-    assert_eq!(given, ["order", "edit"]);
+    let given: Vec<&str> = declared.iter().filter(|free| free.member.lambda.is_some()).map(|free| free.member.name.as_str()).collect();
+    assert_eq!(given, ["order", "edit", "find"]);
+    assert_eq!(as_written(&declared[2].member.lambda), "() { }");
 }

@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use fg_extension::{FreeMember, MemberKind, MemberStep, MemberView, StepKind, TypeMember, Visibility, split_name};
+use fg_extension::{FreeMember, MemberKind, MemberStep, MemberView, StepKind, TakenLambda, TypeMember, Visibility, split_name};
 
 use crate::call_types::{Callee, Types};
 use crate::class_file::{PUBLIC, STATIC};
@@ -17,6 +17,7 @@ use crate::jvm_library::{Found, JvmLibrary, Listed, MAX_SUPERTYPES, Type, create
 use crate::kotlin_library::{Declaration, KotlinLibrary};
 use crate::kotlin_metadata::{ANY, Argument, Callable, Class, SUSPEND_FUNCTION};
 use crate::kotlin_names::{in_kotlin, java_name, shown_in_kotlin};
+use crate::lambda_names::names_of_values;
 use crate::library_types::{CONSTRUCTOR, THIS, UNKNOWN, name_and_arguments, without_wildcard};
 use crate::type_signature::{MethodType, OBJECT, TypeArguments, dotted};
 
@@ -517,9 +518,7 @@ impl Types for KotlinView<'_> {
 
     fn values_of_function(&self, written: &str) -> Option<Vec<String>> {
         if is_kotlins_function(written) {
-            let (_, mut arguments) = name_and_arguments(written)?;
-            arguments.pop();
-            return Some(arguments.into_iter().filter(|value| !value.starts_with(THIS)).map(str::to_string).collect());
+            return Some(values_of_kotlins(written)?.into_iter().map(str::to_string).collect());
         }
         Some(self.jvm.values_of_function(written)?.iter().map(|value| in_kotlin(value)).collect())
     }
@@ -640,18 +639,31 @@ pub(crate) fn member_of(callable: &Callable, arguments: &TypeArguments, is_commo
         params: params.collect(),
         read_only: callable.read_only,
         is_common,
-        takes_lambda: takes_lambda(&callable.arguments),
+        lambda: taken_lambda(&callable.arguments, &shown),
     }
 }
 
-/// Whether a function is all that has to be given for `arguments`, the last of
-/// them: `launch { }`.
-fn takes_lambda(arguments: &[Argument]) -> bool {
-    let Some((last, others)) = arguments.split_last() else { return false };
-    !last.is_optional
-        && !last.is_variadic
-        && is_kotlins_function(last.type_.trim_end_matches('?'))
-        && others.iter().all(|argument| argument.is_optional || argument.is_variadic)
+/// The function that has to be given for the last of `arguments`: `launch { }`.
+fn taken_lambda(arguments: &[Argument], shown: &dyn Fn(&str) -> String) -> Option<TakenLambda> {
+    let (last, others) = arguments.split_last()?;
+    let type_ = last.type_.trim_end_matches('?');
+    if last.is_optional || last.is_variadic || !is_kotlins_function(type_) {
+        return None;
+    }
+    let types: Vec<String> = values_of_kotlins(type_)?.into_iter().map(shown).collect();
+    let types: Vec<&str> = types.iter().map(String::as_str).collect();
+    let written: Vec<&str> = last.names.iter().map(String::as_str).collect();
+    let after_others = !others.iter().all(|argument| argument.is_optional || argument.is_variadic);
+    Some(TakenLambda { names: names_of_values(&written, &types), after_others })
+}
+
+/// The types of the values given to a function of the type `written`, one of
+/// Kotlin's. What is `this` in it is none of them.
+fn values_of_kotlins(written: &str) -> Option<Vec<&str>> {
+    let (_, mut arguments) = name_and_arguments(written)?;
+    arguments.pop();
+    arguments.retain(|value| !value.starts_with(THIS));
+    Some(arguments)
 }
 
 /// Whether `step` can be `callable`.

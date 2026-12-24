@@ -6,6 +6,7 @@ use super::*;
 use crate::library_types::call;
 use crate::test_classes::{class, jar, jdk, kotlin_class, kotlin_file, kotlin_module, kotlin_stdlib};
 use crate::{JAVA, KOTLIN};
+use crate::lambda_names::lambda_names_test::as_written;
 
 const OBJECT_CLASS: &str = "java/lang/Object
     toString ()Ljava/lang/String;
@@ -404,6 +405,8 @@ fn with_pages(dir: &Path) -> JvmLibrary {
     let functions = "fun web.Page.change(kotlin.Function1<this web.PageDsl<kotlin.Int>, kotlin.Unit>): web.Page
         fun web.Page.old(): kotlin.Int
         fun <T> kotlin.collections.List<T>.table(kotlin.Function2<this web.Page, T, kotlin.Unit>): web.Table<T>
+        fun <T> kotlin.collections.List<T>.numbered(kotlin.Int, kotlin.Function3<this web.Page, at: kotlin.Int, T, kotlin.Unit>): kotlin.Unit
+        fun <T> kotlin.collections.List<T>.later(suspend kotlin.Function3<at: kotlin.Int, T, kotlin.coroutines.Continuation<in kotlin.Unit>, kotlin.Any?>): kotlin.Unit
         fun <T> T.shown(): T
         val kotlin.CharSequence.title: web.Page
         fun page(suspend kotlin.Function2<this web.PageDsl<kotlin.String>, kotlin.coroutines.Continuation<in kotlin.Unit>, kotlin.Any?>): web.Page
@@ -459,11 +462,13 @@ fn a_type_has_the_functions_of_libraries_to_import() {
     assert_eq!(extending("web.Nowhere", None), [""; 0]);
     assert!(library.extending(JAVA, "web.Page", None).is_empty());
     assert!(library.extending(KOTLIN, "static web.*", None).is_empty());
-    let given = |type_name: &str, name: &str| library.extending(KOTLIN, type_name, Some(name))[0].member.takes_lambda;
+    let given = |type_name: &str, name: &str| library.extending(KOTLIN, type_name, Some(name))[0].member.lambda.is_some();
     assert!(given("web.Page", "change") && given("java.util.ArrayList<Order>", "table") && !given("web.Page", "shown"));
+    let lambda = |name: &str| as_written(&library.extending(KOTLIN, "java.util.ArrayList<Order>", Some(name))[0].member.lambda);
+    assert_eq!((lambda("numbered"), lambda("later")), ("() { at, order -> }".to_string(), "{ at, order -> }".to_string()));
     // What has a default need not be given.
     let of_dsl = library.members(KOTLIN, "web.PageDsl<kotlin.Int>", MemberView::Outside).unwrap();
-    let given: Vec<String> = of_dsl.into_iter().filter(|member| member.takes_lambda && !member.is_common).map(|member| member.name).collect();
+    let given: Vec<String> = of_dsl.into_iter().filter(|member| member.lambda.is_some() && !member.is_common).map(|member| member.name).collect();
     assert_eq!(given, ["head"]);
     // They are not the type's own.
     let listed = listed(&library, "web.Page", MemberView::Outside);
@@ -599,12 +604,28 @@ fn real_libraries_tell_their_functions() {
         ("kotlin.collections.List<kotlin.String>", &["filter", "map", "forEach", "sumOf", "first"], &["fold", "contains", "take", "plus"]),
     ] {
         let members = library.members(KOTLIN, type_name, MemberView::Outside).unwrap();
-        let takes_lambda = |name: &str| members.iter().any(|member| member.name == name && member.takes_lambda);
+        let takes_lambda = |name: &str| {
+            members.iter().any(|member| member.name == name && member.lambda.as_ref().is_some_and(|lambda| !lambda.after_others))
+        };
         assert!(given.iter().all(|name| takes_lambda(name)), "{type_name}");
         assert!(!not_given.iter().any(|name| takes_lambda(name)), "{type_name}");
     }
+    for (type_name, name, expected) in [
+        ("kotlin.collections.List<kotlin.String>", "fold", "() { acc, s -> }"),
+        ("kotlin.collections.List<shop.Order>", "forEachIndexed", "{ index, order -> }"),
+        ("kotlin.collections.List<shop.Order>", "reduce", "{ acc, order -> }"),
+        ("kotlin.collections.List<shop.Order>", "windowed", "() { }"),
+        ("kotlin.collections.MutableMap<kotlin.String, shop.Order>", "forEach", "{ s, order -> }"),
+        ("kotlin.collections.MutableMap<kotlin.String, shop.Order>", "getOrPut", "() { }"),
+        ("kotlin.collections.MutableMap<kotlin.String, shop.Order>", "merge", "() { order1, order2 -> }"),
+        ("java.util.concurrent.CompletableFuture<shop.Order>", "thenApply", "{ }"),
+    ] {
+        let members = library.members(KOTLIN, type_name, MemberView::Outside).unwrap();
+        let given: Vec<String> = members.iter().filter(|member| member.name == name).map(|member| as_written(&member.lambda)).collect();
+        assert!(given.iter().any(|given| given == expected), "{type_name} {name}: {given:?}");
+    }
     let launch = library.extending(KOTLIN, SCOPE, Some("launch"));
-    assert!(launch.iter().any(|free| free.member.takes_lambda), "its context and its start have defaults");
+    assert!(launch.iter().any(|free| as_written(&free.member.lambda) == "{ }"), "its context and its start have defaults");
     for (typed, expected) in [("runA", "org.springframework.boot.runApplication"), ("runB", "kotlinx.coroutines.runBlocking"), ("measureTimeM", "kotlin.system.measureTimeMillis")] {
         let names = library.names(KOTLIN, typed, 30);
         assert!(names.iter().any(|free| free.qualified_name == expected), "{typed}: {names:?}");

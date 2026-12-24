@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use fg_extension::{FreeMember, LambdaParameter, MemberKind, MemberStep, MemberView, StepKind, TypeLibrary, TypeMember, Visibility, match_name, split_name};
+use fg_extension::{FreeMember, LambdaParameter, MemberKind, MemberStep, MemberView, StepKind, TakenLambda, TypeLibrary, TypeMember, Visibility, match_name, split_name};
 
 use crate::KOTLIN;
 use crate::call_types::{self, Callee, Types, boxed};
@@ -23,6 +23,7 @@ use crate::kotlin_metadata::Class;
 use crate::kotlin_names::{in_java, in_kotlin, shown_in_kotlin};
 use crate::kotlin_view::member_of;
 use crate::imported_functions::imported_from;
+use crate::lambda_names::names_of_values;
 use crate::library_types::{CONSTRUCTOR, UNKNOWN, is_kotlins_own, name_and_arguments, without_wildcard};
 use crate::type_names::starts_with_a_capital;
 use crate::type_signature::{
@@ -199,12 +200,21 @@ impl JvmLibrary {
         }
     }
 
-    /// Whether Kotlin calls a method that takes `arguments` with nothing but a
-    /// function: `csrf { }` for `csrf(Customizer<CsrfConfigurer>)`.
-    fn takes_lambda(&self, arguments: &[String]) -> bool {
-        let [argument] = arguments else { return false };
-        let name = argument.split('<').next().unwrap_or(argument);
-        name.starts_with("kotlin.jvm.functions.Function") || self.class_named(name).is_some_and(|class| class.is_function)
+    /// The function Kotlin writes after a call of a method that takes
+    /// `arguments`: `csrf { }` for `csrf(Customizer<CsrfConfigurer>)`.
+    fn taken_lambda(&self, arguments: &[String]) -> Option<TakenLambda> {
+        let (last, others) = arguments.split_last()?;
+        let name = last.split('<').next().unwrap_or(last);
+        let values = if name.starts_with("kotlin.jvm.functions.Function") {
+            let (_, given) = name_and_arguments(last).unwrap_or_default();
+            given.iter().rev().skip(1).rev().map(|value| value.to_string()).collect()
+        } else {
+            self.class_named(name).filter(|class| class.is_function)?;
+            self.values_of_function(last).unwrap_or_default()
+        };
+        let values: Vec<String> = values.iter().map(|value| shown_in_kotlin(value)).collect();
+        let types: Vec<&str> = values.iter().map(String::as_str).collect();
+        Some(TakenLambda { names: names_of_values(&[], &types), after_others: !others.is_empty() })
     }
 
     /// `found`, then every type it extends or implements, the nearest first and
@@ -605,7 +615,7 @@ impl JvmLibrary {
             params: Vec::new(),
             read_only: false,
             is_common: false,
-            takes_lambda: false,
+            lambda: None,
         });
         nested.chain(self.members_seen(found.clone(), view, is_kotlin)).collect()
     }
@@ -641,7 +651,7 @@ impl Listed {
                     params: Vec::new(),
                     read_only: field.access & FINAL != 0,
                     is_common: false,
-                    takes_lambda: false,
+                    lambda: None,
                 });
             }
         }
@@ -661,8 +671,8 @@ impl Listed {
             let signature = (method.member.name.clone(), method.type_.arguments.clone());
             let is_common = self.common.contains(&signature);
             if is_seen(method.member.access, true, owner, is_own, view) && self.signatures.insert(signature) {
-                let takes_lambda = is_kotlin && library.takes_lambda(&method.type_.arguments);
-                self.add(TypeMember { is_common, takes_lambda, ..listed(method, is_kotlin) });
+                let lambda = if is_kotlin { library.taken_lambda(&method.type_.arguments) } else { None };
+                self.add(TypeMember { is_common, lambda, ..listed(method, is_kotlin) });
             }
         }
     }
@@ -676,8 +686,8 @@ impl Listed {
     pub fn add(&mut self, member: TypeMember) {
         self.added.insert((member.kind == MemberKind::Method, member.name.clone(), member.params.len()));
         let alike = self.members.iter_mut().find(|known| {
-            (known.kind, &known.name, &known.type_text, known.takes_lambda)
-                == (member.kind, &member.name, &member.type_text, member.takes_lambda)
+            (known.kind, &known.name, &known.type_text, &known.lambda)
+                == (member.kind, &member.name, &member.type_text, &member.lambda)
         });
         match alike {
             // The caret goes between the parentheses of either.
@@ -721,7 +731,7 @@ fn listed(method: Method, is_kotlin: bool) -> TypeMember {
         params: arguments.iter().map(|argument| (shown(argument, is_kotlin), String::new())).collect(),
         read_only: kind == MemberKind::Field,
         is_common: false,
-        takes_lambda: false,
+        lambda: None,
     }
 }
 

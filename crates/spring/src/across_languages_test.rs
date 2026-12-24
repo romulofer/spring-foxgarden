@@ -1,4 +1,5 @@
 use super::*;
+use crate::lambda_names::lambda_names_test::as_written;
 
 fn parse(language_id: &str, source: &str) -> Tree {
     let language = if language_id == JAVA { tree_sitter_java::LANGUAGE.into() } else { crate::kotlin_grammar::LANGUAGE.into() };
@@ -240,12 +241,13 @@ fn a_java_method_that_takes_a_function_is_given_a_lambda_in_kotlin() {
     void start(Runnable by) { }
     void edit(int id, Consumer<Order> by) { }
     void add(Order order) { }
+    void both(BiConsumer<Integer, Order> by) { }
 }
 ";
     let tree = parse(JAVA, source);
     let members = type_members(KOTLIN, JAVA, &tree, source, "Orders", MemberView::Outside);
-    let given: Vec<&str> = members.iter().filter(|member| member.takes_lambda).map(|member| member.name.as_str()).collect();
-    assert_eq!(given, ["each", "start"]);
+    let given: Vec<String> = members.iter().map(|member| format!("{} {}", member.name, as_written(&member.lambda))).collect();
+    assert_eq!(given, ["each { }", "start { }", "edit () { }", "add ", "both { i, order -> }"]);
     let to_itself = code_model::type_members(JAVA, &tree, source, "Orders", MemberView::Outside);
-    assert!(!to_itself.iter().any(|member| member.takes_lambda));
+    assert!(!to_itself.iter().any(|member| member.lambda.is_some()));
 }

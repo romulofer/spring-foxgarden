@@ -3,7 +3,7 @@
 //! `MethodSignature` as-is rather than forking them: `is_final` maps to
 //! `val`/`var`, `java_type` to Kotlin's declared type.
 
-use fg_extension::MemberStep;
+use fg_extension::{MemberStep, TakenLambda};
 use tree_sitter::{Node, Tree};
 
 use crate::identifier_type::{
@@ -11,7 +11,7 @@ use crate::identifier_type::{
     is_property_named, property_declaration_type, property_value, receiver_type_node, type_body_kotlin,
 };
 use crate::fields::FieldInfo;
-use crate::function_types::values_of_function;
+use crate::lambda_names::lambda_of;
 use crate::methods::{MethodSignature, simple_name};
 use crate::static_members::implicit_enum_methods;
 use crate::type_names::{KOTLIN_TYPES, declared_name};
@@ -287,18 +287,16 @@ pub(crate) fn kotlin_function_signature(node: Node, source: &str, unfiltered: bo
     Some(MethodSignature {
         name: source[name_node.byte_range()].to_string(),
         return_type,
-        takes_lambda: takes_lambda(&given, source),
+        lambda: taken_lambda(&given, source),
         params: kotlin_parameters(given, source),
     })
 }
 
-/// Whether a function is all that has to be given for the parameters in `list`,
-/// the children of a function's: the last of them, the others having a default
-/// or being a `vararg`.
-fn takes_lambda(list: &[Node], source: &str) -> bool {
-    let Some(last) = list.last().filter(|last| last.kind() == "parameter") else { return false };
+/// The function that has to be given for the last parameter in `list`, the
+/// children of a function's. One with a default is no reason to give another.
+fn taken_lambda(list: &[Node], source: &str) -> Option<TakenLambda> {
+    let last = list.last().filter(|last| last.kind() == "parameter")?;
     let (_, type_) = identifier_and_type_children(*last);
-    let is_function = type_.is_some_and(|type_| values_of_function(&source[type_.byte_range()]).is_some());
     // Its modifiers come before a parameter, its default after it.
     let is_vararg = |at: usize| {
         let before = at.checked_sub(1).map(|before| list[before]).filter(|before| before.kind() == "parameter_modifiers");
@@ -307,7 +305,8 @@ fn takes_lambda(list: &[Node], source: &str) -> bool {
     let has_default = |at: usize| !matches!(list[at + 1].kind(), "parameter" | "parameter_modifiers");
     let at_last = list.len() - 1;
     let mut others = (0..at_last).filter(|at| list[*at].kind() == "parameter");
-    is_function && !is_vararg(at_last) && others.all(|at| has_default(at) || is_vararg(at))
+    let after_others = !others.all(|at| has_default(at) || is_vararg(at));
+    lambda_of(&source[type_?.byte_range()], after_others).filter(|_| !is_vararg(at_last))
 }
 
 /// The type and name of each parameter among the children of a function's or a

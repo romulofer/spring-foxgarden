@@ -7,13 +7,13 @@ use tree_sitter::{Node, Tree};
 
 use crate::code_model::{self, Model};
 use crate::fields::record_components;
-use crate::function_types::values_of_function;
 use crate::identifier_type::{child_by_kind, receiver_type_node, type_body_kotlin};
 use crate::jvm_library::{kotlin_property, shown};
 use crate::kotlin_members::{
     kotlin_function_signature, kotlin_member_property, kotlin_nested_types, modifiers_of, primary_constructor_parameters,
 };
 use crate::kotlin_names::{in_java_words, in_kotlin, known_everywhere};
+use crate::lambda_names::lambda_of;
 use crate::library_types::{call, name_and_arguments, name_in_full, without_wildcard};
 use crate::static_members::implicit_enum_methods;
 use crate::type_names::{JAVA_TYPES, KOTLIN_TYPES, declared_name};
@@ -131,7 +131,7 @@ impl Seen {
         read_only: bool,
         told_by: ToldBy,
     ) -> Self {
-        let member = TypeMember { name: name.to_string(), kind, type_text, params, read_only, is_common: false, takes_lambda: false };
+        let member = TypeMember { name: name.to_string(), kind, type_text, params, read_only, is_common: false, lambda: None };
         Self { member, told_by }
     }
 }
@@ -210,9 +210,9 @@ fn java_seen_from_kotlin(tree: &Tree, source: &str, type_name: &str, view: Membe
                 Seen::field(&property, type_text, !has_setter(&member.name), ToldBy::Member(call(&member.name)))
             }
             None => {
-                let params = member.params.iter().map(|(type_, name)| (shown(type_, true), name.clone())).collect();
-                let takes_lambda = matches!(&member.params[..], [(type_, _)] if values_of_function(type_).is_some());
-                Seen { member: TypeMember { type_text, params, takes_lambda, ..member.clone() }, told_by: ToldBy::Itself }
+                let params: Vec<_> = member.params.iter().map(|(type_, name)| (shown(type_, true), name.clone())).collect();
+                let lambda = params.last().and_then(|(type_, _)| lambda_of(type_, params.len() > 1));
+                Seen { member: TypeMember { type_text, params, lambda, ..member.clone() }, told_by: ToldBy::Itself }
             }
         });
     }

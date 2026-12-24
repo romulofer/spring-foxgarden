@@ -77,6 +77,7 @@ mod kotlin_members;
 mod kotlin_metadata;
 mod kotlin_names;
 mod kotlin_view;
+mod lambda_names;
 mod library_types;
 mod lombok;
 mod lombok_members;
