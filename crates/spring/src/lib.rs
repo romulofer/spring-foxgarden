@@ -50,7 +50,9 @@ mod codegen;
 mod constructors;
 pub mod config_metadata;
 pub mod coverage;
+mod debug_stand_in;
 mod debug_variables;
+mod debug_variables_kotlin;
 mod extension_targets;
 mod facade;
 mod fields;
@@ -202,13 +204,13 @@ impl Extension for SpringExtension {
             ],
             analyzers: analyzers::contributions(),
             profilers: profiler::contributions(),
-            // Breakpoints go through java-debug, which serves Java only —
-            // there's no evidence it debugs Kotlin, and a gutter that can
-            // never pause anything would mislead.
+            // java-debug reads Java alone, but pauses in any class: Kotlin's
+            // files get a stand-in (`debug_stand_in.rs`).
             debug_adapters: vec![DebugAdapterContribution {
                 language_id: JAVA.to_string(),
                 adapter_id: "java".to_string(),
                 start_command: "vscode.java.startDebugSession".to_string(),
+                also_debugs: vec![KOTLIN.to_string()],
             }],
             language_servers: vec![
                 LanguageServerContribution {
@@ -680,6 +682,18 @@ impl Extension for SpringExtension {
         debug_variables::debug_variable_path(language_id, tree, source, byte, paused_byte)
     }
 
+    fn debug_source_names(&self, language_id: &str, path: &Path, source: &str) -> Vec<String> {
+        debug_stand_in::source_names(language_id, path, source)
+    }
+
+    fn debug_stand_in(&self, language_id: &str, path: &Path, source: &str) -> Option<String> {
+        debug_stand_in::stand_in(language_id, path, source)
+    }
+
+    fn debug_variable_name(&self, language_id: &str, name: &str) -> Option<String> {
+        debug_stand_in::variable_name(language_id, name)
+    }
+
     fn generates_code(&self, language_id: &str) -> bool {
         language_id == JAVA
     }
@@ -1071,6 +1085,10 @@ fn java_debug_attach_arguments(attach: &DebugAttach) -> String {
         "name": "FoxGarden",
         "hostName": attach.host,
         "port": attach.port,
+        "sourcePaths": attach.source_roots,
+        // What compiled Kotlin calls to check its parameters: a step into a
+        // function would end in there.
+        "stepFilters": { "skipClasses": ["kotlin.jvm.internal.*"] },
     })
     .to_string()
 }
@@ -1162,7 +1180,14 @@ fn find_debug_plugin_jar(jdtls_launcher: &Path, legacy: Option<&Path>) -> Option
     beside_install
         .into_iter()
         .chain(legacy.map(Path::to_path_buf))
-        .find(|path| path.is_file())
+        .find(|path| is_archive(path))
+}
+
+/// Whether the file at `path` is one: builds from a checkout without Git LFS
+/// wrote its pointer there instead, which jdt.ls ignores without a word.
+fn is_archive(path: &Path) -> bool {
+    let mut start = [0; 2];
+    std::fs::File::open(path).and_then(|mut file| std::io::Read::read_exact(&mut file, &mut start)).is_ok() && start == *b"PK"
 }
 
 // ──────────────────────────────────────────────────────────────────────────

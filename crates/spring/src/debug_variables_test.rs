@@ -112,11 +112,13 @@ fn a_records_component_is_its_field() {
 }
 
 #[test]
-fn kotlin_has_none() {
+fn each_language_is_read_by_its_own_grammar() {
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&crate::kotlin_grammar::LANGUAGE.into()).expect("a bundled grammar must load");
     let source = "fun main() {\n  val order = 1\n  println(order)\n}\n";
     let tree = parser.parse(source, None).expect("parse");
     let byte = source.rfind("order").unwrap();
-    assert_eq!(debug_variable_path(crate::KOTLIN, &tree, source, byte, byte), None);
+    let path_in = |language: &str| debug_variable_path(language, &tree, source, byte, byte);
+    assert_eq!(path_in(crate::KOTLIN), Some(vec!["order".to_string()]));
+    assert_eq!(path_in("python"), None);
 }

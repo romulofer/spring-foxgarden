@@ -10,10 +10,11 @@
 use fg_extension::{Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
-/// Kotlin has no answer: java-debug knows no Kotlin source.
 pub fn debug_variable_path(language_id: &str, tree: &Tree, source: &str, byte: usize, paused_byte: usize) -> Option<Vec<String>> {
-    if language_id != crate::JAVA {
-        return None;
+    match language_id {
+        crate::JAVA => {}
+        crate::KOTLIN => return crate::debug_variables_kotlin::variable_path(tree, source, byte, paused_byte),
+        _ => return None,
     }
     let node = node_at(tree, byte)?;
     let paused = node_at(tree, paused_byte)?;
@@ -40,11 +41,11 @@ pub fn debug_variable_path(language_id: &str, tree: &Tree, source: &str, byte: u
 }
 
 /// The smallest node over the character at `byte`.
-fn node_at(tree: &Tree, byte: usize) -> Option<Node<'_>> {
+pub(crate) fn node_at(tree: &Tree, byte: usize) -> Option<Node<'_>> {
     tree.root_node().descendant_for_byte_range(byte, byte + 1)
 }
 
-fn text<'a>(node: Node, source: &'a str) -> &'a str {
+pub(crate) fn text<'a>(node: Node, source: &'a str) -> &'a str {
     &source[node.byte_range()]
 }
 

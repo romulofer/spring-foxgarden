@@ -279,7 +279,7 @@ fn detecting_a_nonexistent_binary_is_an_error_not_a_panic() {
 
 #[test]
 fn java_debug_attaches_to_the_address_it_is_given_and_names_no_project() {
-    let attach = DebugAttach { host: "127.0.0.1".to_string(), port: 45871 };
+    let attach = DebugAttach { host: "127.0.0.1".to_string(), port: 45871, source_roots: vec!["/tmp/a".into()] };
     let json = SpringExtension
         .debug_attach_arguments("java", &attach)
         .expect("java is this extension's adapter");
@@ -330,9 +330,9 @@ fn the_debug_plugin_is_found_beside_the_installed_jdtls() {
     let dir = tempfile::tempdir().unwrap();
     let launcher = dir.path().join("bin").join("jdtls");
     let jar = dir.path().join(java_debug_plugin_file_name());
-    std::fs::write(&jar, b"jar").unwrap();
+    std::fs::write(&jar, b"PK").unwrap();
     let legacy = dir.path().join("legacy.jar");
-    std::fs::write(&legacy, b"jar").unwrap();
+    std::fs::write(&legacy, b"PK").unwrap();
 
     assert_eq!(find_debug_plugin_jar(&launcher, Some(&legacy)), Some(jar));
 }
@@ -344,9 +344,11 @@ fn an_older_install_falls_back_to_the_jar_an_earlier_build_wrote() {
     let dir = tempfile::tempdir().unwrap();
     let launcher = dir.path().join("bin").join("jdtls");
     let legacy = dir.path().join("legacy.jar");
-    std::fs::write(&legacy, b"jar").unwrap();
+    std::fs::write(&legacy, b"PK").unwrap();
 
     assert_eq!(find_debug_plugin_jar(&launcher, Some(&legacy)), Some(legacy.clone()));
+    std::fs::write(&legacy, "version https://git-lfs.github.com/spec/v1\n").unwrap();
+    assert_eq!(find_debug_plugin_jar(&launcher, Some(&legacy)), None, "a pointer to it is not the jar");
     std::fs::remove_file(&legacy).unwrap();
     assert_eq!(find_debug_plugin_jar(&launcher, Some(&legacy)), None);
 }
