@@ -39,6 +39,7 @@ use crate::kotlin_view::with_arguments;
 use crate::constructors::constructors;
 use crate::library_types::{
     self,
+    CONSTRUCTOR,
     UNKNOWN,
     call, holds_others, names_in_library, is_holder, is_its_receiver, is_made_of_what_is_returned, is_what_is_returned, member_of_holder,
     name_and_arguments, without_wildcard,
@@ -279,11 +280,17 @@ pub fn member_type(language_id: &str, tree: &Tree, source: &str, type_name: &str
         return model.value_taken(type_name, &arguments, index, count);
     }
     if let StepKind::LambdaParameter(parameter) = &step.kind {
-        let signatures = model.signatures(type_name, &arguments, &members_named(language_id, tree, source, type_name, step));
+        // Kotlin's `Rule { }` implements an interface.
+        if step.name == CONSTRUCTOR
+            && let Some(taken) = model.value_taken(type_name, &arguments, parameter.index, parameter.count)
+        {
+            return Some(taken);
+        }
+        let signatures = model.signatures_of(type_name, &arguments, step);
         return model.taken(type_name, &arguments, inferred_arguments::taken(&signatures, step, parameter)?, parameter);
     }
     if let StepKind::LambdaReceiver { function } = step.kind {
-        let signatures = model.signatures(type_name, &arguments, &members_named(language_id, tree, source, type_name, step));
+        let signatures = model.signatures_of(type_name, &arguments, step);
         return Some(model.seen_in(type_name, &arguments, &inferred_arguments::receiver(&signatures, step, function)?));
     }
     if step.kind == StepKind::Creation {
@@ -356,7 +363,7 @@ pub fn member_depends_on_arguments(language_id: &str, tree: &Tree, source: &str,
     let signatures = if step.kind == StepKind::Creation {
         model.constructors(type_name)
     } else {
-        model.signatures(type_name, &arguments, &members_named(language_id, tree, source, type_name, step))
+        model.signatures_of(type_name, &arguments, step)
     };
     match step.kind.is_of_function_given() {
         true => inferred_arguments::taken_depends_on_arguments(&signatures, step),
@@ -498,8 +505,14 @@ impl<'a> Model<'a> {
                     return then(found, &links[1..]);
                 }
                 Some(Declared::OfFunction(name, steps)) => {
-                    let steps = steps.into_iter().map(|step| self.with_given(step)).collect();
-                    return then(self.of_function(name, steps, values_left)?, &links[1..]);
+                    let mut steps: Vec<MemberStep> = steps.into_iter().map(|step| self.with_given(step)).collect();
+                    if let Some(first) = steps.first_mut().filter(|first| first.kind.is_of_function_given()) {
+                        let called = Link { name: &self.source[name.byte_range()], start: name.start_byte(), arguments: Some(0), given: Vec::new() };
+                        first.type_arguments = self.written_type_arguments(&called);
+                    }
+                    let created = self.of_creation(name, &steps);
+                    let of_function = self.of_function(name, steps, values_left);
+                    return then(ReceiverType::first_of(created.into_iter().chain(of_function).collect())?, &links[1..]);
                 }
                 Some(Declared::Unknown) => return None,
                 None => {}
@@ -533,10 +546,42 @@ impl<'a> Model<'a> {
     }
 
     /// What `steps` lead to from what the function named `name`, called on
-    /// nothing, is a member of.
-    fn of_function(&self, name: Node, steps: Vec<MemberStep>, values_left: usize) -> Option<ReceiverType> {
+    /// nothing, is a member of. `None` when `name` is no function's: a type as
+    /// written, `Reply<Line>`. One with what it is called on, `Dialog.Button`,
+    /// is a member of that.
+    fn of_function(&self, name: Node<'a>, steps: Vec<MemberStep>, values_left: usize) -> Option<ReceiverType> {
+        if name.kind() == "navigation_expression" {
+            let mut found = self.value_type(name.named_child(0)?, values_left)?;
+            found.follow_with(&steps);
+            return Some(found);
+        }
+        if name.kind() != "identifier" {
+            return None;
+        }
         let called = Link { name: &self.source[name.byte_range()], start: name.start_byte(), arguments: Some(0), given: Vec::new() };
         Some(unqualified(self.owner_of(&called, name.start_byte(), values_left.checked_sub(1)?)?, steps))
+    }
+
+    /// What `steps`, the first to what a function is given, lead to from the
+    /// constructor of the type `name`. `None` for the name of no type.
+    fn of_creation(&self, name: Node, steps: &[MemberStep]) -> Option<ReceiverType> {
+        let written = &self.source[name.byte_range()];
+        let (first, others) = steps.split_first().filter(|(first, _)| first.kind.is_of_function_given())?;
+        if !type_path(written).starts_with(char::is_uppercase) {
+            return None;
+        }
+        let written = match self.language_id {
+            // `new Box<>(..)` leaves them to the values it is given.
+            JAVA => written.strip_suffix('>').and_then(|open| open.trim_end().strip_suffix('<')).unwrap_or(written).to_string(),
+            _ => written.to_string() + type_arguments_at(self.source, name.end_byte()).unwrap_or_default(),
+        };
+        let around = self.type_around(name.start_byte()).unwrap_or_default();
+        let mut created = self.receiver(self.type_named(&around, &written), MemberView::Outside);
+        let arguments = name_and_arguments(&created.type_name).map(|(_, arguments)| arguments).unwrap_or_default();
+        let type_arguments = arguments.into_iter().map(str::to_string).collect();
+        created.follow_with(&[MemberStep { name: CONSTRUCTOR.to_string(), type_arguments, ..first.clone() }]);
+        created.follow_with(others);
+        Some(created)
     }
 
     /// What the member `link`, written alone at `byte`, is a member of: what
@@ -637,11 +682,14 @@ impl<'a> Model<'a> {
             kind: StepKind::LambdaReceiver { function: call.at },
             ..library_types::call(call.function)
         };
+        let created = call.created(self.source).and_then(|name| self.of_creation(name, std::slice::from_ref(&step)));
         match call.value {
             Some(value) => {
-                let mut found = self.value_type(value, values_left)?;
-                found.follow_with(&[step]);
-                Some(found)
+                let found = self.value_type(value, values_left).map(|mut found| {
+                    found.follow_with(&[step]);
+                    found
+                });
+                ReceiverType::first_of(created.into_iter().chain(found).collect())
             }
             None if call.name.kind() == "identifier" => {
                 // `http { }` calls the `invoke` of a value of that name.
@@ -652,9 +700,9 @@ impl<'a> Model<'a> {
                     value
                 });
                 let of_function = self.of_function(call.name, vec![step], values_left);
-                ReceiverType::first_of(of_function.into_iter().chain(invoked).collect())
+                ReceiverType::first_of(created.into_iter().chain(of_function).chain(invoked).collect())
             }
-            None => None,
+            None => created,
         }
     }
 
@@ -733,6 +781,20 @@ impl<'a> Model<'a> {
         let imports = imported_paths(self.tree.root_node(), self.source, self.language_id);
         let arguments = name_and_arguments(written).map(|(_, arguments)| arguments).unwrap_or_default();
         arguments.into_iter().map(|argument| self.in_full(&self.type_named(&around, argument), &imports)).collect()
+    }
+
+    /// What `step`, a call of a member of `type_name` or of its constructor, may
+    /// be of, the type being given `arguments`.
+    fn signatures_of(&self, type_name: &str, arguments: &TypeArguments, step: &MemberStep) -> Vec<Signature> {
+        if step.name != CONSTRUCTOR {
+            let methods = members_named(self.language_id, self.tree, self.source, type_name, step);
+            return self.signatures(type_name, arguments, &methods);
+        }
+        // Those that are not written are told by the other values.
+        let declaration = self.types.find(self.tree, self.source, type_name).filter(|_| arguments.is_empty());
+        let parameters = declaration.map(|declaration| type_parameters(declaration, self.source)).unwrap_or_default();
+        let all = constructors(self.language_id, self.tree, self.source, type_name).into_iter();
+        all.map(|created| Signature { parameters: parameters.clone(), takes: created.params, returns: String::new() }).collect()
     }
 
     /// What creates a value of the type `type_name` of this source, none when

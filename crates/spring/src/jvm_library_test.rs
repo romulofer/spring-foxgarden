@@ -562,6 +562,11 @@ fn a_lambdas_parameter_is_told_by_real_libraries() {
         ("java.util.concurrent.CompletableFuture<Order>", of_lambda("whenComplete", &[], 1, 2), "Throwable"),
         ("java.util.concurrent.CompletableFuture<Order>", of_lambda("exceptionally", &[], 0, 1), "Throwable"),
         ("java.util.stream.IntStream", of_lambda("mapToObj", &[], 0, 1), "Integer"),
+        // Given to a constructor.
+        ("java.util.PriorityQueue<Order>", MemberStep { type_arguments: vec!["Order".to_string()], ..of_lambda("<init>", &[], 1, 2) }, "Order"),
+        ("java.util.PriorityQueue<Order>", MemberStep { type_arguments: vec!["Order".to_string()], ..of_lambda("<init>", &["int"], 0, 2) }, "Order"),
+        ("java.util.TreeMap<Order, Long>", MemberStep { type_arguments: vec!["Order".to_string(), "Long".to_string()], ..of_lambda("<init>", &[], 0, 2) }, "Order"),
+        ("java.util.PriorityQueue", of_lambda("<init>", &[], 0, 2), ""),
         ("java.util.stream.Stream", of_lambda("iterate", &["Order"], 0, 1), "Order"),
     ] {
         assert_eq!(shown(JAVA, type_name, step.clone()), expected, "{type_name} {}", step.name);

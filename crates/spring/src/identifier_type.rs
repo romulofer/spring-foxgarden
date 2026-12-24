@@ -21,7 +21,7 @@ use tree_sitter::{Node, Tree};
 use crate::fields::{fields_in_class_body, record_components, type_body_java};
 use crate::library_types::{call, component, created_by, has_no_it, steps_to_element, steps_to_lambda_parameter};
 use crate::static_members::enum_constants;
-use crate::type_names::KOTLIN_TYPES;
+use crate::type_names::{KOTLIN_TYPES, starts_with_a_capital};
 
 /// What the declaration of a variable tells of its type.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +32,7 @@ pub(crate) enum Declared<'a> {
     /// from that value's type to its own, none when it is set to the value.
     Value(Node<'a>, Vec<MemberStep>),
     /// The same, from what the function named here, called on nothing, is a
-    /// member of.
+    /// member of. In Java it may be the type that a `new` creates.
     OfFunction(Node<'a>, Vec<MemberStep>),
     /// Neither, so nothing further out by the same name is meant.
     Unknown,
@@ -153,6 +153,14 @@ fn lambda_parameter(
     }]
 }
 
+/// Where each of a Java call's `arguments` is, and which of them `lambda` is.
+fn given_with(arguments: Node, lambda: Node) -> Option<(Vec<Range<usize>>, usize)> {
+    let mut cursor = arguments.walk();
+    let given: Vec<Node> = arguments.named_children(&mut cursor).filter(|given| !given.is_extra() && !given.is_error()).collect();
+    let function = given.iter().position(|given| *given == lambda)?;
+    Some((given.iter().map(Node::byte_range).collect(), function))
+}
+
 /// What the parameter `name` of `lambda` is: its written type, else what the
 /// method given the lambda gives to it.
 fn lambda_parameter_java<'a>(lambda: Node<'a>, source: &str, name: &str) -> Option<Declared<'a>> {
@@ -181,6 +189,12 @@ fn lambda_parameter_java<'a>(lambda: Node<'a>, source: &str, name: &str) -> Opti
     while let Some(collector) = call.filter(|call| names.len() == 1 && is_of_collectors(call)) {
         call = call_given(collector);
     }
+    let creation = lambda.parent().and_then(|list| list.parent()).filter(|call| call.kind() != "method_invocation");
+    if let Some((creation, created)) = creation.and_then(|creation| Some((creation, created_java(creation)?))) {
+        let (given, function) = given_with(creation.child_by_field_name("arguments")?, lambda)?;
+        let steps = lambda_parameter("", given, function, (index, names.len()), false);
+        return Some(Declared::OfFunction(created, steps));
+    }
     let part = call.and_then(|call| {
         let name = call.child_by_field_name("name")?;
         let method = &source[name.byte_range()];
@@ -188,15 +202,32 @@ fn lambda_parameter_java<'a>(lambda: Node<'a>, source: &str, name: &str) -> Opti
         if is_collected {
             return Some(Declared::Value(object?, steps_to_lambda_parameter(method, index, names.len())?));
         }
-        let arguments = call.child_by_field_name("arguments")?;
-        let mut cursor = arguments.walk();
-        let given: Vec<Node> = arguments.named_children(&mut cursor).filter(|given| !given.is_extra() && !given.is_error()).collect();
-        let function = given.iter().position(|given| *given == lambda)?;
-        let given = given.iter().map(Node::byte_range).collect();
+        let (given, function) = given_with(call.child_by_field_name("arguments")?, lambda)?;
         let steps = lambda_parameter(method, given, function, (index, names.len()), object.is_some());
         Some(object.map_or_else(|| Declared::OfFunction(name, steps.clone()), |object| Declared::Value(object, steps.clone())))
     });
     Some(part.unwrap_or(Declared::Unknown))
+}
+
+/// The type whose constructor `creation` calls, as it is written there or where
+/// the type around is declared: `new Reply<Line>(..)`, `super(..)`, `this(..)`
+/// and an enum's constant.
+fn created_java(creation: Node) -> Option<Node> {
+    let around = |kinds: &[&str]| {
+        std::iter::successors(creation.parent(), Node::parent).find(|node| kinds.contains(&node.kind()))
+    };
+    match creation.kind() {
+        "object_creation_expression" => creation.child_by_field_name("type"),
+        "enum_constant" => around(&["enum_declaration"])?.child_by_field_name("name"),
+        "explicit_constructor_invocation" => {
+            let declaration = around(&["class_declaration", "enum_declaration", "record_declaration"])?;
+            match creation.child_by_field_name("constructor")?.kind() {
+                "super" => declaration.child_by_field_name("superclass")?.named_child(0),
+                _ => declaration.child_by_field_name("name"),
+            }
+        }
+        _ => None,
+    }
 }
 
 /// What a scope around the cursor (a loop, a lambda, a method or a type)
@@ -610,7 +641,8 @@ pub(crate) struct LambdaCall<'t, 's> {
     /// What the function is called on.
     pub value: Option<Node<'t>>,
     pub function: &'s str,
-    /// Its name.
+    /// Its name, or the type a constructor called without one is of:
+    /// `Reply<Line>` in `class Page : Reply<Line>({ })`, `function` being empty.
     pub name: Node<'t>,
     /// The ones in parentheses, before a lambda after them.
     arguments: Option<Node<'t>>,
@@ -626,6 +658,10 @@ impl<'t, 's> LambdaCall<'t, 's> {
             let mut cursor = list.walk();
             list.named_children(&mut cursor).filter(|value| value.kind() == "value_argument").collect::<Vec<_>>()
         };
+        if let Some(callee) = called_with_types(lambda, source) {
+            let (value, name) = value_and_name(callee)?;
+            return Some(Self { value, function: &source[name.byte_range()], name, arguments: None, given: vec![lambda.byte_range()], at: 0 });
+        }
         let mut call = lambda.parent()?;
         let mut given: Option<(Vec<Range<usize>>, usize)> = None;
         while matches!(call.kind(), "annotated_lambda" | "value_argument" | "value_arguments") {
@@ -637,7 +673,8 @@ impl<'t, 's> LambdaCall<'t, 's> {
             call = call.parent()?;
         }
         if call.kind() != "call_expression" {
-            return None;
+            let (given, at) = given?;
+            return Some(Self { value: None, function: "", name: created_kotlin(call, source)?, arguments: None, given, at });
         }
         // `fold(0) { }` is a call of what `fold(0)` gives.
         let (mut callee, mut arguments) = (call.named_child(0)?, None);
@@ -645,10 +682,7 @@ impl<'t, 's> LambdaCall<'t, 's> {
             arguments = child_by_kind(callee, "value_arguments");
             callee = callee.named_child(0)?;
         }
-        let (value, function) = match callee.kind() {
-            "navigation_expression" => (callee.named_child(0), last_child(callee)?),
-            _ => (None, callee),
-        };
+        let (value, function) = value_and_name(callee)?;
         let (given, at) = given.unwrap_or_else(|| {
             // After the parentheses.
             let mut given: Vec<Range<usize>> = arguments.map(values_of).unwrap_or_default().iter().map(Node::byte_range).collect();
@@ -658,6 +692,75 @@ impl<'t, 's> LambdaCall<'t, 's> {
         });
         Some(Self { value, function: &source[function.byte_range()], name: function, arguments, given, at })
     }
+
+    /// What names the type created, should the call create one: `Dialog.Button`
+    /// in `Dialog.Button { }`, or the function, called on nothing. `None` for a
+    /// function called on a value.
+    pub fn created(&self, source: &str) -> Option<Node<'t>> {
+        if self.value.is_none() {
+            return Some(self.name);
+        }
+        let path = self.name.parent().filter(|_| starts_with_a_capital(self.function))?;
+        let is_path = |written: &str| written.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'));
+        is_path(&source[path.byte_range()]).then_some(path)
+    }
+}
+
+/// The type whose constructor `call`, which is written without its name or in a
+/// class's header, calls: `class Page : Reply<Line>({ })`, `super({ })`,
+/// `this({ })` and an enum's entry.
+fn created_kotlin<'t>(call: Node<'t>, source: &str) -> Option<Node<'t>> {
+    let declaration = || std::iter::successors(call.parent(), Node::parent).find(|node| node.kind() == "class_declaration");
+    match call.kind() {
+        "constructor_invocation" => child_by_kind(call, "user_type"),
+        "enum_entry" => declaration()?.child_by_field_name("name"),
+        "constructor_delegation_call" if source[call.byte_range()].starts_with("super") => {
+            // The class is by custom the first of them.
+            let first = child_by_kind(declaration()?, "delegation_specifiers")?.named_child(0)?;
+            child_by_kind(first, "user_type")
+        }
+        "constructor_delegation_call" => declaration()?.child_by_field_name("name"),
+        _ => None,
+    }
+}
+
+/// The values that `compareBy { }`, given to a function called on them, is to
+/// compare: `orders` in `orders.sortedWith(compareBy { it.total })`.
+fn compared_by<'t>(call: &LambdaCall<'t, '_>, source: &str) -> Option<Node<'t>> {
+    let is_comparator = call.value.is_none() && matches!(call.function, "compareBy" | "compareByDescending");
+    let mut node = call.name.parent().filter(|_| is_comparator)?;
+    if source[call.name.end_byte()..].trim_start().starts_with('<') {
+        return None;
+    }
+    // The call has another in it when it is given a function in parentheses too.
+    while node.kind() == "call_expression" {
+        node = node.parent()?;
+    }
+    let given_to = node.parent().filter(|_| node.kind() == "value_argument")?.parent()?;
+    let function = given_to.child(0).filter(|function| given_to.kind() == "call_expression" && function.kind() == "navigation_expression")?;
+    function.named_child(0)
+}
+
+/// What `callee` is called on, and its name.
+fn value_and_name(callee: Node) -> Option<(Option<Node>, Node)> {
+    Some(match callee.kind() {
+        "navigation_expression" => (callee.named_child(0), last_child(callee)?),
+        _ => (None, callee),
+    })
+}
+
+/// `compareBy` in `compareBy<Order> { }`, given `lambda`. The grammar takes it
+/// for two comparisons, `(compareBy < Order) > { }`, which no code has.
+fn called_with_types<'t>(lambda: Node<'t>, source: &str) -> Option<Node<'t>> {
+    let compared = |node: Node<'t>, with: &str| {
+        let (left, right) = (node.child_by_field_name("left")?, node.child_by_field_name("right")?);
+        let is_with = node.kind() == "binary_expression" && source[left.end_byte()..right.start_byte()].trim() == with;
+        is_with.then_some((left, right))
+    };
+    // `f<Order>({ })`
+    let lambda = lambda.parent().filter(|around| around.kind() == "parenthesized_expression").unwrap_or(lambda);
+    let (types, given) = compared(lambda.parent()?, ">")?;
+    (given == lambda).then(|| compared(types, "<"))?.map(|(callee, _)| callee)
 }
 
 /// What the parameter `name` of `lambda`, `it` included, is: its written type,
@@ -665,12 +768,15 @@ impl<'t, 's> LambdaCall<'t, 's> {
 fn lambda_parameter_kotlin<'a>(lambda: Node<'a>, source: &str, name: &str) -> Option<Declared<'a>> {
     let call = LambdaCall::of(lambda, source);
     let function = call.as_ref().map_or("", |call| call.function);
+    let compared = call.as_ref().and_then(|call| compared_by(call, source));
     // What the call is of, and the steps from there.
     let part = |index: usize, count: usize| {
         let Some(call) = &call else { return (None, Vec::new()) };
+        if let Some(values) = compared {
+            return (Some(Origin::Value(values)), steps_to_element());
+        }
         let steps = lambda_parameter(call.function, call.given.clone(), call.at, (index, count), call.value.is_some());
-        let is_plain = call.name.kind() == "identifier";
-        (call.value.map(Origin::Value).or(is_plain.then_some(Origin::Function(call.name))), steps)
+        (call.created(source).map(Origin::Function).or(call.value.map(Origin::Value)), steps)
     };
 
     let Some(parameters) = child_by_kind(lambda, "lambda_parameters") else {

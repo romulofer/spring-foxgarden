@@ -346,6 +346,9 @@ fn the_real_standard_library_tells_its_types_members() {
         ("kotlin.sequences.Sequence<Order>", of_lambda("filter", &[], 0, 1), "Order"),
         ("kotlin.String", of_lambda("filter", &[], 0, 1), "kotlin.Char"),
         ("static ", of_lambda("compareBy", &[], 0, 1), ""),
+        // An interface made from a lambda.
+        ("java.util.Comparator<Order>", of_lambda("<init>", &[], 0, 2), "Order"),
+        ("java.util.Comparator<Order>", of_lambda("<init>", &[], 0, 1), ""),
     ] {
         let told = library.member_type(KOTLIN, type_name, &step).map(|(written, _)| written).unwrap_or_default();
         assert_eq!(told, expected, "{type_name} {}", step.name);
@@ -605,5 +608,41 @@ fn real_libraries_tell_their_functions() {
     for (typed, expected) in [("runA", "org.springframework.boot.runApplication"), ("runB", "kotlinx.coroutines.runBlocking"), ("measureTimeM", "kotlin.system.measureTimeMillis")] {
         let names = library.names(KOTLIN, typed, 30);
         assert!(names.iter().any(|free| free.qualified_name == expected), "{typed}: {names:?}");
+    }
+}
+
+/// What a function of Kotlin's or a type made from a lambda gives it where the
+/// call is written with its type arguments. With `FOXGARDEN_JDK` a JDK's home
+/// and `FOXGARDEN_KOTLIN_STDLIB` the jar of `kotlin-stdlib`.
+#[test]
+#[ignore = "needs real libraries"]
+fn a_lambda_given_to_a_call_with_type_arguments_is_told() {
+    let home = PathBuf::from(std::env::var("FOXGARDEN_JDK").expect("FOXGARDEN_JDK"));
+    let jar = PathBuf::from(std::env::var("FOXGARDEN_KOTLIN_STDLIB").expect("FOXGARDEN_KOTLIN_STDLIB"));
+    let library = JvmLibrary::open(Path::new(""), &[jar], || vec![home.clone()]).unwrap();
+    for body in [
+        "val by = Comparator<Order> { a, b -> a.x }",
+        // As it is read while the name is still to be typed.
+        "val by = Comparator<Order> { a, b -> a.}",
+        "val by = compareBy<Order> { it.x }",
+        "val by = compareBy<Order> { it.}",
+        "orders.sortedWith(compareBy<Order> { it.x })",
+        "val all = PriorityQueue<Order> { a, b -> a.x }",
+        "val all = PriorityQueue<Order>(1) { a, b -> a.x }",
+        "val all = java.util.PriorityQueue<Order> { a, b -> a.x }",
+        "val all = java.util.PriorityQueue<Order>(1) { a, b -> a.}",
+        "val all = object : PriorityQueue<Order>({ a, b -> a.x }) { }",
+    ] {
+        let source = format!("package shop\n\nimport java.util.PriorityQueue\n\nclass Till(val orders: List<Order>) {{\n    fun run() {{\n        {body}\n    }}\n}}\n");
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&crate::kotlin_grammar::LANGUAGE.into()).expect("a bundled grammar must load");
+        let tree = parser.parse(&source, None).expect("parse");
+        let dot = ["it.", " a."].iter().find_map(|value| Some(source.find(value)? + value.len() - 1)).unwrap();
+        let found = crate::code_model::receiver_type(KOTLIN, &tree, &source, dot, "").expect(body);
+        let told = found.each().into_iter().find_map(|found| {
+            let name = found.library_names.iter().find(|name| library.has_type(name))?;
+            library.member_type(KOTLIN, name, &found.steps[0]).map(|(told, _)| told)
+        });
+        assert_eq!(told.as_deref(), Some("Order"), "{body}");
     }
 }

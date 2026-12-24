@@ -360,3 +360,115 @@ fn a_lambdas_parameter_is_else_what_its_place_says() {
     // What a stream sorts by.
     assert_eq!(otherwise(JAVA, "order.lines.stream().sorted(Comparator.comparing(line -> line.HERE))"), names(&["lines", "stream", "iterator", "next"]));
 }
+
+/// What the constructor of a type of the project's gives a lambda, by its
+/// declaration.
+#[test]
+fn a_lambdas_parameter_is_what_the_constructor_gives_it() {
+    let source = "package api;
+import java.util.function.*;
+class Reply<T> {
+    Reply(T first, Consumer<T> by) { }
+    Reply(Function<Integer, Order> by) { }
+    static class Part { Part(Consumer<Line> by) { } }
+}
+";
+    for (body, expected) in [
+        ("new Reply<Line>(line, o -> o.HERE)", Some("Line")),
+        ("new Reply<>(1, o -> o.HERE)", None),
+        ("new Reply<>(n -> n.HERE)", Some("Integer")),
+        ("new Reply<Line>(n -> { n.HERE })", Some("Integer")),
+        ("new Reply<>(1, 2, o -> o.HERE)", None),
+        ("new Reply.Part(o -> o.HERE)", Some("Line")),
+        ("new api.Reply<Line>(line, o -> o.HERE)", Some("Line")),
+        ("} } class Page extends Reply<Line> { Page(Line line) { super(line, o -> o.HERE)", Some("Line")),
+        ("} } class Page extends Reply<Line> { Page() { super(n -> n.HERE)", Some("Integer")),
+    ] {
+        assert_eq!(given_by_constructor(JAVA, source, body).as_deref(), expected, "{body}");
+    }
+    let source = "package api
+class Reply<T>(val first: T, by: (T) -> Unit)
+class Page(title: String = \"\", by: Page.(Int) -> Unit)
+open class Held<T>(by: (T) -> Unit) { class Part(by: Part.(Line) -> Unit) }
+fun interface Rule { fun check(order: Order): Boolean }
+";
+    for (body, expected) in [
+        ("Reply<Line>(line) { it.HERE }", Some("Line")),
+        ("Reply<Line>(line, { o -> o.HERE })", Some("Line")),
+        ("Page { it.HERE }", Some("Int")),
+        ("Page { this.HERE }", Some("Page")),
+        ("Rule { it.HERE }", Some("Order")),
+        ("Held<Line> { it.HERE }", Some("Line")),
+        ("Held<Line>({ it.HERE })", Some("Line")),
+        ("Held<Line> { this.HERE }", Some("Till")),
+        ("Rule { order -> order.HERE }", Some("Order")),
+        ("Rule { a, b -> a.HERE }", None),
+        ("Held.Part { it.HERE }", Some("Line")),
+        ("Held.Part { this.HERE }", Some("Held.Part")),
+        ("api.Held<Line> { it.HERE }", Some("Line")),
+        ("} } class Mine : Held<Line>({ it.HERE }) { init {", Some("Line")),
+        ("object : Held<Line>({ o -> o.HERE }) { }", Some("Line")),
+        ("} } class Mine : Held<Line> { constructor() : super({ it.HERE }) {", Some("Line")),
+    ] {
+        assert_eq!(given_by_constructor(KOTLIN, source, body).as_deref(), expected, "{body}");
+    }
+}
+
+/// The constructors of the type around, called by an enum's constants and by
+/// `this(..)`.
+#[test]
+fn a_lambdas_parameter_is_what_the_constructor_of_the_type_around_gives_it() {
+    for (language_id, source) in [
+        (JAVA, "package shop;\nenum Sum { ADD(1, o -> o.HERE); private Sum(int at, Consumer<Order> by) { } }\n"),
+        (JAVA, "package shop;\nenum Sum { ADD(1, o -> o.HERE) { void run() { } }; Sum(int at, Consumer<Order> by) { } }\n"),
+        (JAVA, "package shop;\nclass Sum { Sum() { this(1, o -> o.HERE); } private Sum(int at, Consumer<Order> by) { } }\n"),
+        (JAVA, "package shop;\nclass Shop { static class Sum { Sum() { this(1, o -> o.HERE); } Sum(int at, Consumer<Order> by) { } } }\n"),
+        (KOTLIN, "package shop\nenum class Sum(at: Int, by: (Order) -> Unit) { ADD(1, { it.HERE }) }\n"),
+        (KOTLIN, "package shop\nenum class Sum(val by: (Order) -> Unit) { ADD({ o -> o.HERE }) { } }\n"),
+        (KOTLIN, "package shop\nclass Sum(at: Int, by: (Order) -> Unit) { constructor() : this(1, { it.HERE }) }\n"),
+        (KOTLIN, "package shop\nclass Sum private constructor(at: Int, by: Order.() -> Unit) { constructor() : this(1, { this.HERE }) }\n"),
+    ] {
+        let source = source.replace("package shop;\n", "package shop;\nimport java.util.function.Consumer;\n");
+        let tree = parse(language_id, &source);
+        let found = receiver_type(language_id, &tree, &source, source.find(".HERE").unwrap(), "").expect(&source);
+        let given = member_type(language_id, language_id, &tree, &source, &found.type_name, &found.steps[0]);
+        assert_eq!(given.map(|given| given.type_name).as_deref(), Some("Order"), "{source} {found:?}");
+    }
+}
+
+/// The type before `.HERE` in `body`, in a lambda given to the constructor of a
+/// type that `source` declares.
+fn given_by_constructor(language_id: &str, source: &str, body: &str) -> Option<String> {
+    let written = match language_id {
+        JAVA => format!("package shop;\nimport api.*;\nclass Till {{\n    void run(Line line) {{ {body}; }}\n}}\n"),
+        _ => format!("package shop\nimport api.*\nclass Till {{\n    fun run(line: Line) {{ {body} }}\n}}\n"),
+    };
+    let found = receiver_type(language_id, &parse(language_id, &written), &written, written.find(".HERE").unwrap(), "")?;
+    // Of a function given no `this`, it is the type around.
+    if let Some(around) = found.otherwise.as_ref().filter(|_| body.contains("this")) {
+        let declared = parse(language_id, source);
+        let given = member_type(language_id, language_id, &declared, source, &found.type_name, &found.steps[0]);
+        return Some(given.map_or_else(|| (**around).clone().each().last().unwrap().type_name.clone(), |given| given.type_name));
+    }
+    let declared = parse(language_id, source);
+    let type_name = found.type_name.split('<').next().unwrap().split('.').next_back().unwrap();
+    assert!(source.contains(type_name), "{body}: {found:?}");
+    let taken = member_type(language_id, language_id, &declared, source, &found.type_name, &found.steps[0])?;
+    Some(taken.type_name)
+}
+
+/// `compareBy` compares what the function it is given to is called on.
+#[test]
+fn what_is_compared_is_what_the_collection_holds() {
+    let steps = |body: &str| {
+        let source = format!("package shop\nfun run(orders: Orders) {{ {body} }}\n");
+        let found = receiver_type(KOTLIN, &parse(KOTLIN, &source), &source, source.find(".HERE").unwrap(), "").unwrap_or_else(|| panic!("{body}"));
+        found.steps.into_iter().map(|step| step.name).collect::<Vec<_>>()
+    };
+    assert_eq!(steps("orders.lines.sortedWith(compareBy { it.HERE })"), ["lines", "iterator", "next"]);
+    assert_eq!(steps("orders.lines.sortedWith(compareByDescending { line -> line.HERE })"), ["lines", "iterator", "next"]);
+    assert_eq!(steps("orders.lines.maxWith(compareBy({ it.name }, { it.HERE }))"), ["lines", "iterator", "next"]);
+    // One that says what it compares.
+    assert_eq!(steps("orders.lines.sortedWith(compareBy<Line> { it.HERE })"), ["compareBy"]);
+    assert_eq!(steps("val by = compareBy { it.HERE }"), ["compareBy"]);
+}

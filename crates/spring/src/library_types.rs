@@ -145,7 +145,7 @@ pub(crate) fn is_kotlins_own(name: &str) -> bool {
 /// written: `Stream` of `orders.stream()`.
 pub(crate) fn package_of(name: &str) -> Option<&'static str> {
     Some(match name {
-        "ArrayDeque" | "ArrayList" | "Collection" | "Deque" | "HashMap" | "HashSet" | "Iterator" | "LinkedHashMap"
+        "ArrayDeque" | "ArrayList" | "Collection" | "Comparator" | "Deque" | "HashMap" | "HashSet" | "Iterator" | "LinkedHashMap"
         | "LinkedHashSet" | "LinkedList" | "List" | "ListIterator" | "Map" | "Map.Entry" | "Optional"
         | "PriorityQueue" | "Queue" | "Set" | "SortedMap" | "SortedSet" | "TreeMap" | "TreeSet" => "java.util",
         "Stream" => "java.util.stream",
@@ -295,6 +295,10 @@ pub(crate) fn name_in_full(type_: &ReceiverType) -> &str {
 }
 
 pub(crate) const UNKNOWN: &str = "?";
+
+/// The name of the step to what a type's constructor gives the function it is
+/// given: `it` in `Rule { it.total > 1 }`.
+pub(crate) const CONSTRUCTOR: &str = "<init>";
 
 /// The type a member of `name<value>` makes out of what the function it is
 /// given returns.

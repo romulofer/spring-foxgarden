@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use fg_extension::{FreeMember, MemberKind, MemberStep, MemberView, StepKind, TypeLibrary, TypeMember, Visibility, match_name, split_name};
+use fg_extension::{FreeMember, LambdaParameter, MemberKind, MemberStep, MemberView, StepKind, TypeLibrary, TypeMember, Visibility, match_name, split_name};
 
 use crate::KOTLIN;
 use crate::call_types::{self, Callee, Types, boxed};
@@ -23,7 +23,7 @@ use crate::kotlin_metadata::Class;
 use crate::kotlin_names::{in_java, in_kotlin, shown_in_kotlin};
 use crate::kotlin_view::member_of;
 use crate::imported_functions::imported_from;
-use crate::library_types::{UNKNOWN, is_kotlins_own, name_and_arguments, without_wildcard};
+use crate::library_types::{CONSTRUCTOR, UNKNOWN, is_kotlins_own, name_and_arguments, without_wildcard};
 use crate::type_names::starts_with_a_capital;
 use crate::type_signature::{
     MethodType, OBJECT, TypeArguments, class_signature, dotted, field_type, method_type, without_packages,
@@ -444,6 +444,12 @@ impl TypeLibrary for JvmLibrary {
             let taken = if is_kotlin { in_kotlin(&taken) } else { boxed(&taken) };
             return Some((taken, MemberView::Outside)).filter(|(taken, _)| !matches!(taken.as_str(), OBJECT | "kotlin.Any" | UNKNOWN));
         }
+        if let Some(taken) = given_to_implement(step) {
+            let taken = MemberStep { kind: taken, ..step.clone() };
+            if let Some(taken) = self.member_type(language_id, type_name, &taken) {
+                return Some(taken);
+            }
+        }
         if let Some(mut types) = imported_from(type_name) {
             let of_kotlin = || self.kotlin.as_ref().filter(|_| is_kotlin)?.view(self).function_type(type_name, step);
             return types.find_map(|type_name| self.member_type(language_id, type_name, step)).or_else(of_kotlin);
@@ -542,7 +548,7 @@ impl JvmLibrary {
 
     /// The member `step` of `found`, declared there or inherited.
     fn found(&self, found: Type, step: &MemberStep, is_kotlin: bool) -> Option<Found> {
-        if step.kind == StepKind::Creation {
+        if step.kind == StepKind::Creation || step.name == CONSTRUCTOR {
             return created(&found, step);
         }
         let object = if is_kotlin { self.kotlin_object(&found) } else { None };
@@ -790,13 +796,24 @@ impl Found {
     }
 }
 
+/// The step to what a function takes that implements the interface itself, if
+/// `step` is what the constructor of a type gives one: `Comparator { a, b -> }`.
+fn given_to_implement(step: &MemberStep) -> Option<StepKind> {
+    let StepKind::LambdaParameter(LambdaParameter { index, count, .. }) = &step.kind else { return None };
+    (step.name == CONSTRUCTOR).then_some(StepKind::ValueTaken { index: *index, count: *count })
+}
+
 /// The constructors of `owner` that `step` may be of, each as a function of the
-/// type's own parameters. `None` for a type that has none.
+/// type's own parameters. `None` for a type that has none, unless what one of
+/// them is given is asked for.
 pub(crate) fn created(owner: &Type, step: &MemberStep) -> Option<Found> {
-    let of_class = class_signature(owner.class.signature.as_deref()?, &Vec::new())?.parameters;
+    let of_class = owner.class.signature.as_deref().and_then(|signature| class_signature(signature, &Vec::new()));
+    let of_class = of_class.map(|class| class.parameters).unwrap_or_default();
     let names: Vec<&str> = of_class.iter().map(|(name, _)| name.as_str()).collect();
-    let returns = Some(names.join(", ")).filter(|names| !names.is_empty())?;
-    let returns = format!("{}<{returns}>", dotted(&owner.class.name));
+    if names.is_empty() && step.name != CONSTRUCTOR {
+        return None;
+    }
+    let returns = format!("{}<{}>", dotted(&owner.class.name), names.join(", "));
     let constructors = owner.class.methods.iter().filter(|method| method.name == "<init>" && method.access & SYNTHETIC == 0);
     let callees = constructors.filter_map(|member| {
         let MethodType { mut parameters, arguments, .. } = method_type(&member.signature, &Vec::new())?;

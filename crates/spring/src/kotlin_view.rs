@@ -17,7 +17,7 @@ use crate::jvm_library::{Found, JvmLibrary, Listed, MAX_SUPERTYPES, Type, create
 use crate::kotlin_library::{Declaration, KotlinLibrary};
 use crate::kotlin_metadata::{ANY, Argument, Callable, Class, SUSPEND_FUNCTION};
 use crate::kotlin_names::{in_kotlin, java_name, shown_in_kotlin};
-use crate::library_types::{THIS, UNKNOWN, name_and_arguments, without_wildcard};
+use crate::library_types::{CONSTRUCTOR, THIS, UNKNOWN, name_and_arguments, without_wildcard};
 use crate::type_signature::{MethodType, OBJECT, TypeArguments, dotted};
 
 const KOTLIN_ANY: &str = "kotlin.Any";
@@ -230,7 +230,7 @@ impl<'a> KotlinView<'a> {
             let extensions = self.extensions(&self.owners(written), |receiver| self.kotlin.imported_extensions(receiver), is_wanted);
             return of_nearest(extensions).filter(|found| found.can_be(&step, self));
         }
-        if step.kind == StepKind::Creation {
+        if step.kind == StepKind::Creation || step.name == CONSTRUCTOR {
             return created(&self.jvm.find(java_name(written).unwrap_or(written))?, step).map(as_kotlin);
         }
         self.found(written, step).or_else(|| self.found(&self.companion(self.owners(written).first()?)?, step))
