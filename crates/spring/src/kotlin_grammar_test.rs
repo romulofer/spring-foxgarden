@@ -218,6 +218,122 @@ fn a_comma_may_follow_the_last_type_parameter() {
     }
 }
 
+#[test]
+fn an_annotated_setter_may_follow_an_expression() {
+    for source in [
+        "class A {\n    var a: Int\n        get() = b\n        @Inject set(c) { b = c }\n    val d = 1\n}",
+        "class A {\n    var a: Int\n        get() = b.c\n        @Named(\"d e\")\n        @Inject\n        set(c) { b = c }\n}",
+        "class A {\n    var a: Int\n        get() { return b }\n        @Inject set(c) { b = c }\n}",
+        "class A {\n    val a: Int\n        get() = b\n    @Inject fun set(c: Int) { }\n}",
+        "class A {\n    val a: Int\n        get() = b\n    @Inject val c = 1\n}",
+        "var a: Int\n    get() = b\n    @Inject set(c) { b = c }",
+    ] {
+        let tree = parse(source);
+        assert!(!tree.root_node().has_error(), "{source}: {}", tree.root_node().to_sexp());
+    }
+}
+
+#[test]
+fn a_collection_may_be_empty() {
+    for source in [
+        "@Uses(names = [])\nclass A",
+        "@Uses([ ], [B::class])\nclass A",
+        "annotation class A(val names: Array<String> = [])",
+        "@Uses(names = [\n])\nclass A",
+    ] {
+        let tree = parse(source);
+        assert!(!tree.root_node().has_error(), "{source}: {}", tree.root_node().to_sexp());
+    }
+    let tree = parse("fun a() {\n    b[]\n    c()\n}").root_node().to_sexp();
+    assert!(tree.contains("index_expression"), "after an expression it is as before: {tree}");
+}
+
+#[test]
+fn a_string_may_say_how_many_dollars_a_value_takes() {
+    for source in [
+        "val a = $$\"cost: $1, $$total\"",
+        "val a = $$$\"\"\"\n{ \"$id\": \"$$$id\", \"b\": \"$$${b.c}\" }\n\"\"\"",
+        "fun a() {\n    b($$\"c\")\n    c(d, $$\"\"\"$e\"\"\")\n}",
+        "val a = \"$b $$ $\" + \"$\"",
+        "val a = \"\"\"$b $$ $\"\"\" + \"\"\"$\"\"\"",
+        "val a = b(' ', '$', '\\t', \" \")",
+        "val a = \"${b}$$c${\"$d\"}\"",
+    ] {
+        let tree = parse(source);
+        assert!(!tree.root_node().has_error(), "{source}: {}", tree.root_node().to_sexp());
+    }
+    assert!(parse("val a = $b").root_node().has_error());
+}
+
+#[test]
+fn what_a_function_type_and_a_function_are_told_with() {
+    for source in [
+        "fun a(b: @Composable (() -> Unit) = {}) { }",
+        "fun a(b: @Composable (() -> Unit)? = null, c: @Composable (B.() -> Unit) = { }) { }",
+        "fun a(b: @Composable () -> Unit = {}, c: @A B) { }",
+        "val a = @Suppress(\"b\") (c + d)",
+        "context(logger: Logger)\nfun run() {}",
+        "package a\n\nfun b() { }\n\ncontext(logger: Logger, _: B<C>)\nprivate val run: Int get() = 1",
+        "class A {\n    val b = 1\n    context(logger: Logger) fun run() { context(logger) { c() } }\n}",
+        "fun a() {\n    context(b)\n    context(C::class)\n    c()\n}",
+        "class A : B {\n    private inner class C\n        (d: E) : F {\n        val a = 1\n    }\n}",
+        "class A\nfun b() = 1",
+        "val a: Int\n@Deprecated(\"Use b(c) { } now\")\nfun d() = 1",
+        "class A {\n    val a: Int\n        get() = b\n\n    @Deprecated(\"Use 'val a = b(c) { }' instead.\")\n    inline fun <T> C.d() = 1\n}",
+        "val a: Int\n    @Deprecated(\"a) b\") get() = 1",
+    ] {
+        let tree = parse(source);
+        assert!(!tree.root_node().has_error(), "{source}: {}", tree.root_node().to_sexp());
+    }
+}
+
+#[test]
+fn a_statement_may_start_after_a_comment() {
+    for source in [
+        "val a = 1\n/* b */ val c = 1",
+        "fun a() {\n    var b: String\n    /* c */run {\n    }\n}",
+        "class A {\n    val b = 1\n    /* c */ private val d = 1\n    /** e */\n    val e = 1\n}",
+        "class A {\n    val b: Int\n        /* c */ get() = 1\n}",
+        "fun a() = b\n    /* c */ .c()\n    /* d */\n    .d()",
+        "fun a() {\n    if (b) c()\n    /* d */ else d()\n}",
+        "fun a() {\n    b()\n    /* c */\n    /* d */\n    d()\n    /* e */ }",
+        "fun a() {\n    b()\n    /* c */ // d\n    d()\n}",
+        "fun a(\n    /* b */ b: Int,\n    /* c */ c: Int,\n) { }",
+    ] {
+        let tree = parse(source);
+        assert!(!tree.root_node().has_error(), "{source}: {}", tree.root_node().to_sexp());
+    }
+}
+
+#[test]
+fn a_branch_may_ask_for_more() {
+    for source in [
+        "val a = when (b) { is Int if b > 3 -> 1; else -> 0 }",
+        "val a = when (b) {\n    is C<D> if b.c() -> 1\n    is E if (b.d) -> if (c) 1 else 2\n    F.G if c -> 3\n    else -> 0\n}",
+        "fun a(b: Int) {\n    val c: Int\n    if (b > 1) c()\n    b.c\n    if (b) c() else if (c) d()\n    val d = b ?: if (c) 1 else 2\n    e { if (b) c }\n    return if (b) c else d\n}",
+    ] {
+        let tree = parse(source);
+        assert!(!tree.root_node().has_error(), "{source}: {}", tree.root_node().to_sexp());
+    }
+}
+
+#[test]
+fn a_lambda_may_start_with_a_value_in_parentheses() {
+    for source in [
+        "fun a() {\n    e {\n        (b).c\n    }\n}",
+        "fun a() = e { (b).c() }",
+        "fun a() = e { (b) }",
+        "fun a() = e { (b) -> b }",
+        "fun a() = e { (b), c -> b }",
+        "fun a() = e { (b, c) -> b }",
+        "fun a() = e { (b as C).c }",
+        "fun a() { (b).c() }",
+    ] {
+        let tree = parse(source);
+        assert!(!tree.root_node().has_error(), "{source}: {}", tree.root_node().to_sexp());
+    }
+}
+
 /// `open` is a modifier until what comes after it is typed, and the token before
 /// the edit must not be used again.
 #[test]

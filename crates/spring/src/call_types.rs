@@ -13,6 +13,9 @@ pub(crate) struct Callee {
     /// The parameter that takes any number of values, whose type is that of
     /// one of them.
     pub variadic: Option<usize>,
+    /// What its parameters are called, for a call that names them. Empty where
+    /// that is not known.
+    pub names: Vec<String>,
 }
 
 /// What a language tells of the types a library names.
@@ -78,7 +81,7 @@ pub(crate) fn taken(callees: &[Callee], step: &MemberStep, parameter: &LambdaPar
     let types = &WithGiven { types, step };
     let given = step.given.get(parameter.function)?;
     let fitting = callees.iter().filter_map(|callee| {
-        let function = callee.parameter_of(parameter.function, step.given.len(), given.is_function)?;
+        let function = callee.parameter_of(parameter.function, step, given.is_function)?;
         let values = types.values_of_function(function).filter(|values| values.len() == parameter.count)?;
         Some((callee.distance(step, types)?, callee, values.into_iter().nth(parameter.index)?))
     });
@@ -93,7 +96,7 @@ pub(crate) fn taken(callees: &[Callee], step: &MemberStep, parameter: &LambdaPar
 pub(crate) fn receiver(callees: &[Callee], step: &MemberStep, at: usize, types: &dyn Types) -> Option<String> {
     let types = &WithGiven { types, step };
     let fitting = callees.iter().filter_map(|callee| {
-        let receiver = types.receiver_of_function(callee.parameter_of(at, step.given.len(), true)?)?;
+        let receiver = types.receiver_of_function(callee.parameter_of(at, step, true)?)?;
         callee.distance(step, types)?;
         Some(callee.known(&receiver, step, types))
     });
@@ -103,7 +106,7 @@ pub(crate) fn receiver(callees: &[Callee], step: &MemberStep, at: usize, types: 
 /// Whether any of `callees` can be given a function with a `this` of its own as
 /// the `at`th value.
 pub(crate) fn has_receiver(callees: &[Callee], step: &MemberStep, at: usize, types: &dyn Types) -> bool {
-    let function = |callee: &Callee| types.receiver_of_function(callee.parameter_of(at, step.given.len(), true)?);
+    let function = |callee: &Callee| types.receiver_of_function(callee.parameter_of(at, step, true)?);
     callees.iter().any(|callee| function(callee).is_some())
 }
 
@@ -111,7 +114,7 @@ pub(crate) fn has_receiver(callees: &[Callee], step: &MemberStep, at: usize, typ
 /// `Map` has two `forEach`, each declared by another type.
 pub(crate) fn takes_function(callees: &[Callee], step: &MemberStep, parameter: &LambdaParameter, types: &dyn Types) -> bool {
     callees.iter().any(|callee| {
-        let function = callee.parameter_of(parameter.function, step.given.len(), true);
+        let function = callee.parameter_of(parameter.function, step, true);
         function.and_then(|function| types.values_of_function(function)).is_some_and(|values| values.len() == parameter.count)
     })
 }
@@ -152,10 +155,12 @@ struct Given<'a> {
 }
 
 impl Callee {
-    /// The type of the parameter that takes the value `at` of `count`.
-    fn parameter_of(&self, at: usize, count: usize, is_function: bool) -> Option<&str> {
-        let parameters = &self.type_.arguments;
+    /// The type of the parameter that takes the value `at` of those `step` gives.
+    fn parameter_of(&self, at: usize, step: &MemberStep, is_function: bool) -> Option<&str> {
+        let (parameters, count) = (&self.type_.arguments, step.given.len());
+        let name = step.given.get(at).and_then(|given| given.name.as_ref());
         let at = match self.variadic {
+            _ if let Some(name) = name => self.names.iter().position(|known| known == name)?,
             Some(variadic) if at >= variadic => {
                 let taken = (count + 1).saturating_sub(parameters.len());
                 if at < variadic + taken { variadic } else { at + 1 - taken }
@@ -172,22 +177,26 @@ impl Callee {
     fn given<'a>(&'a self, step: &'a MemberStep) -> impl Iterator<Item = Given<'a>> {
         let count = step.given.len();
         step.given.iter().enumerate().filter_map(move |(at, given)| {
-            let parameter = self.parameter_of(at, count, given.is_function)?;
-            // By a name, it may be for another one.
-            let is_named = given.name.is_some();
-            let written = given.type_.as_ref().filter(|_| !is_named).map(name_in_full);
+            let parameter = self.parameter_of(at, step, given.is_function)?;
+            let written = given.type_.as_ref().map(name_in_full);
             // Java takes an array for the values. Kotlin has `*array` for that,
-            // and names its own.
+            // and names its own, but takes one for a parameter it names.
+            let is_java = |written: &&str| !written.starts_with("kotlin.");
             let is_last = self.variadic == Some(at) && count == self.type_.arguments.len();
-            let values = written.filter(|written| is_last && !written.starts_with("kotlin.")).and_then(element);
+            let is_named = given.name.is_some() && given.name.as_ref() == self.variadic.and_then(|variadic| self.names.get(variadic));
+            let values = written.filter(|written| is_named || (is_last && is_java(written))).and_then(element);
             let values = values.filter(|values| !is_primitive(values));
-            Some(Given { is_function: given.is_function && !is_named, written: values.or(written), is_array: values.is_some(), parameter })
+            Some(Given { is_function: given.is_function, written: values.or(written.filter(|_| !is_named)), is_array: values.is_some(), parameter })
         })
     }
 
     /// How far the types of the parameters are from those of the values `step`
     /// gives, `None` when one of them cannot be given.
     fn distance(&self, step: &MemberStep, types: &dyn Types) -> Option<usize> {
+        let is_other = |given: &GivenValue| given.name.as_ref().is_some_and(|name| !self.names.contains(name));
+        if !self.names.is_empty() && step.given.iter().any(is_other) {
+            return None;
+        }
         let is_open = usize::from(self.variadic.is_some());
         self.given(step).try_fold(is_open, |sum, given| Some(sum + self.distance_of(&given, types)?))
     }

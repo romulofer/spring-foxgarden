@@ -196,8 +196,9 @@ pub fn fields_in_type(
     if let Some(body) = type_body_java(type_node) {
         fields.extend(fields_in_class_body(body, source, include_static, include_private));
     }
-    if include_static && include_private && !fields.iter().any(|field| field.name == "log") {
-        fields.extend(logger(tree, source, type_node));
+    if include_static && include_private {
+        let logger = logger(tree, source, type_node).filter(|logger| !fields.iter().any(|field| field.name == logger.name));
+        fields.extend(logger);
     }
     fields
 }

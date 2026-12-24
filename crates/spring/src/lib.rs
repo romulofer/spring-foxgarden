@@ -40,6 +40,7 @@ mod across_languages;
 mod analyzers;
 mod annotations;
 mod boilerplate;
+mod branches;
 pub mod build_tools;
 mod call_targets;
 mod call_types;
@@ -51,6 +52,7 @@ pub mod config_metadata;
 pub mod coverage;
 mod debug_variables;
 mod extension_targets;
+mod facade;
 mod fields;
 mod class_names;
 mod declared_names;
@@ -80,6 +82,7 @@ mod kotlin_view;
 mod lambda_names;
 mod library_types;
 mod lombok;
+mod lombok_config;
 mod lombok_members;
 mod missing_dependency;
 pub mod main_entry;
@@ -293,6 +296,7 @@ impl Extension for SpringExtension {
             scaffolds: scaffold::contributions(),
             http_route_languages: vec![JAVA.to_string(), KOTLIN.to_string()],
             type_library_languages: vec![JAVA.to_string(), KOTLIN.to_string()],
+            type_library_files: vec![lombok_config::FILE_NAME.to_string()],
             free_member_languages: vec![KOTLIN.to_string()],
             declared_type_languages: vec![JAVA.to_string(), KOTLIN.to_string()],
             source_root_dir_names: vec!["java".to_string(), "kotlin".to_string()],
@@ -520,7 +524,7 @@ impl Extension for SpringExtension {
         type_name: &str,
         step: &MemberStep,
     ) -> bool {
-        code_model::member_depends_on_arguments(language_id, tree, source, type_name, step)
+        across_languages::member_depends_on_arguments(language_id, tree, source, type_name, step)
     }
 
     fn supertypes(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, type_name: &str) -> Vec<ReceiverType> {
@@ -567,8 +571,18 @@ impl Extension for SpringExtension {
         declared_names::declared_names(language_id, tree, source, byte)
     }
 
-    fn extended_type(&self, language_id: &str, member: &FreeMember, types: &[String]) -> Option<usize> {
-        (language_id == KOTLIN).then(|| free_members::extended_type(member, types))?
+    fn parameter_of_type(&self, language_id: &str, type_name: &str) -> Vec<String> {
+        if language_id == KOTLIN { declared_names::kotlin_parameters_of(type_name) } else { Vec::new() }
+    }
+
+    fn extended_type(
+        &self,
+        language_id: &str,
+        member: &FreeMember,
+        types: &[String],
+        up_from: &dyn Fn(&str) -> Vec<String>,
+    ) -> Option<usize> {
+        (language_id == KOTLIN).then(|| free_members::extended_type(member, types, up_from))?
     }
 
     fn extending_member(&self, language_id: &str, member: &FreeMember, types: &[String]) -> Option<TypeMember> {
@@ -644,6 +658,8 @@ impl Extension for SpringExtension {
     }
 
     fn type_library(&self, project_root: &Path, classpath: &[PathBuf]) -> Option<std::sync::Arc<dyn TypeLibrary>> {
+        // Lombok's members are told by what a library is, and by this.
+        lombok_config::open(project_root);
         Some(std::sync::Arc::new(JvmLibrary::open(project_root, classpath, installed_jdk_homes)?))
     }
 

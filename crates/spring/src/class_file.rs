@@ -31,6 +31,9 @@ pub(crate) struct Member {
     pub access: u16,
     /// Its generic signature when it has one, else its descriptor.
     pub signature: String,
+    /// The names of what a method takes, when the file tells them all: the
+    /// compiler keeps them with `-parameters`, or for a debugger.
+    pub parameters: Vec<String>,
 }
 
 pub(crate) const PUBLIC: u16 = 0x0001;
@@ -259,16 +262,93 @@ fn members<'a>(reader: &mut Reader<'a>, constants: &Constants<'a>) -> Option<Vec
     for _ in 0..count {
         let access = reader.u16()?;
         let name = constants.text(reader.u16()?)?.to_string();
-        let mut signature = constants.text(reader.u16()?)?;
+        let descriptor = constants.text(reader.u16()?)?;
+        let mut signature = descriptor;
+        let mut parameters = Vec::new();
         for _ in 0..reader.u16()? {
             let (attribute, mut content) = attribute(reader, constants)?;
-            if attribute == "Signature" {
-                signature = constants.text(content.u16()?)?;
+            match attribute {
+                "Signature" => signature = constants.text(content.u16()?)?,
+                "MethodParameters" => parameters = named_parameters(&mut content, constants).unwrap_or_default(),
+                "Code" if parameters.is_empty() => {
+                    parameters = parameters_of_code(&mut content, constants, descriptor, access & STATIC != 0).unwrap_or_default();
+                }
+                _ => {}
             }
         }
-        members.push(Member { name, access, signature: signature.to_string() });
+        members.push(Member { name, access, signature: signature.to_string(), parameters });
     }
     Some(members)
+}
+
+/// Those the source does not write: an enum constant's name and number, or the
+/// value an inner class is in.
+const MANDATED: u16 = 0x8000;
+
+fn named_parameters(content: &mut Reader, constants: &Constants) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for _ in 0..content.u8()? {
+        let (name, access) = (content.u16()?, content.u16()?);
+        if access & (SYNTHETIC | MANDATED) == 0 {
+            names.push(constants.text(name)?.to_string());
+        }
+    }
+    Some(names)
+}
+
+/// The names a debugger shows for what a method with this `descriptor` takes.
+fn parameters_of_code<'a>(content: &mut Reader<'a>, constants: &Constants<'a>, descriptor: &str, is_static: bool) -> Option<Vec<String>> {
+    let places = places_of_parameters(descriptor, u16::from(!is_static));
+    if places.is_empty() {
+        return None;
+    }
+    content.skip(4)?;
+    let code = content.u32()?;
+    content.skip(code.try_into().ok()?)?;
+    let handlers = content.u16()?;
+    content.skip(8 * usize::from(handlers))?;
+    for _ in 0..content.u16()? {
+        let (attribute, mut variables) = attribute(content, constants)?;
+        if attribute != "LocalVariableTable" {
+            continue;
+        }
+        let mut names = vec![None; places.len()];
+        for _ in 0..variables.u16()? {
+            let start = variables.u16()?;
+            variables.skip(2)?;
+            let name = variables.u16()?;
+            variables.skip(2)?;
+            let place = variables.u16()?;
+            // A variable of a block may take the place of one that is over.
+            if start == 0 && let Some(at) = places.iter().position(|known| *known == place) {
+                names[at] = constants.text(name).map(str::to_string);
+            }
+        }
+        return names.into_iter().collect();
+    }
+    None
+}
+
+/// Where a method keeps each value it takes, the first in `first`: a long or a
+/// double takes two places.
+fn places_of_parameters(descriptor: &str, first: u16) -> Vec<u16> {
+    let mut places = Vec::new();
+    let mut next = first;
+    let mut letters = descriptor.trim_start_matches('(').chars();
+    let mut is_array = false;
+    while let Some(letter) = letters.next().filter(|letter| *letter != ')') {
+        if letter == '[' {
+            is_array = true;
+            continue;
+        }
+        if letter == 'L' {
+            letters.by_ref().find(|letter| *letter == ';');
+        }
+        places.push(next);
+        next += if !is_array && matches!(letter, 'J' | 'D') { 2 } else { 1 };
+        is_array = false;
+    }
+    places
 }
 
 /// The next attribute's name and content.

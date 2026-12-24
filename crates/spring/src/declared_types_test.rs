@@ -33,6 +33,7 @@ public @interface Marked {}
 ";
     let all = [
         ("com.example.shop.Order", Visibility::Everywhere),
+        ("com.example.shop.Order.Line", Visibility::Everywhere),
         ("com.example.shop.Helper", Visibility::Package),
         ("com.example.shop.Priced", Visibility::Package),
         ("com.example.shop.Status", Visibility::Everywhere),
@@ -73,7 +74,86 @@ fun type() = Order::class
         ("shop.Handler", Visibility::Everywhere),
         ("shop.Names", Visibility::Everywhere),
         ("shop.Id", Visibility::Everywhere),
+        // Of `create`, `made` and `type`.
+        ("shop.Shop", Visibility::OtherLanguages),
     ];
     assert_eq!(told(KOTLIN, "Order.kt", source), expected(&all));
     assert_eq!(told(KOTLIN, "build.gradle.kts", "class Task\n"), expected(&[("Task", Visibility::File)]));
+}
+
+#[test]
+fn functions_outside_of_a_type_are_a_class_to_other_languages() {
+    let declared = |path: &str, source: &str| {
+        let types = declared_types(KOTLIN, Path::new(path), source).into_iter();
+        types.map(|type_| (type_.qualified_name, type_.visibility)).collect::<Vec<_>>()
+    };
+    let source = "package shop\nclass Order\nfun Order.toDto() = 1\n";
+    let expected = [("shop.Order".to_string(), Visibility::Everywhere), ("shop.MappersKt".to_string(), Visibility::OtherLanguages)];
+    assert_eq!(declared("Mappers.kt", source), expected);
+    assert_eq!(declared("build.gradle.kts", "fun a() = 1\n"), []);
+    assert_eq!(declared("Mappers.kt", "object Mapping {\n    fun Order.toDto() = 1\n}\n").len(), 1);
+}
+
+#[test]
+fn a_type_declared_in_another_is_told_with_that_ones_name() {
+    let java = "package shop;
+public class Order
+        extends Base {
+    private int id;
+    public static class Line {}
+    public enum Status { OPEN }
+    static class Helper {
+        public interface Rule {}
+        protected static class Hidden { }
+    }
+    private static class Secret {
+        public static class Inner {}
+    }
+    void run() {
+        class Local {}
+    }
+    public record Pair(int a) {}
+}
+interface Shop {
+    class Till {}
+}
+";
+    let all = [
+        ("shop.Order", Visibility::Everywhere),
+        ("shop.Order.Line", Visibility::Everywhere),
+        ("shop.Order.Status", Visibility::Everywhere),
+        ("shop.Order.Helper", Visibility::Package),
+        ("shop.Order.Helper.Rule", Visibility::Package),
+        ("shop.Order.Helper.Hidden", Visibility::File),
+        ("shop.Order.Secret", Visibility::File),
+        ("shop.Order.Secret.Inner", Visibility::File),
+        ("shop.Order.Pair", Visibility::Everywhere),
+        ("shop.Shop", Visibility::Package),
+        ("shop.Shop.Till", Visibility::Package),
+    ];
+    assert_eq!(told(JAVA, "Order.java", java), expected(&all));
+
+    let kotlin = "package shop
+
+data class Order(
+    val id: Long,
+) : Base() {
+    enum class Status { OPEN }
+    companion object {
+        class Made
+    }
+}
+sealed interface Event {
+    data class Created(val id: Long) : Event
+    data object Gone : Event
+}
+";
+    let all = [
+        ("shop.Order", Visibility::Everywhere),
+        ("shop.Order.Status", Visibility::Everywhere),
+        ("shop.Event", Visibility::Everywhere),
+        ("shop.Event.Created", Visibility::Everywhere),
+        ("shop.Event.Gone", Visibility::Everywhere),
+    ];
+    assert_eq!(told(KOTLIN, "Order.kt", kotlin), expected(&all));
 }

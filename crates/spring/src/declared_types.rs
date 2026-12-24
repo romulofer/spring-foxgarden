@@ -5,14 +5,16 @@ use std::path::Path;
 
 use fg_extension::{FreeMember, MemberKind, TakenLambda, TypeMember, Visibility};
 
-use crate::{JAVA, KOTLIN};
+use crate::free_members::may_have_functions;
+use crate::{JAVA, KOTLIN, facade};
 
 /// The words that come right before a type's name.
 const JAVA_KEYWORDS: &[&str] = &["class", "interface", "enum", "record", "@interface"];
 const KOTLIN_KEYWORDS: &[&str] = &["class", "interface", "object", "typealias"];
 
-/// A declaration is taken to start in the first column, as every formatter has
-/// it, so this can miss an indented one.
+/// A type declared outside of any other is taken to start in the first column,
+/// and one declared in another where that one's first member does, as every
+/// formatter has it, so this can miss one written otherwise.
 pub fn declared_types(language_id: &str, path: &Path, source: &str) -> Vec<FreeMember> {
     let keywords = match language_id {
         JAVA => JAVA_KEYWORDS,
@@ -22,9 +24,27 @@ pub fn declared_types(language_id: &str, path: &Path, source: &str) -> Vec<FreeM
     // A script's are its own.
     let is_script = path.extension().is_some_and(|extension| extension == "kts");
     let mut package = "";
-    let mut types = Vec::new();
-    for line in lines_of_code(source).filter(|line| !line.starts_with(char::is_whitespace)) {
-        if let Some(name) = line.strip_prefix("package ") {
+    let mut types: Vec<FreeMember> = Vec::new();
+    let mut around: Vec<Outer> = Vec::new();
+    for line in lines_of_code(source) {
+        let indent = line.len() - line.trim_start().len();
+        // A header goes on with the likes of `) : Base() {`.
+        if indent == line.len() || (indent == 0 && line.starts_with(['}', ')', '{'])) {
+            continue;
+        }
+        while around.last().is_some_and(|outer| outer.indent >= indent) {
+            around.pop();
+        }
+        if indent > 0 {
+            let Some(outer) = around.last_mut() else { continue };
+            outer.members_at = outer.members_at.min(indent);
+            // Before it is looked at word by word.
+            if outer.members_at < indent || !keywords.iter().any(|keyword| line.contains(keyword)) {
+                continue;
+            }
+        }
+        let line = line.trim_start();
+        if let Some(name) = line.strip_prefix("package ").filter(|_| indent == 0) {
             package = name.split([';', '/']).next().unwrap_or_default().trim();
             continue;
         }
@@ -32,10 +52,20 @@ pub fn declared_types(language_id: &str, path: &Path, source: &str) -> Vec<FreeM
         let has = |modifier: &str| modifiers.split_whitespace().any(|word| word == modifier);
         let visibility = match language_id {
             _ if is_script || has("private") => Visibility::File,
-            JAVA if !has("public") => Visibility::Package,
+            _ if indent > 0 && has("protected") => Visibility::File,
+            JAVA if !has("public") && !around.last().is_some_and(|outer| outer.is_interface) => Visibility::Package,
             _ => Visibility::Everywhere,
         };
-        let qualified_name = if package.is_empty() { name.to_string() } else { format!("{package}.{name}") };
+        // It is seen where what it is in is.
+        let visibility = match around.last().map(|outer| outer.visibility) {
+            Some(Visibility::File) => Visibility::File,
+            Some(Visibility::Package) if visibility != Visibility::File => Visibility::Package,
+            _ => visibility,
+        };
+        let within = around.last().map_or(package, |outer| &outer.qualified_name);
+        let qualified_name = if within.is_empty() { name.to_string() } else { format!("{within}.{name}") };
+        let is_interface = is_after(modifiers, "interface") || is_after(modifiers, "@interface");
+        around.push(Outer { qualified_name: qualified_name.clone(), visibility, is_interface, indent, members_at: usize::MAX });
         let mut type_ = type_named(qualified_name, visibility);
         let is_function = match language_id {
             JAVA => is_after(modifiers, "interface"),
@@ -44,7 +74,23 @@ pub fn declared_types(language_id: &str, path: &Path, source: &str) -> Vec<FreeM
         type_.member.lambda = is_function.then(TakenLambda::default);
         types.push(type_);
     }
+    if language_id == KOTLIN && !is_script && may_have_functions(source) {
+        let name = facade::name_of(path, source);
+        let qualified_name = if package.is_empty() { name } else { format!("{package}.{name}") };
+        types.push(type_named(qualified_name, Visibility::OtherLanguages));
+    }
     types
+}
+
+/// A type whose body is being gone through.
+struct Outer {
+    qualified_name: String,
+    visibility: Visibility,
+    is_interface: bool,
+    /// How far its declaration is indented.
+    indent: usize,
+    /// How far its members are, once there was one.
+    members_at: usize,
 }
 
 fn is_after(modifiers: &str, keyword: &str) -> bool {

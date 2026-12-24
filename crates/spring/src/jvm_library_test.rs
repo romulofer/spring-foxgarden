@@ -408,7 +408,7 @@ fn names_are_those_of_the_public_classes_a_file_can_import() {
 
     assert_eq!(names(JAVA, "Li", 9), ["java.util.List", "org.lib.List", "org.lib.Listing"]);
     assert_eq!(names(JAVA, "Li", 2), ["java.util.List", "org.lib.List"]);
-    assert_eq!(names(JAVA, "Entry", 9), Vec::<String>::new());
+    assert_eq!(names(JAVA, "Entry", 9), ["java.util.Map.Entry"]);
     // Kotlin has a `List` of its own.
     assert_eq!(names(KOTLIN, "Li", 9), ["org.lib.List", "org.lib.Listing"]);
 }
@@ -634,4 +634,23 @@ fn kotlin_gives_a_lambda_to_a_method_that_takes_a_functional_interface() {
             told("query", 2, ""),
         ]
     );
+}
+
+#[test]
+fn what_a_class_may_override_is_told_as_java_writes_it() {
+    let project = Project::new().with_jar(&[(
+        "shop/Base",
+        "shop/Base <T:Ljava/lang/Object;>Ljava/lang/Object;
+        find(id,kinds) (Ljava/lang/Long;[Ljava/util/List<TT;>;)Ljava/util/List<TT;>;
+        call (Ljava/lang/reflect/Method;)V
+        static of ()V",
+    )]);
+
+    let members = project.library().members(JAVA, "shop.Base<shop.Order>", MemberView::Overridable).unwrap();
+
+    let written: Vec<String> = members.iter().filter(|member| !member.is_common).map(|member| {
+        let params: Vec<String> = member.params.iter().map(|(type_, name)| format!("{type_} {name}")).collect();
+        format!("{} {}({})", member.type_text, member.name, params.join(", "))
+    }).collect();
+    assert_eq!(written[..2], ["java.util.List<shop.Order> find(Long id, java.util.List<shop.Order>[] kinds)", "void call(java.lang.reflect.Method )"]);
 }

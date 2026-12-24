@@ -4,9 +4,11 @@
 //! they are worked out here from the annotations, as Lombok 1.18 does.
 //!
 //! An annotation counts only when the file's imports make it Lombok's: `@Value`
-//! is also one of Spring's. A `lombok.config` file is not read.
+//! is also one of Spring's. The project's `lombok.config` counts
+//! (`lombok_config`).
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use tree_sitter::{Node, Tree};
 
@@ -14,6 +16,7 @@ use crate::JAVA;
 use crate::fields::{FieldInfo, body_members, declared_type, has_modifier, type_body_java};
 use crate::imports::imported_paths;
 use crate::library_types::name_and_arguments;
+use crate::lombok_config::{self, LombokConfig};
 use crate::methods::{MethodSignature, formal_parameter};
 use crate::type_names::{JAVA_TYPES, declared_name, type_path};
 
@@ -71,6 +74,17 @@ struct Accessors {
     prefixes: Option<Vec<String>>,
 }
 
+impl Accessors {
+    /// These, and what `others` say besides.
+    fn or(self, others: Self) -> Self {
+        Self {
+            is_fluent: self.is_fluent.or(others.is_fluent),
+            is_chained: self.is_chained.or(others.is_chained),
+            prefixes: self.prefixes.or(others.prefixes),
+        }
+    }
+}
+
 /// What one `@Builder` generates.
 struct Builder<'a> {
     annotation: Node<'a>,
@@ -110,6 +124,7 @@ pub(crate) struct ExtendedBuilder {
 struct Lombok<'a> {
     source: &'a str,
     imports: Vec<String>,
+    config: Arc<LombokConfig>,
 }
 
 /// The methods Lombok adds to `type_name`, which has the `declared` ones: none
@@ -194,7 +209,8 @@ pub(crate) fn extended_builder(tree: &Tree, source: &str, type_name: &str) -> Op
     let (owner, _) = lombok.builder_named(tree, type_name).filter(|(_, builder)| builder.is_open)?;
     let superclass = owner.child_by_field_name("superclass")?.named_child(0)?;
     let superclass = source[superclass.byte_range()].split('<').next()?.trim().to_string();
-    let class_name = capitalized(simple_type_name(&superclass)) + "Builder";
+    let pattern = lombok.config.builder.as_deref().unwrap_or("*Builder");
+    let class_name = pattern.replace('*', &capitalized(simple_type_name(&superclass)));
     Some(ExtendedBuilder { owner: JAVA_TYPES.name_of(owner, source)?, superclass, class_name })
 }
 
@@ -232,7 +248,8 @@ const LOGGERS: &[(&str, &str)] = &[
 pub(crate) fn logger(tree: &Tree, source: &str, type_node: Node) -> Option<FieldInfo> {
     let lombok = Lombok::of(tree, source)?;
     let (_, logger) = LOGGERS.iter().find(|(name, _)| lombok.annotation(type_node, name).is_some())?;
-    Some(FieldInfo { name: "log".to_string(), java_type: logger.to_string(), is_final: true })
+    let name = lombok.config.logger.clone().unwrap_or_else(|| "log".to_string());
+    Some(FieldInfo { name, java_type: logger.to_string(), is_final: true })
 }
 
 /// Whether every member of `type_node` is static, as `@UtilityClass` makes them.
@@ -248,7 +265,11 @@ impl FieldDefaults {
             let lombok = Lombok::with_root(root, source)?;
             Some(lombok.field_defaults(type_node))
         });
-        found.unwrap_or_default()
+        // Whatever annotations a type has.
+        found.unwrap_or_else(|| {
+            let config = lombok_config::current();
+            Self { is_private: config.makes_private, is_final: config.makes_final }
+        })
     }
 
     pub fn is_private(&self, field: Node, source: &str) -> bool {
@@ -272,7 +293,7 @@ impl<'a> Lombok<'a> {
     }
 
     fn with_root(root: Node, source: &'a str) -> Option<Self> {
-        source.contains("lombok").then(|| Self { source, imports: imported_paths(root, source, JAVA) })
+        source.contains("lombok").then(|| Self { source, imports: imported_paths(root, source, JAVA), config: lombok_config::current() })
     }
 
     /// Lombok's annotation `name` on `declaration`.
@@ -343,7 +364,7 @@ impl<'a> Lombok<'a> {
             };
         }
         let is_value = self.annotation(type_node, "Value").is_some();
-        FieldDefaults { is_private: is_value, is_final: is_value }
+        FieldDefaults { is_private: is_value || self.config.makes_private, is_final: is_value || self.config.makes_final }
     }
 
     /// The fields of `type_node`, each with what declares it. A record's
@@ -408,10 +429,16 @@ impl<'a> Lombok<'a> {
     /// `@Accessors` as `type_node` and the types around it say, the nearest
     /// first.
     fn style_of_type(&self, type_node: Node) -> Accessors {
+        let of_project = Accessors {
+            is_fluent: self.config.is_fluent,
+            is_chained: self.config.is_chained,
+            prefixes: self.config.prefixes.clone(),
+        };
         if !self.source.contains("Accessors") {
-            return Accessors::default();
+            return of_project;
         }
-        std::iter::successors(Some(type_node), Node::parent).fold(Accessors::default(), |style, node| self.style_or(node, style, false))
+        let written = std::iter::successors(Some(type_node), Node::parent).fold(Accessors::default(), |style, node| self.style_or(node, style, false));
+        written.or(of_project)
     }
 
     /// `style` with what `declaration`'s own `@Accessors` says, which comes
@@ -434,12 +461,7 @@ impl<'a> Lombok<'a> {
             is_chained: self.flag(annotation, "chain"),
             prefixes: prefixes(),
         };
-        let (first, then) = if is_nearer { (own, style) } else { (style, own) };
-        Accessors {
-            is_fluent: first.is_fluent.or(then.is_fluent),
-            is_chained: first.is_chained.or(then.is_chained),
-            prefixes: first.prefixes.or(then.prefixes),
-        }
+        if is_nearer { own.or(style) } else { style.or(own) }
     }
 
     /// The getters, setters and `with` methods of `type_node`'s fields.
@@ -459,7 +481,7 @@ impl<'a> Lombok<'a> {
             if let Some(access) = getter.filter(|_| has_accessors)
                 && !names.is_declared(declared, &["get", "is"], 0)
             {
-                let prefix = if names.is_flag { "is" } else { "get" };
+                let prefix = if names.is_flag && !self.config.has_no_is { "is" } else { "get" };
                 methods.push(Generated::new(access, field.is_static, field.java_type.clone(), names.after(prefix), Vec::new()));
             }
             let setter = self.access_of(type_node, &declared_field, "Setter", &["Data"]);
@@ -581,10 +603,11 @@ impl<'a> Lombok<'a> {
         };
         let named = self.text(annotation, "builderClassName").filter(|name| !name.is_empty());
         let is_open = type_path(&self.source[annotation.child_by_field_name("name")?.byte_range()]) == "SuperBuilder";
+        let pattern = self.config.builder.as_deref().unwrap_or("*Builder");
         Some(Builder {
             annotation,
             declaration,
-            class_name: named.map_or_else(|| capitalized(&type_path(&built)) + "Builder", str::to_string),
+            class_name: named.map_or_else(|| pattern.replace('*', &capitalized(&type_path(&built))), str::to_string),
             is_open,
             type_arguments: if is_open { "<?, ?>".to_string() } else { self.type_arguments(method.unwrap_or(type_node)) },
             built,

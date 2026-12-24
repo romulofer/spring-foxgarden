@@ -1,7 +1,7 @@
 //! The names a new Java variable, parameter or field may get, told by the type
 //! written before it: `orderService` and `service` for an `OrderService`.
 
-use tree_sitter::Tree;
+use tree_sitter::{Node, Tree};
 
 use crate::library_types::name_and_arguments;
 use crate::name_site::{JAVA_DECLARING, JAVA_KEYWORDS, KOTLIN_DECLARING, is_code, is_kotlin_parameter, last_word};
@@ -46,7 +46,64 @@ pub fn declared_names(language_id: &str, tree: &Tree, source: &str, byte: usize)
     if is_type_of_its_own || ahead.ends_with('@') {
         return None;
     }
-    names_for(type_text)
+    let taken = names_taken(tree, source, byte);
+    let names = names_for(type_text)?.into_iter().map(|name| if taken.contains(&name.as_str()) { next_free(&name, &taken) } else { name });
+    Some(names.collect())
+}
+
+/// `order2` for `order`, or the first after it that is not `taken`.
+fn next_free(name: &str, taken: &[&str]) -> String {
+    (2..).map(|number| format!("{name}{number}")).find(|name| !taken.contains(&name.as_str())).unwrap_or_default()
+}
+
+/// The names that a variable declared at `byte` of the Java `source` cannot have:
+/// a method's parameters and variables, but those of blocks that are over, or a
+/// type's fields for another field.
+fn names_taken<'a>(tree: &Tree, source: &'a str, byte: usize) -> Vec<&'a str> {
+    let mut taken = Vec::new();
+    let mut around = tree.root_node().descendant_for_byte_range(byte, byte);
+    while let Some(node) = around {
+        let is_type = matches!(node.kind(), "class_body" | "interface_body" | "enum_body" | "enum_body_declarations");
+        // `for (Order order : orders)` and `order -> { }`
+        let own = match node.kind() {
+            "enhanced_for_statement" => node.child_by_field_name("name"),
+            "lambda_expression" => node.child_by_field_name("parameters").filter(|parameters| parameters.kind() == "identifier"),
+            _ => None,
+        };
+        taken.extend(own.filter(|name| name.start_byte() < byte).map(|name| &source[name.byte_range()]));
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor).filter(|child| is_type || child.start_byte() < byte) {
+            taken.extend(names_in(child, source, byte, is_type));
+        }
+        if is_type || node.kind() == "method_declaration" {
+            break;
+        }
+        around = node.parent();
+    }
+    taken
+}
+
+/// The names `node` declares for what is next to it, but for the one at `byte`.
+fn names_in<'a>(node: Node, source: &'a str, byte: usize, is_type: bool) -> Vec<&'a str> {
+    let lists: &[&str] = if is_type {
+        &["field_declaration"]
+    } else {
+        &["local_variable_declaration", "formal_parameters", "formal_parameter", "spread_parameter", "variable_declarator", "resource_specification", "resource", "catch_formal_parameter", "inferred_parameters"]
+    };
+    let mut names = Vec::new();
+    if let Some(name) = node.child_by_field_name("name").filter(|_| lists.contains(&node.kind()) || node.kind() == "variable_declarator") {
+        names.extend((name.start_byte() != byte).then(|| &source[name.byte_range()]));
+    }
+    if lists.contains(&node.kind()) {
+        let mut cursor = node.walk();
+        let children: Vec<Node> = node.named_children(&mut cursor).collect();
+        names.extend(children.into_iter().flat_map(|child| names_in(child, source, byte, is_type)));
+        if node.kind() == "inferred_parameters" {
+            let mut cursor = node.walk();
+            names.extend(node.named_children(&mut cursor).map(|name| &source[name.byte_range()]));
+        }
+    }
+    names
 }
 
 /// Where the type `before` ends with starts, `None` when it ends with none.
@@ -115,6 +172,13 @@ pub(crate) fn names_for(type_text: &str) -> Option<Vec<String>> {
         names.insert(0, "clazz".to_string());
     }
     Some(names)
+}
+
+/// How Kotlin writes a parameter of the type `type_name`: `order: Order`.
+pub(crate) fn kotlin_parameters_of(type_name: &str) -> Vec<String> {
+    let reserved = keywords(KOTLIN);
+    let names = names_of(type_name).into_iter().filter(|name| !reserved.contains(name));
+    names.map(|name| format!("{name}: {type_name}")).collect()
 }
 
 /// The name of the type argument `written`, without its package, its own

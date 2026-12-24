@@ -75,3 +75,29 @@ fn what_is_no_new_name_has_none() {
     assert_eq!(declared_names(JAVA, &parse(JAVA, "import x"), "import x", 7), None);
     assert_eq!(declared_names("python", &parse(JAVA, "Order x"), "Order x", 6), None);
 }
+
+#[test]
+fn a_name_that_is_taken_gets_a_number() {
+    let name = |source: &str| {
+        let byte = source.find("Order x").unwrap() + "Order ".len();
+        declared_names(JAVA, &parse(JAVA, source), source, byte).unwrap().remove(0)
+    };
+    let in_method = |body: &str| name(&format!("class Shop {{ Order field; void run(int id) {{ {body} }} void other(Order order) {{}} }}"));
+
+    assert_eq!(in_method("Order x;"), "order");
+    assert_eq!(in_method("Order order = null; Order x;"), "order2");
+    assert_eq!(in_method("Order order = null, order2; if (id > 1) { Order x; }"), "order3");
+    assert_eq!(in_method("for (Order order : all) { Order x; }"), "order2");
+    assert_eq!(in_method("{ Order order; } Order x;"), "order", "a block that is over");
+    assert_eq!(in_method("each(order -> { Order x; });"), "order2");
+    assert_eq!(in_method("each((order, line) -> { Order x; });"), "order2");
+    assert_eq!(name("class Shop { void run(Order order, Order x) {} }"), "order2");
+    assert_eq!(name("class Shop { Order x; private final Order order; void run(int id) {} }"), "order2");
+    assert_eq!(name("class Shop { Order order; void run(Order x) {} }"), "order", "a parameter may hide a field");
+}
+
+#[test]
+fn kotlin_writes_a_parameter_with_its_type() {
+    assert_eq!(kotlin_parameters_of("OrderService"), ["orderService: OrderService", "service: OrderService"]);
+    assert_eq!(kotlin_parameters_of("Object"), Vec::<String>::new());
+}

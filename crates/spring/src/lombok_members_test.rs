@@ -334,3 +334,19 @@ fn a_logging_annotation_adds_a_log_to_the_class_itself() {
     let source = "@lombok.extern.slf4j.Slf4j class A { }\n";
     assert!(fields_in_type(&parse(source), source, "A", false, false).is_empty(), "it is private");
 }
+
+#[test]
+fn the_projects_settings_change_the_names() {
+    let config = "lombok.accessors.chain = true\nlombok.accessors.prefix += m\nlombok.getter.noIsPrefix = true\nlombok.log.fieldName = logger\nlombok.builder.className = Make*\nlombok.fieldDefaults.defaultPrivate = true\n";
+    crate::lombok_config::with_config(config, || {
+        assert_eq!(methods("A", "@Data class A { boolean mOpen; }"), ["boolean getOpen()", "A setOpen(boolean)"]);
+        // What the source says comes first.
+        assert_eq!(methods("A", "@Getter @Accessors(prefix = \"f\") class A { int fSize; int mOther; }"), ["int getSize()"]);
+        assert!(methods("A", "@Builder class A { int size; }").iter().any(|method| method == "MakeA builder()"));
+        let source = "import lombok.extern.slf4j.Slf4j;\n@Slf4j class A { int size; public int open; }";
+        let names = |fields: Vec<FieldInfo>| fields.into_iter().map(|field| field.name).collect::<Vec<_>>();
+        assert_eq!(names(fields_in_type(&parse(source), source, "A", true, true)), ["size", "open", "logger"]);
+        assert_eq!(names(fields_in_type(&parse(source), source, "A", false, false)), ["open"]);
+    });
+    assert_eq!(methods("A", "@Getter class A { boolean open; }"), ["boolean isOpen()"]);
+}

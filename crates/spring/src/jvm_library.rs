@@ -514,7 +514,7 @@ impl TypeLibrary for JvmLibrary {
         let is_kotlin = language_id == KOTLIN;
         let mut names = if is_kotlin { self.kotlin_names(typed, limit) } else { Vec::new() };
         let classes = self.names.fitting(typed).into_iter().filter_map(|(package, name, is_unlikely)| {
-            let class_name = format!("{package}/{name}");
+            let class_name = format!("{package}{name}");
             let qualified_name = dotted(&class_name);
             let is_another = is_kotlin && is_kotlins_own(&qualified_name);
             if is_another || !self.is_public(&class_name) {
@@ -639,7 +639,8 @@ impl JvmLibrary {
         }
         let mut all: Vec<TypeMember> = Vec::new();
         for (at, owner) in self.with_supertypes(found.clone()).iter().enumerate() {
-            let is_handed_down = |member: &TypeMember| !all.iter().any(|known| known.params == member.params);
+            let types = |member: &TypeMember| member.params.iter().map(|(type_, _)| type_.clone()).collect::<Vec<_>>();
+            let is_handed_down = |member: &TypeMember| !all.iter().any(|known| types(known) == types(member));
             let own: Vec<TypeMember> = owner.overloads_as(at == 0, view, name, is_kotlin).filter(is_handed_down).collect();
             all.extend(own);
         }
@@ -716,6 +717,10 @@ impl Listed {
             let signature = (method.member.name.clone(), method.type_.arguments.clone());
             let is_common = self.common.contains(&signature);
             if is_seen(method.member.access, true, owner, is_own, view) && self.signatures.insert(signature) {
+                if view == MemberView::Overridable {
+                    self.add(written_out(method));
+                    continue;
+                }
                 let lambda = if is_kotlin { library.taken_lambda(&method.type_.arguments) } else { None };
                 self.add(TypeMember { is_common, lambda, ..listed(method, is_kotlin) });
             }
@@ -743,6 +748,23 @@ impl Listed {
     }
 }
 
+/// `method` as an override in Java writes it, which may lack the imports of its
+/// types.
+fn written_out(method: Method) -> TypeMember {
+    let method = with_repeated(method);
+    // `java.lang.reflect` is no part of `java.lang`.
+    let known = |written: &str| {
+        let mut parts = written.split("java.lang.");
+        let first = parts.next().unwrap_or_default().to_string();
+        parts.fold(first, |short, part| short + if starts_with_a_capital(part) { "" } else { "java.lang." } + part)
+    };
+    let types: Vec<String> = method.type_.arguments.iter().map(|argument| known(argument)).collect();
+    let type_text = known(&method.type_.returns);
+    let member = listed(method, false);
+    let params = types.into_iter().zip(member.params).map(|(type_, (_, name))| (type_, name)).collect();
+    TypeMember { type_text, params, ..member }
+}
+
 /// `method` with `...` for the array it can be given one by one.
 fn with_repeated(mut method: Method) -> Method {
     if method.member.access & VARARGS != 0
@@ -758,7 +780,9 @@ fn with_repeated(mut method: Method) -> Method {
 /// `suspend` function has no `Continuation`.
 fn listed(method: Method, is_kotlin: bool) -> TypeMember {
     let mut name = method.member.name.clone();
+    let names = &method.member.parameters;
     let MethodType { mut arguments, mut returns, .. } = method.type_;
+    let has_names = names.len() == arguments.len();
     let mut kind = MemberKind::Method;
     if is_kotlin {
         if let Some(result) = suspended(&arguments) {
@@ -769,11 +793,13 @@ fn listed(method: Method, is_kotlin: bool) -> TypeMember {
             (name, kind) = (property, MemberKind::Field);
         }
     }
+    // Kotlin's compiler names what it adds itself with a `$`.
+    let name_of = |at: usize| names.get(at).filter(|name| has_names && !name.contains('$')).cloned().unwrap_or_default();
     TypeMember {
         name,
         kind,
         type_text: shown(&returns, is_kotlin),
-        params: arguments.iter().map(|argument| (shown(argument, is_kotlin), String::new())).collect(),
+        params: arguments.iter().enumerate().map(|(at, argument)| (shown(argument, is_kotlin), name_of(at))).collect(),
         read_only: kind == MemberKind::Field,
         is_common: false,
         lambda: None,
@@ -906,7 +932,7 @@ fn called(member: &Member, mut type_: MethodType, count: usize) -> Option<Callee
     let is_variadic = last.is_some_and(|last| last.strip_suffix("[]").map(str::to_string).map(|value| *last = value).is_some());
     let takes = type_.arguments.len();
     let is_called = takes == count || (is_variadic && count + 1 >= takes);
-    is_called.then(|| Callee { type_, variadic: is_variadic.then(|| takes - 1) })
+    is_called.then(|| Callee { type_, variadic: is_variadic.then(|| takes - 1), names: Vec::new() })
 }
 
 fn type_keyword(access: u16) -> &'static str {

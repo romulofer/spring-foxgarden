@@ -221,6 +221,8 @@ fn a_call_gives_what_the_values_it_is_given_tell() {
         // Unlike Java's, an array is one value.
         ("static ", given("listOf", &["kotlin.Array<Order>"]), Some("kotlin.collections.List<kotlin.Array<Order>>")),
         ("static ", given("held", &["->Order"]), Some("Order")),
+        // Declared with the types that have no class file.
+        ("static ", given("arrayOf", &["Order"]), Some("kotlin.Array<Order>")),
         // `order to 1`, `Order` being the project's.
         ("static ", given("to", &["Order", "kotlin.Int"]), Some("kotlin.collections.Map.Entry<Order, kotlin.Int>")),
         ("static ", given("gone", &[]), None),

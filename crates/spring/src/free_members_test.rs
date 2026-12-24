@@ -104,8 +104,42 @@ fn a_member_extends_the_nearest_type_it_can() {
         ("toDto", &list, None),
         ("toJson", &types(&[]), None),
     ] {
-        assert_eq!(extended_type(&member(name), of), expected, "{name} of {of:?}");
+        assert_eq!(extended_type(&member(name), of, &|_| Vec::new()), expected, "{name} of {of:?}");
     }
+}
+
+#[test]
+fn a_type_that_gives_what_it_holds_is_one_of_their_supertypes_too() {
+    let source = "fun Iterable<Entity>.saved() = this\nfun MutableList<Entity>.filled() = this\nfun Map<Long, List<Entity>>.all() = this\n";
+    let up_from = |name: &str| if name == "Order" { vec!["Order".to_string(), "Entity".to_string()] } else { vec![name.to_string()] };
+    let extended = |at: usize, type_: &str| extended_type(&members(source)[at], &[type_.to_string()], &up_from);
+    assert_eq!(extended(0, "kotlin.collections.Iterable<Order>"), Some(0));
+    assert_eq!(extended(0, "Iterable<Entity>"), Some(0));
+    assert_eq!(extended(0, "Iterable<Customer>"), None);
+    // An `Entity` could be put into it.
+    assert_eq!(extended(1, "MutableList<Order>"), None);
+    assert_eq!(extended(2, "Map<Long, List<Order>>"), Some(0));
+}
+
+#[test]
+fn what_an_object_declares_for_another_type_can_be_imported() {
+    let source = "package shop
+object Mapping {
+    fun Order.toLine(): Line = Line()
+    fun make() = 1
+}
+private object Hidden {
+    fun Order.hidden() = 1
+}
+class Page {
+    fun Order.inside() = 1
+}
+";
+    let found = members(source);
+    assert_eq!(found.iter().map(|free| free.qualified_name.as_str()).collect::<Vec<_>>(), ["shop.Mapping.toLine"]);
+    let told = free_member_type(KOTLIN, &kotlin(source), source, &found[0], &call("toLine"), &["Order".to_string()]);
+    assert_eq!(told.map(|found| found.type_name).as_deref(), Some("Line"));
+    assert!(may_have_any(source));
 }
 
 #[test]

@@ -45,18 +45,20 @@ fn a_files_functions_are_read_with_their_types() {
 #[test]
 fn the_builtins_classes_are_read() {
     let file = kotlin_builtins(
-        "class kotlin.collections.Map<K, V>
+        "fun <T> arrayOf(vararg T): kotlin.Array<T>
+        class kotlin.collections.Map<K, V>
         fun get(K): V?
         fun <R : K> cast(R): kotlin.collections.Map<R, V>
         class kotlin.collections.Map.Entry<K, V> : kotlin.Any & kotlin.Comparable<K>
         val key: K",
     );
-    let classes = builtins(&file).unwrap();
+    let (classes, callables) = builtins(&file).unwrap();
 
     assert_eq!(classes.iter().map(|class| class.name.as_str()).collect::<Vec<_>>(), ["kotlin.collections.Map", "kotlin.collections.Map.Entry"]);
     assert_eq!(classes[0].members.iter().map(written).collect::<Vec<_>>(), ["get(K): V?", "<R: K> cast(R): kotlin.collections.Map<R, V>"]);
     assert_eq!(classes[1].supertypes, ["kotlin.Any", "kotlin.Comparable<K>"]);
     assert_eq!(classes[1].parameters, [("K".to_string(), ANY.to_string()), ("V".to_string(), ANY.to_string())]);
+    assert_eq!(callables.iter().map(written).collect::<Vec<_>>(), ["<T: kotlin.Any?> arrayOf(T...): kotlin.Array<T>"]);
     assert_eq!(builtins(&file[..3]), None);
     assert_eq!(builtins(&file[..8]), None);
 }

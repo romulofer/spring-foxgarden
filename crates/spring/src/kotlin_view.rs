@@ -101,8 +101,8 @@ impl<'a> KotlinView<'a> {
     }
 
     /// `TypeLibrary::members`
-    pub fn members(&self, type_name: &str, view: MemberView) -> Option<Vec<TypeMember>> {
-        let type_name = in_kotlin(type_name);
+    pub fn members(&self, asked: &str, view: MemberView) -> Option<Vec<TypeMember>> {
+        let type_name = in_kotlin(asked);
         let owners = self.owners(&type_name);
         let first = owners.first()?;
         if !is_by_name(view) {
@@ -113,7 +113,11 @@ impl<'a> KotlinView<'a> {
         for companion in &companions {
             members.extend(self.listed(companion, MemberView::Outside).members);
         }
-        if let Declared::ClassFile(found, _) = &first.declared {
+        let of_java = self.named_in_java(asked);
+        if let Some(found) = of_java.as_ref().or(match &first.declared {
+            Declared::ClassFile(found, _) => Some(found),
+            Declared::Kotlin(..) => None,
+        }) {
             members.extend(self.jvm.statics(found, view, true));
         }
         if view == MemberView::InheritedStatic {
@@ -123,8 +127,8 @@ impl<'a> KotlinView<'a> {
     }
 
     /// `TypeLibrary::overloads`
-    pub fn overloads(&self, type_name: &str, view: MemberView, name: &str) -> Vec<TypeMember> {
-        let type_name = in_kotlin(type_name);
+    pub fn overloads(&self, asked: &str, view: MemberView, name: &str) -> Vec<TypeMember> {
+        let type_name = in_kotlin(asked);
         let owners = self.owners(&type_name);
         let Some(first) = owners.first() else { return Vec::new() };
         if is_by_name(view) || view == MemberView::Constructors {
@@ -133,6 +137,9 @@ impl<'a> KotlinView<'a> {
                 companions.iter().flat_map(|companion| self.overloads(companion, MemberView::Outside, name)).collect();
             if let Declared::ClassFile(type_, _) = &first.declared {
                 found.extend(self.jvm.overloads_of(type_, view, name, true));
+            }
+            if let Some(type_) = self.named_in_java(asked) {
+                found.extend(self.jvm.overloads_of(&type_, view, name, true));
             }
             return found;
         }
@@ -170,8 +177,8 @@ impl<'a> KotlinView<'a> {
     }
 
     /// `TypeLibrary::member_type`
-    pub fn member_type(&self, type_name: &str, step: &MemberStep) -> Option<(String, MemberView)> {
-        let type_name = in_kotlin(type_name);
+    pub fn member_type(&self, asked: &str, step: &MemberStep) -> Option<(String, MemberView)> {
+        let type_name = in_kotlin(asked);
         let owners = self.owners(&type_name);
         let first = owners.first()?;
         if step.arguments.is_none() {
@@ -184,12 +191,25 @@ impl<'a> KotlinView<'a> {
                 return Some((nested, MemberView::Static));
             }
         }
-        seen_outside(self.found_with_companion(&type_name, step)?.told(step, self)?)
+        seen_outside(self.found_in_any(asked, step)?.told(step, self)?)
+    }
+
+    /// The JDK's type of the name `asked`, one that Kotlin has its own instead
+    /// of: `java.util.List.of(order)`.
+    fn named_in_java(&self, asked: &str) -> Option<Type> {
+        let is_other = in_kotlin(asked) != asked && !asked.starts_with("kotlin.");
+        is_other.then(|| self.jvm.find(asked))?
+    }
+
+    /// `found_with_companion`, for a type that may be named as Java does.
+    fn found_in_any(&self, asked: &str, step: &MemberStep) -> Option<Found> {
+        let of_java = || found_in(&self.named_in_java(asked)?, step, true).map(as_kotlin);
+        self.found_with_companion(&in_kotlin(asked), step).or_else(of_java)
     }
 
     /// `TypeLibrary::depends_on_arguments`
     pub fn depends_on_arguments(&self, type_name: &str, step: &MemberStep) -> bool {
-        self.found_with_companion(&in_kotlin(type_name), step).is_some_and(|found| found.depends_on_arguments(step))
+        self.found_in_any(type_name, step).is_some_and(|found| found.depends_on_arguments(step))
     }
 
     /// `TypeLibrary::extending`
@@ -273,6 +293,7 @@ impl<'a> KotlinView<'a> {
             callees.extend(of_any.filter(|callable| callable.name == step.name && callable.is_function).filter_map(|callable| {
                 let mut callee = callee(callable, &Vec::new());
                 callee.type_.arguments.insert(0, callable.receiver.clone()?);
+                callee.names.insert(0, String::new());
                 (step.arguments == Some(callee.type_.arguments.len())).then_some(callee)
             }));
         }
@@ -776,7 +797,11 @@ fn callee(callable: &Callable, arguments: &TypeArguments) -> Callee {
         arguments: callable.arguments.iter().map(|argument| with_arguments(&argument.type_, arguments)).collect(),
         returns: with_arguments(callable.returns.trim_end_matches('?'), arguments),
     };
-    Callee { type_, variadic: callable.arguments.iter().position(|argument| argument.is_variadic) }
+    Callee {
+        type_,
+        variadic: callable.arguments.iter().position(|argument| argument.is_variadic),
+        names: callable.arguments.iter().map(|argument| argument.name.clone()).collect(),
+    }
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::class_file::{ABSTRACT, INTERFACE, PUBLIC, STATIC, SYNTHETIC, VARARGS};
 
 /// The class of `java`, a line `[hidden] [functional] [interface] <name> [signature]`,
-/// then one for each member: `[static] [abstract] [private] [varargs] [synthetic] <name> <signature>`,
+/// then one for each member: `[static] [abstract] [private] [varargs] [synthetic] <name>[(<parameter>,...)] <signature>`,
 /// where the signature of a method starts with `(` or `<`, and `type <name>`
 /// for a type declared inside.
 pub(crate) fn class(java: &str) -> Vec<u8> {
@@ -40,11 +40,23 @@ pub(crate) fn class(java: &str) -> Vec<u8> {
         }
         let is_method = signature.starts_with(['(', '<']);
         let mut bytes = Vec::new();
+        let (member, names) = member.strip_suffix(')').and_then(|member| member.split_once('(')).unwrap_or((member, ""));
+        let names: Vec<&str> = names.split(',').filter(|name| !name.is_empty()).collect();
         // The descriptor is not looked at when there is a signature.
-        let numbers = [access, constants.text(member), constants.text("()V"), 1, constants.text("Signature")];
+        let count = 1 + u16::from(!names.is_empty());
+        let numbers = [access, constants.text(member), constants.text("()V"), count, constants.text("Signature")];
         numbers.iter().for_each(|number| bytes.extend(number.to_be_bytes()));
         bytes.extend(2u32.to_be_bytes());
         bytes.extend(constants.text(signature).to_be_bytes());
+        if !names.is_empty() {
+            bytes.extend(constants.text("MethodParameters").to_be_bytes());
+            bytes.extend((1 + names.len() as u32 * 4).to_be_bytes());
+            bytes.push(names.len() as u8);
+            for name in names {
+                bytes.extend(constants.text(name).to_be_bytes());
+                bytes.extend([0, 0]);
+            }
+        }
         if is_method { &mut methods } else { &mut fields }.push(bytes);
     }
 
@@ -298,13 +310,17 @@ fn with_metadata(name: &str, kind: u32, strings: Vec<String>, message: Vec<u8>, 
 
 /// A `.kotlin_builtins` file of `classes`, each a line
 /// `class kotlin.collections.List<E> : kotlin.collections.Collection<E>`, its
-/// supertypes with ` & ` between them, and then its members.
+/// supertypes with ` & ` between them, and then its members. What comes before
+/// the first is declared outside of any.
 pub(crate) fn kotlin_builtins(classes: &str) -> Vec<u8> {
     let mut metadata = Metadata { qualified: Some(Vec::new()), ..Metadata::default() };
     let lines = lines(classes);
     let mut messages = Vec::new();
     for class in lines.chunk_by(|_, line| !line.starts_with("class ")) {
-        messages.extend(field(4, &metadata.class_message(class)));
+        messages.extend(match class[0].starts_with("class ") {
+            true => field(4, &metadata.class_message(class)),
+            false => field(3, &metadata.members(class, [3, 4], &[])),
+        });
     }
     let strings: Vec<u8> = metadata.strings.iter().flat_map(|text| field(1, text.as_bytes())).collect();
     let name = |(outer, name): &(Option<u64>, u64)| {
@@ -530,7 +546,8 @@ fn field(at: u64, content: &[u8]) -> Vec<u8> {
 /// A small `kotlin-stdlib` in `directory`.
 pub(crate) fn kotlin_stdlib(directory: &Path) -> std::path::PathBuf {
     let types = kotlin_builtins(
-        "class kotlin.Any
+        "fun <T> arrayOf(vararg T): kotlin.Array<T>
+        class kotlin.Any
         fun equals(kotlin.Any?): kotlin.Boolean
         fun toString(): kotlin.String
         class kotlin.Comparable<T>

@@ -99,8 +99,9 @@ pub(crate) fn module(file: &[u8]) -> Option<Vec<String>> {
     Some(classes.collect())
 }
 
-/// The classes of a `.kotlin_builtins` file.
-pub(crate) fn builtins(file: &[u8]) -> Option<Vec<Class>> {
+/// The classes of a `.kotlin_builtins` file, and what it declares outside of
+/// any: `arrayOf`.
+pub(crate) fn builtins(file: &[u8]) -> Option<(Vec<Class>, Vec<Callable>)> {
     // The version, as a count and its numbers.
     let count = u32::from_be_bytes(file.get(..4)?.try_into().ok()?);
     let file = Message(file.get(4 + 4 * usize::try_from(count).ok()?..)?);
@@ -109,7 +110,8 @@ pub(crate) fn builtins(file: &[u8]) -> Option<Vec<Class>> {
         strings,
         qualified: file.message(2)?.messages(1).map(|name| (name.number(1), name.number(2).unwrap_or(0))).collect(),
     };
-    Some(file.messages(4).map(|class| class_of(&names, class)).collect())
+    let callables = file.message(3).map(|package| Scope::new(&names, package).callables(package, 3, 4));
+    Some((file.messages(4).map(|class| class_of(&names, class)).collect(), callables.unwrap_or_default()))
 }
 
 /// The flag of a class that is a `fun interface`.

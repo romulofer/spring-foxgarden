@@ -45,7 +45,7 @@ fn told_for(signatures: &[&str], given: &[&str]) -> Option<String> {
         if let Some(last) = type_.arguments.last_mut().filter(|_| is_variadic) {
             *last = last.strip_suffix("[]").unwrap().to_string();
         }
-        Callee { variadic: is_variadic.then(|| type_.arguments.len() - 1), type_ }
+        Callee { variadic: is_variadic.then(|| type_.arguments.len() - 1), type_, names: Vec::new() }
     });
     let step = step_given(given);
     let callees: Vec<Callee> = callees.collect();
@@ -73,7 +73,7 @@ fn step_given(given: &[&str]) -> MemberStep {
 #[test]
 fn a_value_of_a_type_of_the_project_counts_as_what_it_extends() {
     let of_list = "<T:Ljava/lang/Object;>(Ljava/util/Collection<TT;>;)Ljava/util/Set<TT;>;";
-    let callees = || vec![Callee { variadic: None, type_: method_type(of_list, &Vec::new()).unwrap() }];
+    let callees = || vec![Callee { variadic: None, names: Vec::new(), type_: method_type(of_list, &Vec::new()).unwrap() }];
     let mut step = step_given(&["shop.Orders"]);
     step.given[0].supertypes = vec!["java.util.Collection<shop.Order>".to_string()];
     assert_eq!(told(callees(), &step, &Zoo).flatten().as_deref(), Some("java.util.Set<shop.Order>"));
@@ -156,7 +156,7 @@ fn of_overloads_the_one_nearest_to_the_values_is_called() {
 /// `signatures` for values of the types `given`.
 fn taken_for(signatures: &[&str], given: &[&str], count: usize) -> Option<String> {
     let callees: Vec<Callee> =
-        signatures.iter().map(|signature| Callee { type_: method_type(signature, &Vec::new()).unwrap(), variadic: None }).collect();
+        signatures.iter().map(|signature| Callee { type_: method_type(signature, &Vec::new()).unwrap(), variadic: None, names: Vec::new() }).collect();
     let function = given.iter().position(|written| *written == "->").unwrap();
     let step = step_given(given);
     let parameter = LambdaParameter { function, index: 0, count, otherwise: None };
@@ -194,7 +194,7 @@ fn a_lambdas_parameter_is_what_the_call_gives_it() {
 
 #[test]
 fn a_type_that_says_it_all_needs_no_values() {
-    let callee = |signature: &str| Callee { type_: method_type(signature, &Vec::new()).unwrap(), variadic: None };
+    let callee = |signature: &str| Callee { type_: method_type(signature, &Vec::new()).unwrap(), variadic: None, names: Vec::new() };
     let given = vec![GivenValue { supertypes: Vec::new(), range: 0..1, name: None, is_function: false, type_: None }];
     let step = MemberStep { arguments: Some(1), given, ..call("f") };
     let depends = |signatures: &[&str], step: &MemberStep| {
@@ -206,4 +206,38 @@ fn a_type_that_says_it_all_needs_no_values() {
     assert!(depends(&["<T:Ljava/lang/Object;>(TT;)Ljava/util/List<TT;>;"], &step));
     assert!(!depends(&["<T:Ljava/lang/Object;>(TT;)Lzoo/Dog;"], &step));
     assert!(!depends(&["<T:Ljava/lang/Object;>(TT;)TT;"], &MemberStep { given: Vec::new(), ..step.clone() }));
+}
+
+#[test]
+fn a_value_given_by_a_name_goes_to_that_parameter() {
+    const PAIR: &str = "<K:Ljava/lang/Object;V:Ljava/lang/Object;>(TK;TV;)Ljava/util/Map<TK;TV;>;";
+    let callee = |signature: &str, names: &[&str], variadic| Callee {
+        type_: method_type(signature, &Vec::new()).unwrap(),
+        variadic,
+        names: names.iter().map(|name| name.to_string()).collect(),
+    };
+    let named = |given: &[(&str, &str)]| {
+        let mut step = step_given(&given.iter().map(|(_, written)| *written).collect::<Vec<_>>());
+        for (given, (name, _)) in step.given.iter_mut().zip(given) {
+            given.name = Some(name.to_string()).filter(|name| !name.is_empty());
+        }
+        step
+    };
+    let pair = |given: &[(&str, &str)], names: &[&str]| told(vec![callee(PAIR, names, None)], &named(given), &Zoo).unwrap();
+
+    let names = &["key", "value"];
+    assert_eq!(pair(&[("value", "Order"), ("key", "Customer")], names).as_deref(), Some("java.util.Map<Customer, Order>"));
+    assert_eq!(pair(&[("", "Order"), ("value", "Customer")], names).as_deref(), Some("java.util.Map<Order, Customer>"));
+    // One that Java wrote does not tell what its parameters are called.
+    assert_eq!(pair(&[("value", "Order")], &[]).as_deref(), Some("java.util.Map<?, ?>"));
+
+    // Of overloads, the one that has the name.
+    let of_text = callee("(Ljava/lang/String;)Lzoo/OfText;", &["text"], None);
+    let of_file = callee("(Ljava/lang/String;)Lzoo/OfFile;", &["file"], None);
+    assert_eq!(told(vec![of_text, of_file], &named(&[("file", "java.lang.String")]), &Zoo).unwrap().as_deref(), Some("zoo.OfFile"));
+
+    // `listOf(elements = array)` takes what the array holds.
+    let of_list = callee("<T:Ljava/lang/Object;>(TT;)Ljava/util/List<TT;>;", &["elements"], Some(0));
+    let told = told(vec![of_list], &named(&[("elements", "kotlin.Array<Order>")]), &Zoo).unwrap();
+    assert_eq!(told.as_deref(), Some("java.util.List<Order>"));
 }

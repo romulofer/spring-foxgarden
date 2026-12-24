@@ -257,6 +257,8 @@ fn member_of_values<'a>(name: &'a str, member: &str, arguments: Option<usize>) -
         "findAny" | "findFirst" | "max" | "min" if is_stream => Held::In("Optional"),
         "reduce" if is_stream && arguments == Some(1) => Held::In("Optional"),
         "peek" if is_stream => Held::In(name),
+        "elementAt" | "last" | "next" | "reduce" | "single" | "singleOrEmpty" if name == "Flux" => Held::In("Mono"),
+        "clone" | "copyOf" if name == "Array" => Held::In(name),
         "await" | "block" | "blockFirst" | "blockLast" | "body" | "element" | "elementAt" | "elementAtOrNull"
         | "find" | "findLast" | "first" | "firstOrNull" | "get" | "getOrNull" | "join" | "last" | "lastOrNull"
         | "max" | "maxBy" | "maxByOrNull" | "min" | "minBy" | "minByOrNull" | "next" | "orElse" | "orElseGet"

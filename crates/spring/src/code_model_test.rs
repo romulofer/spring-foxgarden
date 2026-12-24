@@ -795,7 +795,16 @@ fn a_java_chain_goes_on_with_what_a_lambda_returns() {
         ("shops.stream().collect(Collectors.groupingBy(x -> x.color.y));", Some("Shop.Color")),
         ("shops.stream().collect(Collectors.toMap(a->a.color,Function.identity())).y;", Some("Map<Shop.Color, Shop>")),
         ("shops.stream().collect(Collectors.toMap(a->1,a->a.color)).y;", Some("Map<java.lang.Integer, Shop.Color>")),
-        ("shops.stream().collect(Collectors.joining()).y;", None),
+        ("shops.stream().collect(Collectors.joining()).y;", Some("String")),
+        ("shops.stream().collect(Collectors.groupingBy(a->a.color, Collectors.toSet())).y;", Some("Map<Shop.Color, Set<Shop>>")),
+        ("shops.stream().collect(Collectors.groupingBy(a->1, Collectors.mapping(a->a.color, Collectors.toList()))).y;", Some("Map<java.lang.Integer, List<Shop.Color>>")),
+        ("shops.stream().collect(Collectors.groupingBy(a->a.color, Collectors.counting())).y;", Some("Map<Shop.Color, java.lang.Long>")),
+        ("shops.stream().collect(Collectors.filtering(a->true, Collectors.toSet())).y;", Some("Set<Shop>")),
+        ("shops.stream().collect(Collectors.collectingAndThen(Collectors.toList(), Collections::unmodifiableList)).y;", Some("List<Shop>")),
+        ("shops.stream().collect(Collectors.teeing(a, b, c)).y;", None),
+        ("shops.stream().map(a -> { if (x) { return null; } return a.color; }).findFirst().get().y;", Some("Shop.Color")),
+        ("var x = switch (a) { case 1 -> next(); default -> throw new Error(); }; x.y;", Some("Optional<Shop>")),
+        ("Shop[] all = null; all.clone()[0].y;", Some("Shop")),
         ("var x = shops.stream().map(a -> a.color).toList(); x.get(0).y;", Some("Shop.Color")),
     ] {
         assert_eq!(followed_in(JAVA, shop, body).as_deref(), expected, "{body}");
@@ -1160,8 +1169,9 @@ fn the_values_given_to_a_call_have_types() {
     // `count` is a step from `Shop`.
     let expected = ["Shop", "Shop", "int", "char", "double", "?", "java.lang.Class<Shop>", "->Shop", "java.lang.String", "java.util.ArrayList<Shop>"];
     assert_eq!(given(JAVA, java), expected);
+    // Of `*all`, one of what it holds is a step away.
     let kotlin = "class Shop {\n    fun run(shop: Shop, all: Array<Shop>) { f(shop, name = shop, *all, Shop::class.java, shop to 1) { shop }.HERE }\n}\n";
-    assert_eq!(given(KOTLIN, kotlin), ["Shop", "Shop", "?", "java.lang.Class<Shop>", "static ", "->Shop"]);
+    assert_eq!(given(KOTLIN, kotlin), ["Shop", "Shop", "kotlin.Array<Shop>", "java.lang.Class<Shop>", "static ", "->Shop"]);
 }
 
 #[test]

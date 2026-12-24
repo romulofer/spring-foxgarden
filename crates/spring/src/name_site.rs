@@ -44,7 +44,8 @@ pub(crate) const JAVA_KEYWORDS: &[&str] = &[
 ];
 
 pub fn name_site(language_id: &str, tree: &Tree, source: &str, byte: usize) -> Option<NameSite> {
-    let types_only = names_a_type(language_id, tree, source, byte)?;
+    let is_parameter = language_id == KOTLIN && is_code(tree, byte) && starts_a_kotlin_parameter(tree, source, byte);
+    let types_only = if is_parameter { true } else { names_a_type(language_id, tree, source, byte)? };
 
     let root = tree.root_node();
     let own = declared_types(language_id, Path::new(""), source).into_iter().map(|own| own.qualified_name);
@@ -53,7 +54,7 @@ pub fn name_site(language_id: &str, tree: &Tree, source: &str, byte: usize) -> O
     let mut known: Vec<String> = imported.map(|path| path.split_once(" as ").map(|(_, name)| name.trim().to_string()).unwrap_or(path)).collect();
     known.extend(own);
     known.extend(known_packages(language_id).iter().map(|package| format!("{package}.*")));
-    Some(NameSite { package: package_of(root, source).unwrap_or_default().to_string(), known, types_only })
+    Some(NameSite { package: package_of(root, source).unwrap_or_default().to_string(), known, types_only, is_parameter })
 }
 
 /// Whether the word that starts at `byte` can only be the name of a type or, in
@@ -140,6 +141,21 @@ fn names_a_kotlin_type(tree: &Tree, before: &str, gap: &str, byte: usize) -> Opt
     Some(before.ends_with([':', '@']) || in_type_arguments || after_word)
 }
 
+/// What Kotlin writes before the name of a parameter.
+const KOTLIN_PARAMETER_MODIFIERS: &[&str] =
+    &["val", "var", "vararg", "private", "protected", "internal", "public", "override", "open", "final", "noinline", "crossinline"];
+
+/// Whether the word that starts at `byte` is the name of a parameter that has no
+/// type yet.
+fn starts_a_kotlin_parameter(tree: &Tree, source: &str, byte: usize) -> bool {
+    let mut before = source[..byte].trim_end();
+    while KOTLIN_PARAMETER_MODIFIERS.contains(&last_word(before)) {
+        before = before[..before.len() - last_word(before).len()].trim_end();
+    }
+    let after = source[byte..].trim_start_matches(|c: char| c.is_alphanumeric() || c == '_').trim_start();
+    !after.starts_with(':') && is_kotlin_parameter(tree, before, byte)
+}
+
 /// Whether what starts at `byte`, after `before`, is a parameter being declared.
 pub(crate) fn is_kotlin_parameter(tree: &Tree, before: &str, byte: usize) -> bool {
     if !before.ends_with(['(', ',']) {
@@ -151,11 +167,34 @@ pub(crate) fn is_kotlin_parameter(tree: &Tree, before: &str, byte: usize) -> boo
             "function_value_parameters" | "class_parameters" => return true,
             // A default value.
             "value_arguments" | "function_body" | "class_body" => return false,
+            "ERROR" if opens_parameters(before) => return true,
             _ => node = at.parent(),
         }
     }
     false
 }
+
+/// Whether the last parenthesis that `before` leaves open is that of a
+/// function's or a class's parameters, told from the text: a declaration
+/// without its end is no node of its kind yet.
+fn opens_parameters(before: &str) -> bool {
+    let mut depth = 0;
+    let open = before.char_indices().rev().take(MAX_PARAMETERS_LENGTH).find(|(_, letter)| {
+        match letter {
+            ')' => depth += 1,
+            '(' => depth -= 1,
+            _ => {}
+        }
+        depth < 0
+    });
+    let Some((open, _)) = open else { return false };
+    let head = before[..open].trim_end();
+    let line = &head[head.rfind(['\n', '{', '}', '=', ';']).map_or(0, |at| at + 1)..];
+    let words: Vec<&str> = line.split_whitespace().collect();
+    words.contains(&"fun") || words.last() == Some(&"constructor") || words.iter().rev().nth(1) == Some(&"class")
+}
+
+const MAX_PARAMETERS_LENGTH: usize = 2000;
 
 pub(crate) fn last_word(before: &str) -> &str {
     &before[before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_').len()..]

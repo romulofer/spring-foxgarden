@@ -23,7 +23,8 @@ const LIKELY: &[&str] = &["java/lang", "java/util", "java/time", "java/math", "j
 
 #[derive(Default)]
 pub(crate) struct ClassNames {
-    /// `java/util`, each with how likely it is to be meant, the most likely 0.
+    /// `java/util/` and `java/util/Map$`, each with how likely what is in it is
+    /// to be meant, the most likely 0.
     packages: Vec<(Box<str>, u8)>,
     /// By name, whatever its case.
     classes: Vec<ClassName>,
@@ -35,10 +36,21 @@ struct ClassName {
 }
 
 /// Whether `class_name`, `java/util/Map$Entry`, is one a file may import. Not
-/// one declared in another, nor what the compiler or Kotlin's functions left.
+/// what the compiler or Kotlin's functions left.
 pub(crate) fn is_offered(class_name: &str) -> bool {
     let (package, name) = class_name.rsplit_once('/').unwrap_or(("", class_name));
-    !package.is_empty() && !class_name.contains(['$', '-']) && starts_with_a_capital(name) && !name.ends_with("Kt")
+    !package.is_empty()
+        && !class_name.contains('-')
+        && !name.ends_with("Kt")
+        && name.split('$').all(|name| starts_with_a_capital(name) && name != "Companion" && name != "DefaultImpls")
+}
+
+/// What `class_name` is declared in, a package or another class, and its own
+/// name. The two of a pair as `fitting` gives them, put together, are the
+/// `class_name`: `java/util/` and `Map`, `java/util/Map$` and `Entry`.
+fn split(class_name: &str) -> Option<(&str, &str)> {
+    let at = class_name.rfind(['/', '$'])? + 1;
+    Some(class_name.split_at(at))
 }
 
 impl ClassNames {
@@ -49,7 +61,7 @@ impl ClassNames {
         let mut names = Self::default();
         let mut numbers: HashMap<Box<str>, u32> = HashMap::new();
         for (class_name, is_jdk) in of_jdk.map(|name| (name, true)).chain(of_jars.into_iter().map(|name| (name, false))) {
-            let Some((package, name)) = class_name.rsplit_once('/').filter(|_| is_offered(&class_name)) else { continue };
+            let Some((package, name)) = split(&class_name).filter(|_| is_offered(&class_name)) else { continue };
             let number = numbers.get(package).copied().unwrap_or_else(|| {
                 let number = names.packages.len() as u32;
                 names.packages.push((package.into(), rank(&class_name, is_jdk)));
@@ -64,7 +76,7 @@ impl ClassNames {
         names
     }
 
-    /// The package and name of each that fits `typed` (`match_name`), its first
+    /// The package, or the class it is declared in, and the name of each that fits `typed` (`match_name`), its first
     /// letter as it is. The best come first, those hardly meant, marked by
     /// `true`, last unless they are called just that.
     pub fn fitting(&self, typed: &str) -> Vec<(&str, &str, bool)> {
@@ -82,7 +94,7 @@ impl ClassNames {
             .filter_map(|class| Some((match_name(&class.name, typed)?, class)))
             .collect();
         let package = |class: &ClassName| &self.packages[class.package as usize];
-        let is_unlikely = |class: &ClassName| package(class).1 == UNLIKELY_RANK;
+        let is_unlikely = |class: &ClassName| package(class).1 >= UNLIKELY_RANK;
         found.sort_by_key(|(fit, class)| {
             (is_unlikely(class) && &*class.name != typed, *fit, class.name.len(), &class.name, package(class).1)
         });
@@ -92,12 +104,14 @@ impl ClassNames {
 
 fn rank(class_name: &str, is_jdk: bool) -> u8 {
     let is_in = |packages: &[&str]| packages.iter().any(|package| class_name.contains(package));
-    match is_jdk {
+    let of_package = match is_jdk {
         _ if is_in(UNLIKELY) => UNLIKELY_RANK,
         true if is_in(LIKELY) => 0,
         true => 2,
         false => 1,
-    }
+    };
+    // Every other library has some `Builder`.
+    if class_name.contains('$') { UNLIKELY_RANK + of_package } else { of_package }
 }
 
 fn order(name: &str, other: &str) -> Ordering {

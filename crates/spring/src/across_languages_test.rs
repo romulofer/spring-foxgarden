@@ -154,7 +154,10 @@ fn a_kotlin_types_properties_are_getters_and_setters_to_java() {
         "raw: int[]",
         "getLines(): List<Integer>",
         "getTable(): Object[]",
+        // They extend another type.
+        "getSize2(String): int",
         "add(int, String): void",
+        "extended(Shop): void",
         "load(Continuation<? super Order>): Object",
     ];
     for view in [MemberView::Outside, MemberView::Inherited, MemberView::Inside] {
@@ -250,4 +253,85 @@ fn a_java_method_that_takes_a_function_is_given_a_lambda_in_kotlin() {
     assert_eq!(given, ["each { }", "start { }", "edit () { }", "add told by Order", "both { i, order -> }"]);
     let to_itself = code_model::type_members(JAVA, &tree, source, "Orders", MemberView::Outside);
     assert!(!to_itself.iter().any(|member| member.lambda.is_some()));
+}
+
+#[test]
+fn java_has_a_class_for_what_a_kotlin_file_declares() {
+    let source = "package shop
+const val LIMIT = 3
+val fallback = Order()
+var rate: Int = 1
+@get:JvmName(\"theOwner\") val Order.owner: Customer get() = TODO()
+fun Order.toDto(note: String): OrderDto = TODO()
+@JvmName(\"other\") fun renamed(): Customer = TODO()
+fun <T> first(all: List<T>): T = all[0]
+private fun hidden() = 1
+class Order
+";
+    let listed = |view| listed(KOTLIN, source, "ShopKt", view);
+    assert_eq!(
+        listed(MemberView::Static),
+        [
+            "LIMIT: int", "getFallback(): Order", "getRate(): int", "setRate(int): void", "theOwner(Order): Customer",
+            "toDto(Order, String): OrderDto", "other(): Customer", "first(List<T>): T",
+        ]
+    );
+    let told = |name: &str, arguments: Option<usize>| told(KOTLIN, source, "ShopKt", name, arguments);
+    assert_eq!(told("getFallback", Some(0)).as_deref(), Some("Order"));
+    assert_eq!(told("theOwner", Some(1)).as_deref(), Some("Customer"));
+    assert_eq!(told("toDto", Some(2)).as_deref(), Some("OrderDto"));
+    assert_eq!(told("other", Some(0)).as_deref(), Some("Customer"));
+    assert_eq!(told("renamed", Some(0)), None);
+
+    let step = |given: &str| {
+        let mut step = MemberStep { arguments: Some(1), ..call("first") };
+        let type_ = code_model::written_type(KOTLIN, &parse(KOTLIN, source), source, given, MemberView::Outside);
+        step.given.push(fg_extension::GivenValue { supertypes: Vec::new(), range: 0..0, is_function: false, name: None, type_ });
+        step
+    };
+    let (tree, step) = (parse(KOTLIN, source), step("List<Order>"));
+    assert!(member_depends_on_arguments(KOTLIN, &tree, source, "ShopKt", &step));
+    assert_eq!(member_type(JAVA, KOTLIN, &tree, source, "ShopKt", &step).map(|found| found.type_name).as_deref(), Some("Order"));
+}
+
+#[test]
+fn java_gives_a_member_that_extends_a_type_its_value_first() {
+    let source = "object Mapping {\n    fun Order.toLine(): Line = TODO()\n    @JvmStatic fun Order.toDto(): Dto = TODO()\n}\n";
+    assert_eq!(listed(KOTLIN, source, "Mapping", MemberView::Outside), ["toLine(Order): Line", "toDto(Order): Dto"]);
+    assert_eq!(listed(KOTLIN, source, "Mapping", MemberView::Static), ["toDto(Order): Dto", "INSTANCE: Mapping"]);
+    assert_eq!(told(KOTLIN, source, "Mapping", "toLine", Some(1)).as_deref(), Some("Line"));
+}
+
+#[test]
+fn a_data_class_has_functions_it_does_not_declare() {
+    let source = "data class Dto(val id: Long, private val note: String, var box: Box<Int>)\n";
+    let seen = listed(KOTLIN, source, "Dto", MemberView::Outside);
+    for expected in ["component1(): long", "component3(): Box<Integer>", "copy(long, String, Box<Integer>): Dto"] {
+        assert!(seen.iter().any(|seen| seen == expected), "{expected} in {seen:?}");
+    }
+    assert!(!seen.iter().any(|seen| seen.starts_with("component2")), "{seen:?}");
+    assert_eq!(told(KOTLIN, source, "Dto", "copy", Some(3)).as_deref(), Some("Dto"));
+    assert!(!listed(KOTLIN, "class Dto(val id: Long)\n", "Dto", MemberView::Outside).iter().any(|seen| seen.starts_with("copy")));
+}
+
+#[test]
+fn a_java_class_overrides_what_a_kotlin_one_leaves_open() {
+    let source = "abstract class Base(open val size: Int) : Other() {
+    open fun find(id: Long, vararg names: String): List<String> = emptyList()
+    abstract fun run()
+    override fun stop() {}
+    final override fun close() {}
+    fun fixed() {}
+    private fun hidden() {}
+    abstract var name: String
+}
+interface Shop { fun open(): Boolean }";
+    let tree = parse(KOTLIN, source);
+    let names = |type_name: &str| {
+        let members = type_members(JAVA, KOTLIN, &tree, source, type_name, MemberView::Overridable);
+        members.iter().map(|member| format!("{} {}/{}", member.type_text, member.name, member.params.len())).collect::<Vec<_>>()
+    };
+
+    assert_eq!(names("Base"), ["int getSize/0", "List<String> find/2", "void run/0", "void stop/0", "String getName/0", "void setName/1"]);
+    assert_eq!(names("Shop"), ["boolean open/0"]);
 }

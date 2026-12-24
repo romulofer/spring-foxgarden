@@ -15,6 +15,7 @@ use crate::lambda_names::lambda_told_by;
 use crate::methods::{MethodSignature, simple_name};
 use crate::static_members::implicit_enum_methods;
 use crate::type_names::{KOTLIN_TYPES, declared_name};
+use crate::type_parameters::type_parameters;
 
 /// The name `KOTLIN_TYPES` gives the type the cursor sits in, for callers to
 /// look its members up by.
@@ -254,12 +255,37 @@ fn is_private(modifiers: Node, source: &str) -> bool {
 /// `declaration`'s own modifiers, an annotation as `@JvmStatic`, without its
 /// arguments.
 pub(crate) fn modifiers_of<'a>(declaration: Node, source: &'a str) -> Vec<&'a str> {
+    let written = modifier_texts(declaration, source).into_iter();
+    written.map(|modifier| modifier.split('(').next().unwrap_or(modifier).trim_end()).collect()
+}
+
+/// `declaration`'s own modifiers and annotations, as they are written.
+pub(crate) fn modifier_texts<'a>(declaration: Node, source: &'a str) -> Vec<&'a str> {
     let Some(modifiers) = child_by_kind(declaration, "modifiers") else {
         return Vec::new();
     };
     let mut cursor = modifiers.walk();
-    let written = modifiers.named_children(&mut cursor).map(|modifier| &source[modifier.byte_range()]);
-    written.map(|modifier| modifier.split('(').next().unwrap_or(modifier).trim_end()).collect()
+    modifiers.named_children(&mut cursor).map(|modifier| &source[modifier.byte_range()]).collect()
+}
+
+/// What Kotlin adds to the data class `type_name`: `copy`, and with
+/// `components` one function for each value it is created with.
+pub(crate) fn data_class_functions(tree: &Tree, source: &str, type_name: &str, components: bool) -> Vec<MethodSignature> {
+    let class_node = KOTLIN_TYPES.find(tree, source, type_name).filter(|node| modifiers_of(*node, source).contains(&"data"));
+    let Some((class_node, name)) = class_node.and_then(|node| Some((node, declared_name(node, source)?))) else {
+        return Vec::new();
+    };
+    let own: Vec<String> = type_parameters(class_node, source).into_iter().map(|(name, _)| name).collect();
+    let itself = if own.is_empty() { name } else { format!("{name}<{}>", own.join(", ")) };
+    let parameters = primary_constructor_parameters(class_node);
+    let function = |name: String, return_type: String, params| MethodSignature { name, return_type, params, lambda: None };
+    let component = |(at, parameter): (usize, &Node)| {
+        let property = kotlin_member_property(*parameter, source).filter(|_| !has_private_modifier(*parameter, source))?;
+        Some(function(format!("component{}", at + 1), property.java_type, Vec::new()))
+    };
+    let mut functions: Vec<MethodSignature> = parameters.iter().enumerate().filter(|_| components).filter_map(component).collect();
+    functions.push(function("copy".to_string(), itself, kotlin_parameters(parameters, source)));
+    functions
 }
 
 /// Whether `declaration`'s own `modifiers` child declares `private`.

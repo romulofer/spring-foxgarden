@@ -11,6 +11,8 @@
 
 use fg_extension::{CodeGeneration, TypeMember};
 
+use crate::declared_names::names_for;
+
 /// The block `request` asks for, every line indented with `indent_unit`.
 pub fn generate(request: CodeGeneration<'_>, indent_unit: &str) -> String {
     match request {
@@ -199,16 +201,24 @@ fn default_return_for(java_type: &str) -> Option<&'static str> {
     }
 }
 
+/// `params` with a name for each that has none, as those of a library may: one
+/// made from its type.
+fn with_every_name(params: &[(String, String)]) -> Vec<(String, String)> {
+    let mut named: Vec<(String, String)> = Vec::new();
+    for (at, (type_, name)) in params.iter().enumerate() {
+        let is_taken = |name: &String| params.iter().chain(&named).any(|(_, taken)| taken == name);
+        let made = || names_for(type_).unwrap_or_default().into_iter().find(|name| !is_taken(name));
+        let name = if name.is_empty() { made().unwrap_or_else(|| format!("arg{at}")) } else { name.clone() };
+        named.push((type_.clone(), name));
+    }
+    named
+}
+
 /// `@Override` plus a stub body returning `default_return_for`'s value (or
 /// no `return` at all, for `void`) — one inherited method turned into a
 /// compilable override.
 fn override_stub_for(method: &TypeMember, indent_unit: &str) -> String {
-    let params = method
-        .params
-        .iter()
-        .map(|(ty, name)| format!("{ty} {name}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let params = with_every_name(&method.params).iter().map(|(ty, name)| format!("{ty} {name}")).collect::<Vec<_>>().join(", ");
     let body = match default_return_for(&method.type_text) {
         Some(value) => format!("{indent_unit}{indent_unit}return {value};\n"),
         None => String::new(),

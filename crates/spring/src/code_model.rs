@@ -17,6 +17,7 @@ use fg_extension::{split_name,
 };
 use tree_sitter::{Node, Tree};
 
+use crate::branches::{returned_values, values_of_branches};
 use crate::call_types::boxed;
 use crate::function_types::{named_values_of_function, receiver_of_function};
 use crate::jvm_library::shown;
@@ -28,7 +29,7 @@ use crate::identifier_type::{
     LambdaCall, this_kotlin, this_labelled, this_of_lambda, type_body_kotlin,
 };
 use crate::kotlin_members::{
-    all_kotlin_functions_in_type, kotlin_component_type, kotlin_function_signature, kotlin_enclosing_class, kotlin_functions_in_type, kotlin_member_value, kotlin_nested_types,
+    all_kotlin_functions_in_type, data_class_functions, kotlin_component_type, kotlin_function_signature, kotlin_enclosing_class, kotlin_functions_in_type, kotlin_member_value, kotlin_nested_types,
     kotlin_properties_in_type, kotlin_static_members, kotlin_superclass_name,
 };
 use crate::methods::{
@@ -45,7 +46,7 @@ use crate::library_types::{
     CONSTRUCTOR,
     UNKNOWN,
     call, holds_others, names_in_library, is_holder, is_its_receiver, is_made_of_what_is_returned, is_what_is_returned, member_of_holder,
-    name_and_arguments, without_wildcard,
+    name_and_arguments, steps_to_element, without_wildcard,
 };
 use crate::lombok_members::{delegates, extended_builder, field_name_constants, generated_type, returns_its_builder};
 use crate::receiver_chain::{Link, before_type_arguments, chain_before, is_after_new};
@@ -173,6 +174,7 @@ pub fn type_members(language_id: &str, tree: &Tree, source: &str, type_name: &st
     }
     let is_inside = view == MemberView::StaticInside;
     let view = if is_by_name(view) { MemberView::Static } else { view };
+    let with_those_of_data = |functions: Vec<MethodSignature>| [functions, data_class_functions(tree, source, type_name, false)].concat();
     let (fields, methods) = match (language_id, view) {
         (JAVA, MemberView::Inside) => (
             fields_in_type(tree, source, type_name, true, true),
@@ -191,12 +193,12 @@ pub fn type_members(language_id: &str, tree: &Tree, source: &str, type_name: &st
         (JAVA, MemberView::Overridable) => (Vec::new(), methods_in_type(tree, source, type_name)),
         (KOTLIN, MemberView::Inside) => (
             kotlin_properties_in_type(tree, source, type_name, true),
-            all_kotlin_functions_in_type(tree, source, type_name),
+            with_those_of_data(all_kotlin_functions_in_type(tree, source, type_name)),
         ),
         // Kotlin's `private` is all either of them cannot see.
         (KOTLIN, MemberView::Outside | MemberView::Inherited) => (
             kotlin_properties_in_type(tree, source, type_name, false),
-            kotlin_functions_in_type(tree, source, type_name),
+            with_those_of_data(kotlin_functions_in_type(tree, source, type_name)),
         ),
         _ => return Vec::new(),
     };
@@ -262,6 +264,9 @@ pub fn receiver_type(language_id: &str, tree: &Tree, source: &str, byte: usize, 
 /// How many variables set to another, and lambdas after another, are followed:
 /// `val a = b` and `val b = a` are possible in code still typed.
 pub(crate) const MAX_VALUES: usize = 16;
+
+/// How many branches are looked at for the type they have in common.
+const MAX_BRANCHES: usize = 16;
 
 /// How long the type arguments of a type may be written.
 const MAX_ARGUMENTS: usize = 1000;
@@ -434,6 +439,11 @@ fn given(mut value: ReceiverType, type_name: &str, arguments: &TypeArguments) ->
         value.type_name = with_arguments(&value.type_name, arguments);
     }
     value.library_names.iter_mut().for_each(|name| *name = with_arguments(name, arguments));
+    for step in &mut value.steps {
+        if let StepKind::Common { others } = &mut step.kind {
+            *others = std::mem::take(others).into_iter().map(|other| given(other, type_name, arguments)).collect();
+        }
+    }
     value.otherwise = value.otherwise.map(|otherwise| Box::new(given(*otherwise, type_name, arguments)));
     value
 }
@@ -1040,24 +1050,54 @@ impl<'a> Model<'a> {
     /// The members that give what `collect(Collectors.toList())` and its like
     /// do, by their Kotlin names. `None` for a collector that is not known.
     fn collected(&self, link: &Link, values_left: usize) -> Option<Vec<MemberStep>> {
-        let collector = self.last_argument(link).filter(|argument| argument.kind() == "method_invocation")?;
-        let list = collector.child_by_field_name("arguments")?;
+        let collector = self.last_argument(link)?;
+        let name = self.tree.root_node().descendant_for_byte_range(link.start, link.start + link.name.len())?;
+        let stream = name.parent().and_then(|call| self.value_type(call.child_by_field_name("object")?, values_left));
+        self.collected_by(collector, stream, values_left)
+    }
+
+    /// `collected`, for what `collector` makes of the values of `stream`.
+    fn collected_by(&self, collector: Node<'a>, stream: Option<ReceiverType>, values_left: usize) -> Option<Vec<MemberStep>> {
+        let values_left = values_left.checked_sub(1)?;
+        let list = Some(collector).filter(|collector| collector.kind() == "method_invocation")?.child_by_field_name("arguments")?;
         let mut cursor = list.walk();
         let arguments: Vec<Node> = list.named_children(&mut cursor).filter(|argument| !argument.is_extra()).collect();
-        let made = |name: &str, function: Node| MemberStep {
-            arguments: Some(1),
-            returns: self.returned_by(function, values_left).map(Box::new),
-            ..call(name)
+        let giving = |name: &str, returns: Option<ReceiverType>| MemberStep { arguments: Some(1), returns: returns.map(Box::new), ..call(name) };
+        let made = |name: &str, function: Node| giving(name, self.returned_by(function, values_left));
+        // `fold` gives what its function returns, whatever it is called on.
+        let a = |type_name: &str| Some(vec![giving("fold", Some(self.receiver(type_name.to_string(), MemberView::Outside)))]);
+        // What `collector` makes of the values once `first` has changed them.
+        let after = |first: Vec<MemberStep>, collector: Node<'a>| {
+            let mut stream = stream.clone();
+            stream.iter_mut().for_each(|stream| stream.follow_with(&first));
+            let then = self.collected_by(collector, stream, values_left)?;
+            Some([first, then].concat())
         };
         Some(match (&self.source[collector.child_by_field_name("name")?.byte_range()], &arguments[..]) {
-            ("toList" | "toUnmodifiableList", _) => vec![call("toList")],
+            ("toList" | "toUnmodifiableList" | "toCollection", _) => vec![call("toList")],
             ("toSet" | "toUnmodifiableSet", _) => vec![call("toSet")],
-            ("groupingBy" | "partitioningBy", [key]) => vec![made("groupBy", *key)],
-            ("toMap" | "toUnmodifiableMap", [key, value, ..]) if is_function(*value, self.source) => {
+            ("groupingBy" | "groupingByConcurrent" | "partitioningBy", [key]) => vec![made("groupBy", *key)],
+            ("groupingBy" | "groupingByConcurrent" | "partitioningBy", [key, .., each]) => {
+                let mut value = stream.clone()?;
+                value.follow_with(&self.collected_by(*each, stream, values_left)?);
+                vec![made("groupBy", *key), giving("mapValues", Some(value))]
+            }
+            ("mapping", [function, each]) => return after(vec![made("map", *function)], *each),
+            ("flatMapping", [function, each]) => return after(vec![made("flatMap", *function)], *each),
+            ("filtering", [_, each]) => return after(Vec::new(), *each),
+            // Such as `Collections::unmodifiableList`.
+            ("collectingAndThen", [each, function]) if function.kind() == "method_reference" => return after(Vec::new(), *each),
+            ("counting" | "summingLong", _) => return a("Long"),
+            ("summingInt", _) => return a("Integer"),
+            ("summingDouble" | "averagingInt" | "averagingLong" | "averagingDouble", _) => return a("Double"),
+            ("joining", _) => return a("String"),
+            ("minBy" | "maxBy", _) | ("reducing", [_]) => vec![call("max")],
+            ("reducing", [first, _]) => vec![giving("fold", Some(self.value_type(*first, values_left)?))],
+            ("toMap" | "toUnmodifiableMap" | "toConcurrentMap", [key, value, ..]) if is_function(*value, self.source) => {
                 vec![made("associateBy", *key), made("mapValues", *value)]
             }
             // `Function.identity()`
-            ("toMap" | "toUnmodifiableMap", [key, ..]) => vec![made("associateBy", *key)],
+            ("toMap" | "toUnmodifiableMap" | "toConcurrentMap", [key, ..]) => vec![made("associateBy", *key)],
             _ => return None,
         })
     }
@@ -1091,18 +1131,10 @@ impl<'a> Model<'a> {
     /// The type `function`, a lambda or a reference (`Order::getCustomer`),
     /// returns.
     fn returned_by(&self, function: Node, values_left: usize) -> Option<ReceiverType> {
-        let value = match function.kind() {
-            "lambda_expression" => {
-                let body = function.child_by_field_name("body")?;
-                match body.kind() {
-                    "block" => last_child(last_child(body).filter(|last| last.kind() == "return_statement")?)?,
-                    _ => body,
-                }
-            }
-            "lambda_literal" => last_child(function).filter(|last| last.kind() != "lambda_parameters")?,
-            _ => return self.returned_by_reference(function, values_left),
-        };
-        let returned = self.value_type(value, values_left)?;
+        if !matches!(function.kind(), "lambda_expression" | "lambda_literal") {
+            return self.returned_by_reference(function, values_left);
+        }
+        let returned = self.type_of_all(&returned_values(function, self.source), values_left)?;
         // `Integer` for `x -> 1`: it is told as a type argument.
         match boxed(&returned.type_name) {
             class if class == returned.type_name || self.language_id == KOTLIN => Some(returned),
@@ -1158,19 +1190,17 @@ impl<'a> Model<'a> {
         match value.kind() {
             "in_expression" | "is_expression" => Some(self.receiver("Boolean".to_string(), MemberView::Outside)),
             "parenthesized_expression" => self.value_type(value.named_child(0)?, values_left),
+            // One of the values, which is what the parameter takes.
+            "spread_expression" => {
+                let mut values = self.value_type(value.named_child(0)?, values_left)?;
+                values.follow_with(&steps_to_element());
+                Some(values)
+            }
             "cast_expression" => Some(self.receiver(written(value.child_by_field_name("type")?), MemberView::Outside)),
             "as_expression" => Some(self.receiver(written(value.child_by_field_name("right")?), MemberView::Outside)),
             "binary_expression" | "unary_expression" | "range_expression" | "infix_expression" => self.operation_type(value, values_left),
-            // One of two values: known when they are the same.
-            "ternary_expression" => {
-                self.type_of_both(value.child_by_field_name("consequence")?, value.child_by_field_name("alternative")?, values_left)
-            }
-            "if_expression" => {
-                let condition = value.child_by_field_name("condition")?;
-                let mut cursor = value.walk();
-                let branches: Vec<Node> = value.named_children(&mut cursor).filter(|part| *part != condition && !part.is_extra()).collect();
-                let [then, otherwise] = branches[..] else { return None };
-                self.type_of_both(result_of(then)?, result_of(otherwise)?, values_left)
+            "ternary_expression" | "if_expression" | "when_expression" | "try_expression" | "switch_expression" => {
+                self.type_of_all(&values_of_branches(value, self.source)?, values_left)
             }
             // `new Box<Foo>()`, but not `new Box<>()`.
             "object_creation_expression"
@@ -1195,24 +1225,26 @@ impl<'a> Model<'a> {
         name_and_arguments(&self.source[type_.byte_range()]).is_some_and(|(_, arguments)| arguments != [""])
     }
 
-    /// The type of two values when it is the same, `null` being of any.
-    fn type_of_both(&self, one: Node, other: Node, values_left: usize) -> Option<ReceiverType> {
-        let is_null = |node: Node| &self.source[node.byte_range()] == "null";
-        match (is_null(one), is_null(other)) {
-            (true, _) => self.value_type(other, values_left),
-            (_, true) => self.value_type(one, values_left),
-            _ => {
-                let (mut one, mut other) = (self.value_type(one, values_left)?, self.value_type(other, values_left)?);
-                if one != other {
-                    // Two of a type that are given other values may have other
-                    // type arguments.
-                    for type_ in [&mut one, &mut other] {
-                        type_.steps.pop_if(|step| step.kind == StepKind::Creation);
-                    }
-                }
-                (one == other).then_some(one)
+    /// The type that each of `values` is of: one that they all extend where they
+    /// differ. Those of a type that is not known are left out.
+    fn type_of_all(&self, values: &[Node], values_left: usize) -> Option<ReceiverType> {
+        let mut types: Vec<ReceiverType> = Vec::new();
+        for type_ in values.iter().take(MAX_BRANCHES).filter_map(|value| self.value_type(*value, values_left)) {
+            // Two of a type that are given other values may have other type
+            // arguments.
+            let same = types.iter_mut().find(|known| without_creation(known) == without_creation(&type_));
+            match same {
+                Some(known) if *known != type_ => *known = without_creation(known),
+                Some(_) => {}
+                None => types.push(type_),
             }
         }
+        let others = types.split_off(types.len().min(1));
+        let mut first = types.pop()?;
+        if !others.is_empty() {
+            first.follow_with(&[MemberStep { arguments: None, kind: StepKind::Common { others }, ..call("") }]);
+        }
+        Some(first)
     }
 
     /// The type of `a + b`, `!a`, `a to b` and the like. In Kotlin most are
@@ -1236,7 +1268,10 @@ impl<'a> Model<'a> {
             _ => return None,
         };
         match operator {
-            "?:" => return self.value_type(left, values_left),
+            "?:" => {
+                let is_given = right.kind() != "return_expression" && right.kind() != "throw_expression";
+                return self.type_of_all(&[left, right][..1 + usize::from(is_given)], values_left);
+            }
             "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">=" | "&&" | "||" => {
                 return known(if is_kotlin { "Boolean" } else { "boolean" });
             }
@@ -1544,6 +1579,9 @@ fn rename_steps(found: &mut ReceiverType, aliases: &[(String, String)]) {
         if let Some(returns) = &mut step.returns {
             rename_steps(returns, aliases);
         }
+        if let StepKind::Common { others } = &mut step.kind {
+            others.iter_mut().for_each(|other| rename_steps(other, aliases));
+        }
     }
     if let Some(otherwise) = &mut found.otherwise {
         rename_steps(otherwise, aliases);
@@ -1597,9 +1635,11 @@ fn type_arguments_at(source: &str, start: usize) -> Option<&str> {
     (!rest[..end].trim().is_empty()).then(|| &source[start..start + end + 2])
 }
 
-/// The value of a branch of Kotlin's `if`, a block's last.
-fn result_of(branch: Node) -> Option<Node> {
-    if branch.kind() == "block" { last_child(branch) } else { Some(branch) }
+/// `type_` without what its type arguments are told by.
+fn without_creation(type_: &ReceiverType) -> ReceiverType {
+    let mut type_ = type_.clone();
+    type_.steps.pop_if(|step| step.kind == StepKind::Creation);
+    type_
 }
 
 /// The type Java's `value` has by its form alone.

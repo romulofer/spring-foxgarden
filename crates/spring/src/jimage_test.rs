@@ -22,7 +22,11 @@ fn every_class_is_found_by_its_name_in_whatever_module_has_it() {
     for other in ["java/util/Type1", "java/util/Type1$In", "java/none/Type0$In", "Type0$In", ""] {
         assert_eq!(image.class(other), None, "{other}");
     }
-    assert_eq!(image.names(), Vec::<String>::new(), "none can be imported");
+    let mut found = image.names();
+    found.sort_unstable();
+    let mut expected = names.clone();
+    expected.sort_unstable();
+    assert_eq!(found, expected);
 }
 
 #[test]

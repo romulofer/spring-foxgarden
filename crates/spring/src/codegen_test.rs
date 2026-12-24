@@ -190,6 +190,16 @@ fn override_stub_for_a_method_with_params_and_a_return_type() {
 }
 
 #[test]
+fn a_parameter_without_a_name_gets_one_from_its_type() {
+    let taken = vec![("java.util.List<Order>", ""), ("Order", "order"), ("Order", ""), ("int", ""), ("String...", "")];
+    let stub = override_stub_for(&method("take", "void", taken), "    ");
+    assert!(
+        stub.contains("take(java.util.List<Order> orders, Order order, Order arg2, int arg3, String... strings)"),
+        "{stub}"
+    );
+}
+
+#[test]
 fn overrides_are_separated_by_a_blank_line() {
     let methods = [method("run", "void", vec![]), method("stop", "void", vec![])];
     let generated = generate(CodeGeneration::Overrides { methods: &methods }, "  ");

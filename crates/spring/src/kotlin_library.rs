@@ -169,8 +169,10 @@ impl KotlinLibrary {
                 let file = parse_kotlin(&content).filter(|file| PACKAGES.contains(&file.package.as_str()));
                 file.map(|file| self.everywhere.add(&file));
             } else {
-                let classes = builtins(&content).unwrap_or_default();
+                let (classes, callables) = builtins(&content).unwrap_or_default();
                 self.classes.extend(classes.into_iter().map(|class| (class.name.clone(), class)));
+                let package: Arc<str> = name.rsplit_once('/').map_or("", |(folder, _)| folder).replace('/', ".").into();
+                callables.into_iter().for_each(|callable| self.everywhere.add_callable(callable, &package, false));
             }
         }
         Some(())
@@ -189,19 +191,23 @@ impl Declarations {
             if deprecation == Some(false) {
                 continue;
             }
-            let receiver = callable.receiver.as_deref().map(|receiver| {
-                let receiver = receiver.trim_end_matches('?').split('<').next().unwrap_or_default();
-                let is_any = callable.parameters.iter().any(|(name, _)| name == receiver);
-                if is_any { String::new() } else { receiver.to_string() }
-            });
-            let declarations = match receiver {
-                Some(receiver) => self.extensions.entry(receiver).or_default(),
-                None if callable.is_function => self.functions.entry(callable.name.clone()).or_default(),
-                None => continue,
-            };
-            declarations.push(Declaration { callable, package: in_package.clone(), is_deprecated: deprecation.is_some() });
+            self.add_callable(callable, &in_package, deprecation.is_some());
         }
         Some(())
+    }
+
+    fn add_callable(&mut self, callable: Callable, package: &Arc<str>, is_deprecated: bool) {
+        let receiver = callable.receiver.as_deref().map(|receiver| {
+            let receiver = receiver.trim_end_matches('?').split('<').next().unwrap_or_default();
+            let is_any = callable.parameters.iter().any(|(name, _)| name == receiver);
+            if is_any { String::new() } else { receiver.to_string() }
+        });
+        let declarations = match receiver {
+            Some(receiver) => self.extensions.entry(receiver).or_default(),
+            None if callable.is_function => self.functions.entry(callable.name.clone()).or_default(),
+            None => return,
+        };
+        declarations.push(Declaration { callable, package: package.clone(), is_deprecated });
     }
 
     fn shrink_to_fit(&mut self) {

@@ -14,6 +14,22 @@
 //! - The names of modifiers name other things as well: `open("Items")`,
 //!   `open = true`, `let { external -> }`, `1 < out.size`; and so does
 //!   `dynamic`.
+//! - An annotated `set` may follow a getter that is an expression:
+//!   `get() = a`, then `@Inject set(b) { }`. The annotation is passed over.
+//! - A collection may be empty: `@Uses(names = [])`. It is read as a name.
+//! - A string may say how many `$` its values take: `$$"cost: $1, $$total"`. One
+//!   `$` before a name is taken for a value there as well.
+//! - A function type in parentheses may be annotated: `@Composable (() -> Unit)`.
+//!   The annotation is passed over.
+//! - A function may say what has to be around it, `context(log: Logger) fun a()`,
+//!   which is passed over.
+//! - A lambda may start with a value in parentheses: `every { (task).inputs }`.
+//!   It is read as a name.
+//! - A branch of `when` may ask for more, `is Order if order.isPaid ->`. The `if`
+//!   is read as a `,`.
+//! - A statement may start after a comment on its line, `/* one */ val a = 1`.
+//! - The constructor of a class may stand on the next line without its keyword.
+//! - What an annotation is given may have a `)` in a string.
 //!
 //! What ends a member or a statement is told by the scanner the grammar brings
 //! along, and what is a keyword by another function, both of which its table
@@ -35,10 +51,13 @@ const ABI_VERSION: u32 = 14;
 /// The scanner's tokens, by their places in the grammar's `externals`.
 const SEMI: usize = 0;
 const CLASS_MEMBER_SEMI: usize = 1;
+const BLOCK_COMMENT: usize = 2;
+const Q_DOT: usize = 5;
 const MULTILINE_STRING_CONTENT: usize = 6;
 const CONSTRUCTOR: usize = 7;
 const GET: usize = 8;
 const SET: usize = 9;
+const DOLLAR: usize = 10;
 
 /// The keywords that a declaration follows, and otherwise are names like others.
 const MODIFIERS: &[&str] = &[
@@ -49,6 +68,9 @@ const MODIFIERS: &[&str] = &[
 
 /// The same before a type, which may start with a `(`.
 const TYPE_MODIFIERS: &[&str] = &["out", "suspend"];
+
+/// The words that go on with what the line before them says.
+const GOES_ON: &[&str] = &["as", "by", "catch", "constructor", "else", "finally", "get", "in", "is", "set", "where"];
 
 /// How many blanks are gone through to what comes after a word: the lines
 /// between a modifier and what it is of are few.
@@ -124,6 +146,20 @@ impl Recorder {
             read: VecDeque::new(),
         }
     }
+
+    /// Whether what was read is a line break and then a `/* .. */` on one line. Its
+    /// end is not marked: a statement before it may have to end first.
+    fn has_comment_on_own_line(&self) -> bool {
+        let mut read = self.read.iter().copied();
+        let mut is_after_break = false;
+        while let Some(c) = read.next() {
+            is_after_break |= c == '\n';
+            if !c.is_whitespace() {
+                return is_after_break && c == '/' && read.next() == Some('*') && !read.any(|c| c == '\n');
+            }
+        }
+        false
+    }
 }
 
 unsafe extern "C" fn advance_recorded(lexer: *mut Lexer, skips: bool) {
@@ -139,8 +175,10 @@ unsafe extern "C" fn advance_recorded(lexer: *mut Lexer, skips: bool) {
 unsafe extern "C" fn mark_end_recorded(lexer: *mut Lexer) {
     // SAFETY: as in `advance_recorded`.
     unsafe {
-        let own = (*lexer.cast::<Recorder>()).own;
-        ((*own).mark_end)(own);
+        let recorder = &*lexer.cast::<Recorder>();
+        if !recorder.has_comment_on_own_line() {
+            ((*recorder.own).mark_end)(recorder.own);
+        }
     }
 }
 
@@ -163,6 +201,12 @@ struct Patched {
     scan: Scan,
     /// What to do with each symbol that is a keyword.
     words: Vec<Word>,
+    /// The symbols of `[`, `{`, `if`, `,` and `/* .. */`.
+    bracket: u16,
+    brace: u16,
+    if_: u16,
+    comma: u16,
+    comment: u16,
 }
 
 impl Patched {
@@ -212,9 +256,11 @@ fn patched() -> Option<&'static Patched> {
                 symbol if TYPE_MODIFIERS.contains(&symbol) => Word::TypeModifier,
                 _ => Word::Keyword,
             });
+            let comment = grammar.id_for_node_kind("block_comment", true);
+            let [bracket, brace, if_, comma] = ["[", "{", "if", ","].map(|kind| grammar.id_for_node_kind(kind, false));
             let (lex, own_lex_keyword) = (table.lex, table.lex_keyword);
             let table = Table { scan: Some(scan_what_ends), lex: lex_with_what_follows, lex_keyword, ..table };
-            Some(Patched { table, lex, lex_keyword: own_lex_keyword, scan, words: words.collect() })
+            Some(Patched { table, lex, lex_keyword: own_lex_keyword, scan, words: words.collect(), bracket, brace, if_, comma, comment })
         })
         .as_ref()
 }
@@ -272,21 +318,68 @@ impl Ahead {
         word
     }
 
-    /// Goes on after the `)` of the `(` that comes next.
-    fn skip_parentheses(&mut self) {
-        let mut depth = 0;
+    /// Goes on after the `)` of the `(` that comes next, and gives what is
+    /// between them but in no other parentheses or string.
+    fn skip_parentheses(&mut self) -> String {
+        let (mut depth, mut is_string, mut own) = (0, false, String::new());
         loop {
             match self.next() {
-                '\0' => return,
-                '(' => depth += 1,
-                ')' => depth -= 1,
+                '\0' => return own,
+                '"' => is_string = !is_string,
+                '\\' if is_string => self.go_on(),
+                '(' if !is_string => depth += 1,
+                ')' if !is_string => depth -= 1,
+                next if !is_string && depth == 1 => own.push(next),
                 _ => {}
             }
             self.go_on();
             if depth <= 0 {
-                return;
+                return own;
             }
         }
+    }
+
+    /// Whether `@Name (() -> Unit)` comes next, the annotation of a type and no
+    /// call of its constructor. With a `?` after it the grammar takes it.
+    fn is_annotated_function_type(&mut self) -> bool {
+        while !self.next().is_whitespace() && !matches!(self.next(), '(' | '\0') {
+            self.go_on();
+        }
+        if !self.next().is_whitespace() {
+            return false;
+        }
+        self.skip_blanks();
+        if self.next() != '(' || !self.skip_parentheses().contains("->") {
+            return false;
+        }
+        self.skip_blanks();
+        !matches!(self.next(), '?' | '-')
+    }
+
+    /// Whether `context(log: Logger)` comes next, and what has it. What a call of
+    /// a function with that name is given has no `:`, and after the parameters of
+    /// one there is something else.
+    fn is_context(&mut self) -> bool {
+        if self.word() != "context" || self.next() != '(' || !self.skip_parentheses().replace("::", "").contains(':') {
+            return false;
+        }
+        let (word, has_modifiers) = self.declared();
+        has_modifiers || matches!(word.as_str(), "fun" | "val" | "var" | "class" | "interface" | "object")
+    }
+
+    /// Whether `(name)` comes next, and is no parameter of a lambda.
+    fn is_value_in_parentheses(&mut self) -> bool {
+        self.skip_blanks();
+        if self.next() != '(' {
+            return false;
+        }
+        self.go_on();
+        if self.word().is_empty() || self.next() != ')' {
+            return false;
+        }
+        self.go_on();
+        self.skip_blanks();
+        !matches!(self.next(), '-' | ',' | '\0')
     }
 
     /// The first word after any modifiers and annotations, and whether there
@@ -331,11 +424,105 @@ impl Ahead {
     }
 }
 
+/// What comes next that the grammar has no place for.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum LeftOut {
+    #[default]
+    Nothing,
+    /// A `;` or `,`.
+    Separator,
+    Annotations,
+    /// `@Composable`, without values.
+    TypeAnnotation,
+    /// `context(log: Logger)`.
+    Context,
+}
+
 thread_local! {
-    /// Whether the `;` or `,` that comes next is one the grammar has no place
-    /// for. The scanner looks at each place before the function that reads the
-    /// tokens does.
-    static LEAVES_OUT_NEXT: Cell<bool> = const { Cell::new(false) };
+    /// The scanner looks at each place before the function that reads the tokens
+    /// does.
+    static LEFT_OUT_NEXT: Cell<LeftOut> = const { Cell::new(LeftOut::Nothing) };
+    /// Whether an expression may start with the next token: it goes on with none,
+    /// and is no string.
+    static MAY_START: Cell<bool> = const { Cell::new(false) };
+    /// Whether the next token is `(name)`, to be read as one name.
+    static NEXT_IS_IN_PARENTHESES: Cell<bool> = const { Cell::new(false) };
+    /// Whether the next token is a `/* .. */`.
+    static NEXT_IS_COMMENT: Cell<bool> = const { Cell::new(false) };
+    /// Whether the next token comes after a type or an expression that has not
+    /// ended: an `if` there is the guard of a branch.
+    static IS_AFTER_VALUE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Passes over what comes next, which is then like a blank.
+///
+/// # Safety
+/// `lexer` is the parser's own.
+unsafe fn leave_out(lexer: *mut Lexer, what: LeftOut) {
+    let next = || character(unsafe { (*lexer).lookahead });
+    let skip = || unsafe { ((*lexer).advance)(lexer, true) };
+    match what {
+        LeftOut::Nothing => {}
+        LeftOut::Separator => {
+            while matches!(next(), ' ' | '\t' | ';' | ',') {
+                skip();
+            }
+        }
+        LeftOut::TypeAnnotation => {
+            while next().is_whitespace() {
+                skip();
+            }
+            while next() != '\0' && !next().is_whitespace() {
+                skip();
+            }
+        }
+        LeftOut::Context => {
+            while next() != '(' && next() != '\0' {
+                skip();
+            }
+            let mut depth = 0;
+            loop {
+                depth += i32::from(next() == '(') - i32::from(next() == ')');
+                if next() == '\0' || depth == 0 {
+                    break;
+                }
+                skip();
+            }
+            skip();
+        }
+        LeftOut::Annotations => loop {
+            while next().is_whitespace() {
+                skip();
+            }
+            if next() != '@' {
+                return;
+            }
+            let mut depth = 0;
+            while next() != '\0' && (depth > 0 || !next().is_whitespace()) {
+                depth += i32::from(next() == '(') - i32::from(next() == ')');
+                skip();
+            }
+        },
+    }
+}
+
+/// Reads one token up to the character that ends it, told with the one before.
+///
+/// # Safety
+/// `lexer` is the parser's own.
+unsafe fn read_until(lexer: *mut Lexer, is_end: fn(char, char) -> bool) {
+    let next = || character(unsafe { (*lexer).lookahead });
+    let go_on = |skips: bool| unsafe { ((*lexer).advance)(lexer, skips) };
+    while next().is_whitespace() {
+        go_on(true);
+    }
+    let mut last = '\0';
+    while next() != '\0' && !is_end(last, next()) {
+        last = next();
+        go_on(false);
+    }
+    go_on(false);
+    unsafe { ((*lexer).mark_end)(lexer) };
 }
 
 /// Whether a word is a keyword depends on what comes after it, so that has to
@@ -343,19 +530,48 @@ thread_local! {
 /// the edit is in what was read for it.
 unsafe extern "C" fn lex_with_what_follows(lexer: *mut Lexer, state: u16) -> bool {
     let Some(patched) = patched() else { return false };
-    if LEAVES_OUT_NEXT.take() {
-        // SAFETY: the parser's own lexer. What is skipped is like a blank.
-        unsafe {
-            while matches!(character((*lexer).lookahead), ' ' | '\t' | ';' | ',') {
-                ((*lexer).advance)(lexer, true);
-            }
+    // SAFETY: the parser's own lexer.
+    unsafe { leave_out(lexer, LEFT_OUT_NEXT.take()) };
+    // SAFETY: as above.
+    unsafe {
+        if NEXT_IS_COMMENT.take() {
+            read_until(lexer, |last, next| last == '*' && next == '/');
+            (*lexer).result_symbol = patched.comment;
+            return true;
+        }
+        if NEXT_IS_IN_PARENTHESES.take() {
+            read_until(lexer, |_, next| next == ')');
+            (*lexer).result_symbol = patched.table.keyword_capture_token;
+            return true;
         }
     }
     // SAFETY: the parser's own arguments, handed on as they are.
-    let is_token = unsafe { (patched.lex)(lexer, state) };
+    let mut is_token = unsafe { (patched.lex)(lexer, state) };
+    // SAFETY: as above. No token was found, so nothing but blanks is read.
+    let next = || character(unsafe { (*lexer).lookahead });
+    if !is_token && MAY_START.get() && next() == '$' {
+        while next() == '$' {
+            unsafe { ((*lexer).advance)(lexer, false) };
+        }
+        is_token = next() == '"' && unsafe { (patched.lex)(lexer, state) };
+    }
     let token = unsafe { (*lexer).result_symbol };
     let word = patched.word(token);
-    if is_token && token == patched.table.keyword_capture_token {
+    if is_token && token == patched.bracket && MAY_START.get() {
+        let mut ahead = Ahead::after_token(lexer);
+        ahead.skip_blanks();
+        if ahead.next() == ']' {
+            ahead.go_on();
+            // SAFETY: as above.
+            unsafe {
+                ((*lexer).mark_end)(lexer);
+                (*lexer).result_symbol = patched.table.keyword_capture_token;
+            }
+        }
+    } else if is_token && token == patched.brace {
+        let mut ahead = Ahead::after_token(lexer);
+        NEXT_IS_IN_PARENTHESES.set(ahead.is_value_in_parentheses());
+    } else if is_token && token == patched.table.keyword_capture_token {
         Ahead::after_token(lexer).follows(Word::Modifier);
     } else if is_token && !Ahead::after_token(lexer).follows(word) {
         // Where a label may stand, the keywords are told here.
@@ -369,6 +585,10 @@ unsafe extern "C" fn lex_keyword(lexer: *mut Lexer, state: u16) -> bool {
     let Some(patched) = patched() else { return false };
     // SAFETY: as above.
     let is_keyword = unsafe { (patched.lex_keyword)(lexer, state) };
+    if is_keyword && IS_AFTER_VALUE.get() && unsafe { (*lexer).result_symbol } == patched.if_ {
+        unsafe { (*lexer).result_symbol = patched.comma };
+        return true;
+    }
     is_keyword && Ahead::after_token(lexer).follows(patched.word(unsafe { (*lexer).result_symbol }))
 }
 
@@ -385,19 +605,47 @@ unsafe extern "C" fn lex_keyword(lexer: *mut Lexer, state: u16) -> bool {
 /// belongs to what is said to end.
 unsafe extern "C" fn scan_what_ends(payload: *mut c_void, lexer: *mut Lexer, valid: *const bool) -> bool {
     let Some(patched) = patched() else { return false };
-    LEAVES_OUT_NEXT.set(false);
+    LEFT_OUT_NEXT.set(LeftOut::Nothing);
     // SAFETY: the parser's own arguments, handed on as they are; `valid` has
     // a value for each of the scanner's tokens.
     let is_valid = |token: usize| unsafe { *valid.add(token) };
     let (is_statement, is_member) = (is_valid(SEMI), is_valid(CLASS_MEMBER_SEMI));
+    // In a string the `$` is a token, and after an expression `?.`.
+    let is_string = is_valid(DOLLAR) || is_valid(MULTILINE_STRING_CONTENT);
+    MAY_START.set(!is_string && !is_valid(Q_DOT));
+    // `get` names something wherever an expression may start.
+    IS_AFTER_VALUE.set(!is_string && !is_statement && !is_member && (is_valid(Q_DOT) || !is_valid(GET)));
     // SAFETY: as above.
     if !is_valid(MULTILINE_STRING_CONTENT) && character(unsafe { (*lexer).lookahead }) == ',' {
         // No token of the scanner starts with one.
         let mut ahead = Ahead::after_token(lexer);
         ahead.go_on();
         ahead.skip_blanks();
-        LEAVES_OUT_NEXT.set(ahead.next() == '>');
+        LEFT_OUT_NEXT.set(if ahead.next() == '>' { LeftOut::Separator } else { LeftOut::Nothing });
         return false;
+    }
+    if !is_statement && !is_member && MAY_START.get() {
+        // The grammar's scanner would skip these as well, and none of its tokens
+        // starts like what is looked for here.
+        while character(unsafe { (*lexer).lookahead }).is_whitespace() {
+            unsafe { ((*lexer).advance)(lexer, true) };
+        }
+        let mut ahead = Ahead { left: MAX_AHEAD, ..Ahead::after_token(lexer) };
+        match ahead.next() {
+            '@' => {
+                if ahead.is_annotated_function_type() {
+                    LEFT_OUT_NEXT.set(LeftOut::TypeAnnotation);
+                }
+                return false;
+            }
+            'c' => {
+                if ahead.is_context() {
+                    LEFT_OUT_NEXT.set(LeftOut::Context);
+                }
+                return false;
+            }
+            _ => {}
+        }
     }
     if is_statement == is_member {
         return unsafe { (patched.scan)(payload, lexer, valid) };
@@ -421,7 +669,30 @@ unsafe extern "C" fn scan_what_ends(payload: *mut c_void, lexer: *mut Lexer, val
     let is_told = unsafe { (patched.scan)(payload, (&raw mut recorder).cast(), valid) };
     let token = recorder.lexer.result_symbol;
     unsafe { (*lexer).result_symbol = token };
-    if !is_told || !matches!(usize::from(token), SEMI | CLASS_MEMBER_SEMI) {
+    if is_valid(SET) && !is_valid(GET) && is_valid(Q_DOT) && recorder.read.iter().find(|c| !c.is_whitespace()) == Some(&'@') {
+        // After a getter's expression, which an annotation would go on with.
+        let mut ahead = Ahead { read: recorder.read, lexer, left: MAX_AHEAD };
+        if ahead.declared().0 == "set" {
+            LEFT_OUT_NEXT.set(LeftOut::Annotations);
+            return false;
+        }
+        return is_told || usize::from(token) != Q_DOT;
+    }
+    if is_told && usize::from(token) == BLOCK_COMMENT && recorder.has_comment_on_own_line() {
+        let mut ahead = Ahead { read: VecDeque::new(), lexer, left: MAX_AHEAD };
+        while matches!(ahead.next(), ' ' | '\t') {
+            ahead.go_on();
+        }
+        let is_statement_next = (ahead.next().is_alphabetic() || ahead.next() == '@') && {
+            let (word, _) = ahead.declared();
+            !GOES_ON.contains(&word.as_str())
+        };
+        NEXT_IS_COMMENT.set(!is_statement_next);
+        unsafe { (*lexer).result_symbol = if is_statement { SEMI } else { CLASS_MEMBER_SEMI } as u16 };
+        return is_statement_next;
+    }
+    let is_past_annotation = (is_valid(GET) || is_valid(SET)) && recorder.read.contains(&'@');
+    if !(is_told || is_past_annotation) || !matches!(usize::from(token), SEMI | CLASS_MEMBER_SEMI) {
         return is_told;
     }
     let mut ahead = Ahead { read: recorder.read, lexer, left: MAX_AHEAD };
@@ -434,10 +705,21 @@ unsafe extern "C" fn scan_what_ends(payload: *mut c_void, lexer: *mut Lexer, val
             // In a function `set(1)` is a call.
             matches!(word.as_str(), "get" | "set") && (has_modifiers || is_member)
         };
-        LEAVES_OUT_NEXT.set(goes_on);
+        if goes_on {
+            LEFT_OUT_NEXT.set(LeftOut::Separator);
+        }
         return !goes_on;
     }
+    if ahead.next() == '(' {
+        // Of a class, right after its name. Where a name may stand, each of them
+        // may.
+        return !is_valid(CONSTRUCTOR) || is_valid(GET);
+    }
     let (word, _) = ahead.declared();
+    if !is_told {
+        // The grammar's scanner stops at any `)` in what an annotation is given.
+        return !matches!(word.as_str(), "get" | "set");
+    }
     ahead.skip_blanks();
     let goes_on = match (word.as_str(), ahead.next()) {
         ("constructor", _) => is_valid(CONSTRUCTOR),
