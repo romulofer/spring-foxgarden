@@ -118,7 +118,7 @@ fn returns_none_outside_any_class() {
 #[test]
 fn kotlin_local_val_shadows_a_constructor_property() {
     let source = "class A(val repo: Repo) {\n    fun f() {\n        val repo = Other()\n        repo.\n    }\n}\n";
-    let mut parser = parser(tree_sitter_kotlin_ng::LANGUAGE.into());
+    let mut parser = parser(crate::kotlin_grammar::LANGUAGE.into());
     let tree = parser.parse(source, None).expect("parse");
     let cursor = source.find("repo.").unwrap();
     assert_eq!(type_of_identifier_kotlin(&tree, source, cursor, "repo").as_deref(), Some("Other"));

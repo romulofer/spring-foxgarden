@@ -20,6 +20,7 @@ path = "src/lib.rs"
 [dependencies]
 fg-extension = { path = "../../../foxgarden/crates/extension" }
 tree-sitter = "0.26.11"
+tree-sitter-language = "0.1"
 quick-xml = "0.39.4"
 serde = { version = "1.0.229", features = ["derive"] }
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }

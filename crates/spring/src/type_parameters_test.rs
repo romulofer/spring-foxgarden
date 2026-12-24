@@ -8,7 +8,7 @@ use crate::{JAVA, KOTLIN};
 
 fn parse(language_id: &str, source: &str) -> Tree {
     let mut parser = tree_sitter::Parser::new();
-    let language = if language_id == JAVA { tree_sitter_java::LANGUAGE } else { tree_sitter_kotlin_ng::LANGUAGE };
+    let language = if language_id == JAVA { tree_sitter_java::LANGUAGE } else { crate::kotlin_grammar::LANGUAGE };
     parser.set_language(&language.into()).unwrap();
     parser.parse(source, None).unwrap()
 }

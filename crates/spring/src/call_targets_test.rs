@@ -1,7 +1,7 @@
 use super::*;
 
 fn parse(language_id: &str, source: &str) -> Tree {
-    let language = if language_id == JAVA { tree_sitter_java::LANGUAGE.into() } else { tree_sitter_kotlin_ng::LANGUAGE.into() };
+    let language = if language_id == JAVA { tree_sitter_java::LANGUAGE.into() } else { crate::kotlin_grammar::LANGUAGE.into() };
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&language).expect("a bundled grammar must load");
     parser.parse(source, None).expect("parse")

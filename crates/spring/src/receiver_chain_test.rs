@@ -22,7 +22,7 @@ fn java(expression: &str) -> Option<String> {
 }
 
 fn kotlin(expression: &str) -> Option<String> {
-    chain(tree_sitter_kotlin_ng::LANGUAGE.into(), &format!("fun run() {{\n    {expression}\n}}\n"))
+    chain(crate::kotlin_grammar::LANGUAGE.into(), &format!("fun run() {{\n    {expression}\n}}\n"))
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn a_link_tells_where_its_arguments_are() {
         assert_eq!(given(tree_sitter_java::LANGUAGE.into(), &source, source.len() - 3), expected, "{expression}");
     }
     let source = "val a = foo.fold(0) { it }";
-    assert_eq!(given(tree_sitter_kotlin_ng::LANGUAGE.into(), source, source.len()), ["0", "{ it }"]);
+    assert_eq!(given(crate::kotlin_grammar::LANGUAGE.into(), source, source.len()), ["0", "{ it }"]);
 }
 
 /// Named by nothing, as an expression in parentheses is.

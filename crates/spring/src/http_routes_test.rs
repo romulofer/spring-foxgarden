@@ -15,7 +15,7 @@ fn endpoints(source: &str) -> Vec<HttpRoute> {
 }
 
 fn kotlin_endpoints(source: &str) -> Vec<HttpRoute> {
-    let tree = parse(tree_sitter_kotlin_ng::LANGUAGE.into(), source);
+    let tree = parse(crate::kotlin_grammar::LANGUAGE.into(), source);
     http_routes(&tree, source, KOTLIN)
 }
 

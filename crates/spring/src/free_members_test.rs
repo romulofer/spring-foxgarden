@@ -4,7 +4,7 @@ use crate::library_types::call;
 
 fn kotlin(source: &str) -> Tree {
     let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&tree_sitter_kotlin_ng::LANGUAGE.into()).expect("a bundled grammar must load");
+    parser.set_language(&crate::kotlin_grammar::LANGUAGE.into()).expect("a bundled grammar must load");
     parser.parse(source, None).expect("parse")
 }
 

@@ -70,6 +70,7 @@ mod jar_index;
 mod java_settings;
 mod jimage;
 mod jvm_library;
+mod kotlin_grammar;
 mod kotlin_library;
 mod kotlin_members;
 mod kotlin_metadata;
@@ -178,7 +179,7 @@ impl Extension for SpringExtension {
                 },
                 GrammarContribution {
                     language_id: KOTLIN.to_string(),
-                    source: GrammarSource::Builtin(tree_sitter_kotlin_ng::LANGUAGE),
+                    source: GrammarSource::Builtin(kotlin_grammar::LANGUAGE),
                     // Both queries are forked from their grammar crate's own
                     // bundled `highlights.scm` and travel with this crate,
                     // not with the editor: a query is written against one

@@ -12,7 +12,7 @@ fn java(source: &str) -> Tree {
 }
 
 fn kotlin(source: &str) -> Tree {
-    parse(tree_sitter_kotlin_ng::LANGUAGE.into(), source)
+    parse(crate::kotlin_grammar::LANGUAGE.into(), source)
 }
 
 fn parsed(language_id: &str, source: &str) -> Tree {

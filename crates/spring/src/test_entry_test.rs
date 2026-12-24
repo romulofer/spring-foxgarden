@@ -11,7 +11,7 @@ fn java(source: &str) -> Vec<RunTarget> {
 }
 
 fn kotlin(source: &str) -> Vec<RunTarget> {
-    test_targets(&parse(tree_sitter_kotlin_ng::LANGUAGE.into(), source), source, KOTLIN)
+    test_targets(&parse(crate::kotlin_grammar::LANGUAGE.into(), source), source, KOTLIN)
 }
 
 fn summary(targets: &[RunTarget]) -> Vec<(usize, &str)> {

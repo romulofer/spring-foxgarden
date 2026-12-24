@@ -9,7 +9,7 @@ fn parser(language: tree_sitter::Language) -> tree_sitter::Parser {
 }
 
 fn parsed(source: &str) -> Tree {
-    let mut parser = parser(tree_sitter_kotlin_ng::LANGUAGE.into());
+    let mut parser = parser(crate::kotlin_grammar::LANGUAGE.into());
     parser.parse(source, None).expect("parse")
 }
 
@@ -305,7 +305,7 @@ fn an_annotation_argument_mentioning_private_does_not_hide_a_function() {
 fn kotlin_properties_in_type_skips_private_properties_unless_unfiltered() {
     let source = "class Foo(private val hidden: Int, val shown: Int) {\n    private val secret: String = \"\"\n    val open: String = \"\"\n}\n";
     let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&tree_sitter_kotlin_ng::LANGUAGE.into()).unwrap();
+    parser.set_language(&crate::kotlin_grammar::LANGUAGE.into()).unwrap();
     let tree = parser.parse(source, None).unwrap();
     let mut outside: Vec<_> = kotlin_properties_in_type(&tree, source, "Foo", false)
         .into_iter()

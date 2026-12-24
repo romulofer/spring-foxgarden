@@ -9,7 +9,7 @@ fn parse(language: tree_sitter::Language, source: &str) -> Tree {
 fn parsed(language_id: &str, source: &str) -> Tree {
     match language_id {
         JAVA => parse(tree_sitter_java::LANGUAGE.into(), source),
-        _ => parse(tree_sitter_kotlin_ng::LANGUAGE.into(), source),
+        _ => parse(crate::kotlin_grammar::LANGUAGE.into(), source),
     }
 }
 

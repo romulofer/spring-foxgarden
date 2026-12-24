@@ -20,7 +20,7 @@ fn java(type_name: &str, source: &str) -> Vec<String> {
 }
 
 fn kotlin(type_name: &str, source: &str) -> Vec<String> {
-    written(KOTLIN, &parse(tree_sitter_kotlin_ng::LANGUAGE.into(), source), source, type_name)
+    written(KOTLIN, &parse(crate::kotlin_grammar::LANGUAGE.into(), source), source, type_name)
 }
 
 const NONE: [&str; 0] = [];

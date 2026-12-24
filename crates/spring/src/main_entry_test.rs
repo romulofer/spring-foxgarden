@@ -15,7 +15,7 @@ fn java(source: &str) -> Vec<RunTarget> {
 }
 
 fn kotlin(source: &str, file_stem: &str) -> Vec<RunTarget> {
-    let tree = parse(tree_sitter_kotlin_ng::LANGUAGE.into(), source);
+    let tree = parse(crate::kotlin_grammar::LANGUAGE.into(), source);
     main_entries(&tree, source, KOTLIN, file_stem)
 }
 
