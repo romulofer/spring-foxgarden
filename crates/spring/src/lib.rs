@@ -50,6 +50,7 @@ mod constructors;
 pub mod config_metadata;
 pub mod coverage;
 mod debug_variables;
+mod extension_targets;
 mod fields;
 mod class_names;
 mod declared_names;
@@ -585,6 +586,10 @@ impl Extension for SpringExtension {
 
     fn call_targets(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, start: usize) -> Vec<CallTarget> {
         call_targets::call_targets(language_id, tree, source, start)
+    }
+
+    fn extension_targets(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, byte: usize) -> Vec<CallTarget> {
+        extension_targets::extension_targets(language_id, tree, source, byte)
     }
 
     fn parameter_text(&self, language_id: &str, type_text: &str, name: &str) -> Option<String> {

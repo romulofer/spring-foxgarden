@@ -1,0 +1,60 @@
+use super::*;
+use crate::JAVA;
+
+/// What the word after the `|` in `body` may name: `Order.toDto`, with the
+/// members that lead to the type before a `.`.
+fn told(body: &str) -> Vec<String> {
+    let marked = format!("import shop.Order\n\nclass Shop(val http: Http) {{\n    fun run(order: Order?, orders: List<Order>) {{\n        {body}\n    }}\n}}\n");
+    let byte = marked.find('|').expect("a caret");
+    let source = marked.replacen('|', "", 1);
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&crate::kotlin_grammar::LANGUAGE.into()).expect("a bundled grammar must load");
+    let tree = parser.parse(&source, None).expect("parse");
+    assert!(extension_targets(JAVA, &tree, &source, byte).is_empty());
+    let written = |CallTarget { owner, name, .. }: CallTarget| {
+        assert_eq!(owner.view == MemberView::Inside, owner.type_name == "Shop", "{owner:?}");
+        let steps: String = owner.steps.iter().map(|step| format!(".{}", step.name)).collect();
+        format!("{}{steps}.{name}", owner.type_name)
+    };
+    extension_targets(KOTLIN, &tree, &source, byte).into_iter().map(written).collect()
+}
+
+#[test]
+fn a_function_is_looked_for_in_the_type_it_is_called_on() {
+    for (body, expected) in [
+        ("order.|toDto()", "Order.toDto"),
+        ("order?.|toDto(1)", "Order.toDto"),
+        ("order\n            ?.|toDto { it }", "Order.toDto"),
+        ("order!!.line.|toDto()", "Order.line.toDto"),
+        ("print(order.|dto)", "Order.dto"),
+        ("16.|dp", "Int.dp"),
+        ("\"a\".|toDto()", "String.toDto"),
+        ("order |shouldBe order", "Order.shouldBe"),
+        ("orders.map(Order::|toDto)", "Order.toDto"),
+        ("order::|toDto", "Order.toDto"),
+        ("this.|toDto()", "Shop.toDto"),
+        ("|launch { }", "Shop.launch"),
+        ("|launch(1)", "Shop.launch"),
+    ] {
+        assert_eq!(told(body)[0], expected, "{body}");
+    }
+}
+
+#[test]
+fn a_value_that_is_called_names_its_invoke() {
+    assert_eq!(told("|http { }"), ["Shop.http", "Http.invoke"]);
+    assert_eq!(told("|http(1)"), ["Shop.http", "Http.invoke"]);
+    assert_eq!(told("this.|http { }"), ["Shop.http", "Shop.http.invoke"]);
+    // A property may have a value to call as well.
+    assert_eq!(told("order.|toDto()"), ["Order.toDto", "Order.toDto.invoke"]);
+    assert_eq!(told("|http"), ["Shop.http"]);
+    assert_eq!(told("|http.csrf { }"), ["Shop.http"]);
+}
+
+#[test]
+fn what_names_no_function_has_none() {
+    for body in ["val |own = 1", "\"|own\"", "// |own", "val own: |Order", "missing().|toDto()"] {
+        let told = told(body);
+        assert!(told.iter().all(|told| told.contains("missing")), "{body}: {told:?}");
+    }
+}
