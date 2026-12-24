@@ -6,8 +6,8 @@ use std::path::Path;
 
 use crate::class_file::{ABSTRACT, INTERFACE, PUBLIC, STATIC, SYNTHETIC, VARARGS};
 
-/// The class of `java`, a line `[hidden] [interface] <name> [signature]`, then one for
-/// each member: `[static] [abstract] [private] [varargs] [synthetic] <name> <signature>`,
+/// The class of `java`, a line `[hidden] [functional] [interface] <name> [signature]`,
+/// then one for each member: `[static] [abstract] [private] [varargs] [synthetic] <name> <signature>`,
 /// where the signature of a method starts with `(` or `<`, and `type <name>`
 /// for a type declared inside.
 pub(crate) fn class(java: &str) -> Vec<u8> {
@@ -15,6 +15,7 @@ pub(crate) fn class(java: &str) -> Vec<u8> {
     let mut lines = java.trim().lines().map(str::trim);
     let head: Vec<&str> = lines.next().unwrap().split(' ').collect();
     let (is_public, head) = if head[0] == "hidden" { (false, &head[1..]) } else { (true, &head[..]) };
+    let (is_functional, head) = if head[0] == "functional" { (true, &head[1..]) } else { (false, head) };
     let (is_interface, head) = if head[0] == "interface" { (true, &head[1..]) } else { (false, head) };
     let name = head[0];
     let (mut fields, mut methods, mut nested) = (Vec::new(), Vec::new(), Vec::new());
@@ -57,7 +58,14 @@ pub(crate) fn class(java: &str) -> Vec<u8> {
         body.extend((members.len() as u16).to_be_bytes());
         body.extend(members.concat());
     }
-    body.extend((1 + head.get(1).map_or(0, |_| 1u16)).to_be_bytes());
+    body.extend((1 + head.get(1).map_or(0, |_| 1u16) + u16::from(is_functional)).to_be_bytes());
+    if is_functional {
+        body.extend(constants.text("RuntimeVisibleAnnotations").to_be_bytes());
+        body.extend(6u32.to_be_bytes());
+        body.extend(1u16.to_be_bytes());
+        body.extend(constants.text("Ljava/lang/FunctionalInterface;").to_be_bytes());
+        body.extend(0u16.to_be_bytes());
+    }
     if let Some(signature) = head.get(1) {
         body.extend(constants.text("Signature").to_be_bytes());
         body.extend(2u32.to_be_bytes());
@@ -216,9 +224,34 @@ pub(crate) fn jimage(classes: &[(&str, Vec<u8>)]) -> Vec<u8> {
 pub(crate) fn kotlin_file(name: &str, declarations: &str, deprecated: &[(&str, &str, bool)]) -> Vec<u8> {
     let mut metadata = Metadata::default();
     let package = metadata.members(&lines(declarations), [3, 4], &[]);
+    with_metadata(name, 2, metadata.strings, package, deprecated)
+}
+
+/// The class Kotlin makes of the class `declaration`, written as
+/// `kotlin_builtins` has them, by the name of its file. The class file itself
+/// tells of none of its members.
+pub(crate) fn kotlin_class(name: &str, declaration: &str) -> Vec<u8> {
+    let mut metadata = Metadata::default();
+    let class = metadata.class_message(&lines(declaration));
+    with_metadata(name, 1, metadata.strings, class, &[])
+}
+
+/// A `.kotlin_module` that names `classes` by their files, all in packages.
+pub(crate) fn kotlin_module(classes: &[&str]) -> Vec<u8> {
+    let parts = classes.iter().map(|class| {
+        let (package, name) = class.rsplit_once('/').unwrap();
+        field(1, &[field(1, package.replace('/', ".").as_bytes()), field(2, name.as_bytes())].concat())
+    });
+    let header = [3u32, 2, 0, 0, 0].iter().flat_map(|number| number.to_be_bytes());
+    header.chain(parts.collect::<Vec<_>>().concat()).collect()
+}
+
+/// A class file called `name` with the `@Metadata` of `kind` that holds
+/// `message`.
+fn with_metadata(name: &str, kind: u32, strings: Vec<String>, message: Vec<u8>, deprecated: &[(&str, &str, bool)]) -> Vec<u8> {
     // One record for all of the strings, that says to take each as it is.
-    let table = field(1, &number(1, metadata.strings.len() as u64));
-    let data = [vec![0], varint(table.len() as u64), table, package].concat();
+    let table = field(1, &number(1, strings.len() as u64));
+    let data = [vec![0], varint(table.len() as u64), table, message].concat();
 
     let mut constants = Constants::default();
     let mut body = Vec::new();
@@ -235,11 +268,11 @@ pub(crate) fn kotlin_file(name: &str, declarations: &str, deprecated: &[(&str, &
         annotation.extend(number.to_be_bytes());
     }
     annotation.push(b'I');
-    annotation.extend(constants.add(3, &[&2u32.to_be_bytes()]).to_be_bytes());
+    annotation.extend(constants.add(3, &[&kind.to_be_bytes()]).to_be_bytes());
     // Each byte is a character, written as class files do.
     let written = |byte: &u8| if matches!(byte, 1..=0x7f) { vec![*byte] } else { vec![0xc0 | byte >> 6, 0x80 | byte & 0x3f] };
     let data: Vec<u8> = data.iter().flat_map(written).collect();
-    let strings: Vec<&[u8]> = metadata.strings.iter().map(|text| text.as_bytes()).collect();
+    let strings: Vec<&[u8]> = strings.iter().map(|text| text.as_bytes()).collect();
     for (name, values) in [("d1", &[&data[..]][..]), ("d2", &strings[..])] {
         annotation.extend(constants.text(name).to_be_bytes());
         annotation.push(b'[');
@@ -270,17 +303,7 @@ pub(crate) fn kotlin_builtins(classes: &str) -> Vec<u8> {
     let lines = lines(classes);
     let mut messages = Vec::new();
     for class in lines.chunk_by(|_, line| !line.starts_with("class ")) {
-        let head = class[0].strip_prefix("class ").unwrap();
-        let (head, supertypes) = head.split_once(" : ").unwrap_or((head, ""));
-        let (name, parameters) = head.split_once('<').unwrap_or((head, ""));
-        let parameters: Vec<&str> = parameters.trim_end_matches('>').split(", ").filter(|name| !name.is_empty()).collect();
-        let mut message = number(3, metadata.class(name));
-        message.extend(metadata.parameters(5, &parameters, &[]));
-        for supertype in supertypes.split(" & ").filter(|supertype| !supertype.is_empty()) {
-            message.extend(field(6, &metadata.type_(supertype, &parameters)));
-        }
-        message.extend(metadata.members(&class[1..], [9, 10], &parameters));
-        messages.extend(field(4, &message));
+        messages.extend(field(4, &metadata.class_message(class)));
     }
     let strings: Vec<u8> = metadata.strings.iter().flat_map(|text| field(1, text.as_bytes())).collect();
     let name = |(outer, name): &(Option<u64>, u64)| {
@@ -303,6 +326,21 @@ struct Metadata {
 }
 
 impl Metadata {
+    /// The class of `lines`, the first of which names it.
+    fn class_message(&mut self, lines: &[&str]) -> Vec<u8> {
+        let head = lines[0].strip_prefix("class ").unwrap();
+        let (head, supertypes) = head.split_once(" : ").unwrap_or((head, ""));
+        let (name, parameters) = head.split_once('<').unwrap_or((head, ""));
+        let parameters: Vec<&str> = parameters.trim_end_matches('>').split(", ").filter(|name| !name.is_empty()).collect();
+        let mut message = number(3, self.class(name));
+        message.extend(self.parameters(5, &parameters, &[]));
+        for supertype in supertypes.split(" & ").filter(|supertype| !supertype.is_empty()) {
+            message.extend(field(6, &self.type_(supertype, &parameters)));
+        }
+        message.extend(self.members(&lines[1..], [9, 10], &parameters));
+        message
+    }
+
     fn text(&mut self, text: &str) -> u64 {
         let at = self.strings.iter().position(|known| known == text).unwrap_or_else(|| {
             self.strings.push(text.to_string());
@@ -395,9 +433,14 @@ impl Metadata {
         message
     }
 
+    /// `kotlin.Function1<this T, R>` is a `T.() -> R`, and what starts with
+    /// `suspend ` a function that is one.
     fn type_(&mut self, written: &str, parameters: &[&str]) -> Vec<u8> {
         let nullable = if written.ends_with('?') { number(3, 1) } else { Vec::new() };
         let written = written.trim_end_matches('?');
+        if let Some(function) = written.strip_prefix("suspend ") {
+            return [number(1, 1), self.type_(function, parameters), nullable].concat();
+        }
         let (name, arguments) = written.split_once('<').unwrap_or((written, ""));
         let mut message = match parameters.iter().position(|parameter| *parameter == name) {
             Some(at) => number(7, at as u64),
@@ -407,6 +450,11 @@ impl Metadata {
             let (projection, type_) = match argument.split_once(' ') {
                 Some(("in", type_)) => (0, type_),
                 Some(("out", type_)) => (1, type_),
+                Some(("this", type_)) => {
+                    let mark = number(1, self.class("kotlin.ExtensionFunctionType"));
+                    message.extend(field(100, &mark));
+                    (2, type_)
+                }
                 _ => (2, argument),
             };
             message.extend(field(2, &match argument {

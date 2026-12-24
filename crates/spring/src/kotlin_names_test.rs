@@ -37,6 +37,8 @@ fn a_list_shows_a_type_as_kotlin_writes_it() {
         ("kotlin.Function2<kotlin.Int, in Order, out kotlin.collections.List<R>>", "(Int, Order) -> List<R>"),
         ("kotlin.Function1<T, kotlin.Unit>?", "((T) -> Unit)?"),
         ("kotlin.Function0<kotlin.Function1<T, R>>", "() -> (T) -> R"),
+        ("kotlin.coroutines.SuspendFunction1<this shop.Page, kotlin.Unit>", "suspend Page.() -> Unit"),
+        ("kotlin.coroutines.SuspendFunction1<T, R>?", "(suspend (T) -> R)?"),
         ("java.util.List<? extends java.lang.Integer>", "List<out Int>"),
         ("java.lang.Class<?>", "Class<*>"),
         ("java.lang.Iterable<? extends ?>", "Iterable<*>"),

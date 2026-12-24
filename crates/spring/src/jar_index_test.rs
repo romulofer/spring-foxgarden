@@ -18,6 +18,18 @@ fn a_class_is_read_from_the_first_jar_that_has_it() {
     assert_eq!(class("shop/None"), None);
 }
 
+#[test]
+fn the_kotlin_modules_of_every_jar_are_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    jar(&path("a.jar"), &[("META-INF/a.kotlin_module", b"of a"), ("META-INF/MANIFEST.MF", b"none"), ("shop/A.class", b"class")]);
+    jar(&path("b.jar"), &[("shop/b.kotlin_module", b"misplaced"), ("META-INF/b.kotlin_module", b"of b")]);
+    let mut index = JarIndex::of_jars(["a.jar", "b.jar"].map(path));
+
+    assert_eq!(index.kotlin_modules().collect::<Vec<_>>(), [b"of a", b"of b"]);
+    assert_eq!(index.take_names(), ["shop/A"]);
+}
+
 /// The layout before JDK 12 has no modules, and `-modules` folders have none.
 #[test]
 fn an_older_release_has_the_classes_that_name_it() {

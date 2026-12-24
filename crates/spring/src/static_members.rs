@@ -62,11 +62,13 @@ pub(crate) fn implicit_enum_methods(enum_name: &str, array_type: String) -> [Met
             name: "values".to_string(),
             return_type: array_type,
             params: Vec::new(),
+            takes_lambda: false,
         },
         MethodSignature {
             name: "valueOf".to_string(),
             return_type: enum_name.to_string(),
             params: vec![("String".to_string(), "name".to_string())],
+            takes_lambda: false,
         },
     ]
 }

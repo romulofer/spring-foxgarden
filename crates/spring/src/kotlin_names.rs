@@ -159,7 +159,8 @@ fn arrows(written: &str, depth: usize) -> String {
     };
     let mut arguments: Vec<String> = arguments.into_iter().map(|argument| arrows(argument, depth + 1)).collect();
     let nullable = if written.ends_with('?') { "?" } else { "" };
-    let is_function = name.strip_prefix("Function").is_some_and(|count| count.parse() == Ok(arguments.len() - 1));
+    let (prefix, count) = name.strip_prefix("Suspend").map_or(("", name), |name| ("suspend ", name));
+    let is_function = count.strip_prefix("Function").is_some_and(|count| count.parse() == Ok(arguments.len() - 1));
     if !is_function {
         return format!("{name}<{}>{nullable}", arguments.join(", "));
     }
@@ -167,7 +168,7 @@ fn arrows(written: &str, depth: usize) -> String {
     let receiver = arguments.first().and_then(|first| first.strip_prefix(THIS)).map(|receiver| receiver.to_string() + ".");
     let receiver = receiver.inspect(|_| drop(arguments.remove(0))).unwrap_or_default();
     let taken: Vec<&str> = arguments.iter().map(|taken| taken.strip_prefix("in ").unwrap_or(taken)).collect();
-    let function = format!("{receiver}({}) -> {}", taken.join(", "), returns.strip_prefix("out ").unwrap_or(&returns));
+    let function = format!("{prefix}{receiver}({}) -> {}", taken.join(", "), returns.strip_prefix("out ").unwrap_or(&returns));
     if nullable.is_empty() { function } else { format!("({function})?") }
 }
 

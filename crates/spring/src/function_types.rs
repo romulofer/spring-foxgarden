@@ -17,6 +17,9 @@ pub(crate) fn values_of_function(written: &str) -> Option<Vec<String>> {
         let (_, values) = name_and_arguments(&wrapped)?;
         return Some(values.into_iter().filter(|value| !value.is_empty()).map(type_of).collect());
     }
+    if type_path(written.trim_end_matches('?')) == "Runnable" {
+        return Some(Vec::new());
+    }
     let (name, arguments) = name_and_arguments(written)?;
     let name = type_path(name);
     let taken: &[usize] = match name.as_str() {

@@ -16,6 +16,12 @@ pub(crate) struct ClassFile {
     pub methods: Vec<Member>,
     /// The types declared in its body: the simple name and access flags.
     pub nested: Vec<(String, u16)>,
+    /// Whether Kotlin's compiler made it, which tells more of it
+    /// (`parse_kotlin`).
+    pub is_kotlins: bool,
+    /// Whether it is an interface that a function is meant to stand for: one
+    /// annotated with `@FunctionalInterface`.
+    pub is_function: bool,
 }
 
 /// A field or a method.
@@ -69,7 +75,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<ClassFile> {
     }
     let fields = members(&mut reader, &constants)?;
     let methods = members(&mut reader, &constants)?;
-    let (mut signature, mut nested) = (None, Vec::new());
+    let (mut signature, mut nested, mut is_kotlins, mut is_function) = (None, Vec::new(), false, false);
     for _ in 0..reader.u16()? {
         let (attribute, mut content) = attribute(&mut reader, &constants)?;
         match attribute {
@@ -85,16 +91,28 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<ClassFile> {
                     }
                 }
             }
+            "RuntimeVisibleAnnotations" => {
+                let has = |annotation: &str| {
+                    constants.0.iter().any(|constant| matches!(constant, Constant::Text(text) if *text == annotation.as_bytes()))
+                };
+                (is_kotlins, is_function) = (has(METADATA), has(FUNCTIONAL_INTERFACE));
+            }
             _ => {}
         }
     }
-    Some(ClassFile { name, access, signature, supertypes, fields, methods, nested })
+    Some(ClassFile { name, access, signature, supertypes, fields, methods, nested, is_kotlins, is_function })
 }
 
-/// What a class holds that Kotlin made for the functions a file declares
-/// outside of a class.
+/// The annotation of the classes Kotlin's compiler makes.
+const METADATA: &str = "Lkotlin/Metadata;";
+const FUNCTIONAL_INTERFACE: &str = "Ljava/lang/FunctionalInterface;";
+
+/// What Kotlin's compiler tells of a class it made.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct KotlinFile {
+    /// Whether it is one the source declares, rather than one that holds what a
+    /// file declares outside of any.
+    pub is_class: bool,
     pub package: String,
     /// `d1` and `d2` of its `@Metadata`.
     pub data: Vec<u8>,
@@ -105,7 +123,7 @@ pub(crate) struct KotlinFile {
 }
 
 /// `None` for any other class.
-pub(crate) fn parse_kotlin_file(bytes: &[u8]) -> Option<KotlinFile> {
+pub(crate) fn parse_kotlin(bytes: &[u8]) -> Option<KotlinFile> {
     let mut reader = Reader { bytes, at: 0 };
     if reader.u32()? != MAGIC {
         return None;
@@ -126,7 +144,9 @@ pub(crate) fn parse_kotlin_file(bytes: &[u8]) -> Option<KotlinFile> {
             for _ in 0..reader.u16()? {
                 is_deprecated |= attribute(&mut reader, &constants)?.0 == "Deprecated";
             }
-            if is_method && (is_deprecated || access & SYNTHETIC != 0) {
+            // One with `reified` types is synthetic too, without being
+            // deprecated.
+            if is_method && is_deprecated {
                 deprecated.push((name.to_string(), descriptor.to_string(), access & SYNTHETIC == 0));
             }
         }
@@ -142,17 +162,19 @@ pub(crate) fn parse_kotlin_file(bytes: &[u8]) -> Option<KotlinFile> {
             for _ in 0..content.u16()? {
                 values.push((constants.text(content.u16()?)?, annotation_value(&mut content, &constants, 0)?));
             }
-            if type_ != "Lkotlin/Metadata;" {
+            if type_ != METADATA {
                 continue;
             }
             let mut value = |name: &str| {
                 let at = values.iter().position(|(known, _)| *known == name)?;
                 Some(values.swap_remove(at).1)
             };
-            // A file, or a part of one of several with the same name.
-            if !matches!(value("k")?[..], [AnnotationValue::Number(2 | 5)]) {
-                return None;
-            }
+            let is_class = match value("k")?[..] {
+                [AnnotationValue::Number(1)] => true,
+                // A file, or a part of one of several with the same name.
+                [AnnotationValue::Number(2 | 5)] => false,
+                _ => return None,
+            };
             let texts = |values: Vec<AnnotationValue>| {
                 let text = |value| if let AnnotationValue::Text(text) = value { unmodified(text) } else { String::new() };
                 values.into_iter().map(text).collect::<Vec<String>>()
@@ -165,7 +187,7 @@ pub(crate) fn parse_kotlin_file(bytes: &[u8]) -> Option<KotlinFile> {
             data.remove(0);
             let package = value("pn").map(|package| texts(package).concat()).filter(|package| !package.is_empty());
             let package = package.unwrap_or_else(|| dotted_package(&name));
-            return Some(KotlinFile { package, data, strings: texts(value("d2")?), deprecated });
+            return Some(KotlinFile { is_class, package, data, strings: texts(value("d2")?), deprecated });
         }
     }
     None

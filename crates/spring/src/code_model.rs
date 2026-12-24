@@ -198,7 +198,7 @@ pub fn type_members(language_id: &str, tree: &Tree, source: &str, type_name: &st
 fn array_members(type_name: &str) -> Vec<TypeMember> {
     let element = name_and_arguments(type_name).map(|(_, arguments)| arguments[0]).unwrap_or_default();
     let length = FieldInfo { name: "length".to_string(), java_type: "int".to_string(), is_final: true };
-    let clone = MethodSignature { name: "clone".to_string(), return_type: format!("{element}[]"), params: Vec::new() };
+    let clone = MethodSignature { name: "clone".to_string(), return_type: format!("{element}[]"), params: Vec::new(), takes_lambda: false };
     vec![field_member(length), method_member(clone)]
 }
 
@@ -544,6 +544,42 @@ impl<'a> Model<'a> {
         ReceiverType::first_of(self.receivers(byte, values_left).into_iter().map(|(this, _)| this).chain(last).collect())
     }
 
+    /// What a name written alone at `byte` may be a member of, the nearest
+    /// first: what `this` is there and around it, and last the type around. An
+    /// object made in place (`new Task() { }`) has what is around it too.
+    pub fn implicit_receivers(&self, byte: usize) -> Vec<ReceiverType> {
+        let node = self.tree.root_node().named_descendant_for_byte_range(byte, byte);
+        let nearest = node.and_then(|node| self.types.around(node));
+        let mut types = Vec::new();
+        for type_node in std::iter::successors(nearest, |type_node| self.types.around(type_node.parent()?)) {
+            types.push(type_node);
+            if !matches!(type_node.kind(), "object_creation_expression" | "object_literal" | "enum_constant" | "enum_entry") {
+                break;
+            }
+        }
+        let mut place = Some(byte);
+        let of_types = types.into_iter().filter_map(|type_node| {
+            let is_static = self.is_in_a_static_member(place.replace(type_node.start_byte())?);
+            let view = if is_static { MemberView::Static } else { MemberView::Inside };
+            Some(self.receiver(self.types.name_of(type_node, self.source)?, view))
+        });
+        self.receivers(byte, MAX_VALUES).into_iter().map(|(this, _)| this).chain(of_types).collect()
+    }
+
+    /// Whether `byte` is in a method, a field or a block of a Java type that no
+    /// value of the type has.
+    fn is_in_a_static_member(&self, byte: usize) -> bool {
+        let node = self.tree.root_node().named_descendant_for_byte_range(byte, byte).filter(|_| self.language_id == JAVA);
+        let mut around = std::iter::successors(node, |node| node.parent());
+        let member = around.find(|node| {
+            matches!(node.kind(), "method_declaration" | "field_declaration" | "static_initializer" | "constructor_declaration")
+        });
+        member.is_some_and(|member| {
+            let modifiers = child_by_kind(member, "modifiers").map(|modifiers| &self.source[modifiers.byte_range()]);
+            member.kind() == "static_initializer" || modifiers.is_some_and(|written| written.split_whitespace().any(|word| word == "static"))
+        })
+    }
+
     /// What `this` may be at `byte` before it is the type around, the nearest
     /// first, and whether each is one for certain.
     fn receivers(&self, byte: usize, values_left: usize) -> Vec<(ReceiverType, bool)> {
@@ -588,7 +624,17 @@ impl<'a> Model<'a> {
                 found.follow_with(&[step]);
                 Some(found)
             }
-            None if call.name.kind() == "identifier" => self.of_function(call.name, vec![step], values_left),
+            None if call.name.kind() == "identifier" => {
+                // `http { }` calls the `invoke` of a value of that name.
+                let is_value = declared_kotlin(self.tree, self.source, call.name.start_byte(), call.function).is_some();
+                let value = if is_value { self.value_type(call.name, values_left) } else { None };
+                let invoked = value.map(|mut value| {
+                    value.follow_with(&[MemberStep { name: "invoke".to_string(), ..step.clone() }]);
+                    value
+                });
+                let of_function = self.of_function(call.name, vec![step], values_left);
+                ReceiverType::first_of(of_function.into_iter().chain(invoked).collect())
+            }
             None => None,
         }
     }
@@ -1377,6 +1423,7 @@ fn field_member(field: FieldInfo) -> TypeMember {
         params: Vec::new(),
         read_only: field.is_final,
         is_common: false,
+        takes_lambda: false,
     }
 }
 
@@ -1388,6 +1435,7 @@ fn type_member((name, keyword): (String, &str)) -> TypeMember {
         params: Vec::new(),
         read_only: false,
         is_common: false,
+        takes_lambda: false,
     }
 }
 
@@ -1399,6 +1447,7 @@ fn method_member(method: MethodSignature) -> TypeMember {
         params: method.params,
         read_only: false,
         is_common: false,
+        takes_lambda: method.takes_lambda,
     }
 }
 

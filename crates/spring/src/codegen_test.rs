@@ -10,6 +10,7 @@ fn field(name: &str, java_type: &str, is_final: bool) -> TypeMember {
         params: Vec::new(),
         read_only: is_final,
         is_common: false,
+        takes_lambda: false,
     }
 }
 
@@ -24,6 +25,7 @@ fn method(name: &str, return_type: &str, params: Vec<(&str, &str)>) -> TypeMembe
             .collect(),
         read_only: false,
         is_common: false,
+        takes_lambda: false,
     }
 }
 

@@ -28,7 +28,7 @@ impl Generated {
     fn new(access: Access, is_static: bool, return_type: String, name: String, params: Vec<(String, String)>) -> Self {
         let modifiers = [(access == Access::Private, "private"), (is_static, "static")];
         Self {
-            method: MethodSignature { name, return_type, params },
+            method: MethodSignature { name, return_type, params, takes_lambda: false },
             modifiers: modifiers.into_iter().filter(|(is, _)| *is).map(|(_, modifier)| modifier).collect(),
         }
     }

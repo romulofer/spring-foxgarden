@@ -1,10 +1,14 @@
 use super::*;
 use crate::test_classes::{class, jar, kotlin_stdlib};
 
+fn open(jars: &[PathBuf]) -> Option<KotlinLibrary> {
+    KotlinLibrary::open(jars, &JarIndex::of_jars(jars.to_vec()))
+}
+
 #[test]
 fn the_standard_library_is_read_from_its_jar() {
     let dir = tempfile::tempdir().unwrap();
-    let library = KotlinLibrary::open(&[dir.path().join("gone.jar"), kotlin_stdlib(dir.path())]).unwrap();
+    let library = open(&[dir.path().join("gone.jar"), kotlin_stdlib(dir.path())]).unwrap();
 
     assert_eq!(library.class("kotlin.collections.List").unwrap().supertypes, ["kotlin.collections.Collection<E>"]);
     assert!(library.class("kotlin.text.Regex").is_none());
@@ -27,18 +31,18 @@ fn another_jar_is_not_the_standard_library() {
     let path = dir.path().join("kotlin-stdlib-common-1.6.21.jar");
     jar(&path, &[("kotlin/Unit.class", &class("kotlin/Unit"))]);
 
-    assert!(KotlinLibrary::open(&[path]).is_none());
+    assert!(open(&[path]).is_none());
     std::fs::rename(kotlin_stdlib(dir.path()), dir.path().join("other.jar")).unwrap();
-    assert!(KotlinLibrary::open(&[dir.path().join("other.jar")]).is_none());
+    assert!(open(&[dir.path().join("other.jar")]).is_none());
 }
 
 #[test]
 fn what_a_word_may_start_is_found_by_its_first_letters() {
     let dir = tempfile::tempdir().unwrap();
-    let library = KotlinLibrary::open(&[kotlin_stdlib(dir.path())]).unwrap();
+    let library = open(&[kotlin_stdlib(dir.path())]).unwrap();
     let starting = |prefix: &str| {
         let (types, functions) = library.fitting(prefix);
-        let functions = functions.into_iter().map(|functions| functions[0].name.as_str());
+        let functions = functions.into_iter().map(|functions| functions[0].callable.name.as_str());
         types.into_iter().chain(functions).collect::<Vec<_>>()
     };
 

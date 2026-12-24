@@ -1,19 +1,21 @@
 //! The library's types as a Kotlin file sees them: those Kotlin has of its own
-//! instead of the JDK's (`kotlin_names`), and with every type the standard
-//! library's functions that extend it. Every type here is written as Kotlin
-//! writes it, in full.
+//! instead of the JDK's (`kotlin_names`), those of another library as Kotlin's
+//! compiler tells them, and with every type the functions that extend it. Every
+//! type here is written as Kotlin writes it, in full.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 
-use fg_extension::{MemberKind, MemberStep, MemberView, StepKind, TypeMember};
+use fg_extension::{FreeMember, MemberKind, MemberStep, MemberView, StepKind, TypeMember, Visibility, split_name};
 
 use crate::call_types::{Callee, Types};
 use crate::class_file::{PUBLIC, STATIC};
+use crate::imported_functions::imports_function;
 use crate::jvm_library::{Found, JvmLibrary, Listed, MAX_SUPERTYPES, Type, created, found_in, kotlin_property};
-use crate::kotlin_library::{Extension, KotlinLibrary};
-use crate::kotlin_metadata::{ANY, Callable, Class};
+use crate::kotlin_library::{Declaration, KotlinLibrary};
+use crate::kotlin_metadata::{ANY, Argument, Callable, Class, SUSPEND_FUNCTION};
 use crate::kotlin_names::{in_kotlin, java_name, shown_in_kotlin};
 use crate::library_types::{THIS, UNKNOWN, name_and_arguments, without_wildcard};
 use crate::type_signature::{MethodType, OBJECT, TypeArguments, dotted};
@@ -65,7 +67,9 @@ struct Owner<'a> {
 enum Declared<'a> {
     /// With what its type parameters stand for.
     Kotlin(&'a Class, TypeArguments),
-    ClassFile(Type),
+    /// With the same of the class that Kotlin's compiler made it from, if it
+    /// did.
+    ClassFile(Type, Option<(Arc<Class>, TypeArguments)>),
 }
 
 impl<'a> KotlinView<'a> {
@@ -85,7 +89,7 @@ impl<'a> KotlinView<'a> {
             Some(companion) => self.listed(&companion, MemberView::Outside).members,
             None => Vec::new(),
         };
-        if let Declared::ClassFile(found) = &first.declared {
+        if let Declared::ClassFile(found, _) = &first.declared {
             members.extend(self.jvm.statics(found, true));
         }
         Some(members)
@@ -99,7 +103,7 @@ impl<'a> KotlinView<'a> {
         if matches!(view, MemberView::Static | MemberView::Constructors) {
             let companion = self.companion(first).filter(|_| view == MemberView::Static);
             let mut found = companion.map(|companion| self.overloads(&companion, MemberView::Outside, name)).unwrap_or_default();
-            if let Declared::ClassFile(type_) = &first.declared {
+            if let Declared::ClassFile(type_, _) = &first.declared {
                 found.extend(self.jvm.overloads_of(type_, view, name, true));
             }
             return found;
@@ -115,9 +119,9 @@ impl<'a> KotlinView<'a> {
         };
         let is_it = |callable: &Callable| callable.is_function && callable.name == name;
         for owner in owners.iter() {
-            match &owner.declared {
-                Declared::ClassFile(type_) => type_.overloads(view, name, true).for_each(&mut add),
-                Declared::Kotlin(class, arguments) => {
+            match (&owner.declared, owner.kotlin(view)) {
+                (Declared::ClassFile(type_, _), None) => type_.overloads(view, name, true).for_each(&mut add),
+                (_, Some((class, arguments))) => {
                     class.members.iter().filter(|member| is_it(member)).for_each(|member| add(member_of(member, arguments, false)));
                     if SEEN_OF_JAVAS.iter().any(|(of, seen)| *of == owner.name && seen.contains(&name))
                         && let Some(java) = self.of_java(owner)
@@ -125,10 +129,12 @@ impl<'a> KotlinView<'a> {
                         java.overloads(MemberView::Outside, name, true).for_each(&mut add);
                     }
                 }
+                (Declared::Kotlin(..), None) => {}
             }
         }
         if view == MemberView::Outside {
-            for (extension, arguments, _) in self.extensions(&owners, |extension| !extension.is_deprecated && is_it(&extension.callable)) {
+            let is_wanted = |extension: &Declaration| !extension.is_deprecated && is_it(&extension.callable);
+            for (extension, arguments, _) in self.extensions(&owners, |receiver| self.kotlin.extensions(receiver), is_wanted) {
                 add(member_of(&extension.callable, &arguments, false));
             }
         }
@@ -144,7 +150,7 @@ impl<'a> KotlinView<'a> {
             let nested = format!("{}.{}", first.name, step.name);
             let is_nested = match &first.declared {
                 Declared::Kotlin(..) => self.kotlin.class(&nested).is_some(),
-                Declared::ClassFile(found) => found.has_nested(&step.name),
+                Declared::ClassFile(found, _) => found.has_nested(&step.name),
             };
             if is_nested {
                 return Some((nested, MemberView::Static));
@@ -158,20 +164,45 @@ impl<'a> KotlinView<'a> {
         self.found_with_companion(&in_kotlin(type_name), step).is_some_and(|found| found.depends_on_arguments(step))
     }
 
-    /// The type of `step`, a call on nothing: `listOf(order)`.
-    pub fn function_type(&self, step: &MemberStep) -> Option<(String, MemberView)> {
-        seen_outside(self.function(step)?.told(step, self)?)
+    /// `TypeLibrary::extending`
+    pub fn extending(&self, type_name: &str, name: Option<&str>) -> Vec<FreeMember> {
+        let owners = self.owners(&in_kotlin(type_name));
+        let is_wanted = |extension: &Declaration| {
+            !extension.is_deprecated && name.map_or(!is_component(&extension.callable.name), |name| extension.callable.name == name)
+        };
+        let found = self.extensions(&owners, |receiver| self.kotlin.imported_extensions(receiver), is_wanted).into_iter();
+        let free = |(extension, arguments, is_common): (&Declaration, TypeArguments, bool)| FreeMember {
+            member: member_of(&extension.callable, &arguments, is_common),
+            extends: vec![extended(extension).to_string()],
+            qualified_name: extension.qualified_name(),
+            visibility: Visibility::Everywhere,
+        };
+        found.map(free).collect()
     }
 
-    pub fn function_depends_on_arguments(&self, step: &MemberStep) -> bool {
-        self.function(step).is_some_and(|found| found.depends_on_arguments(step))
+    /// The functions `name` that a file calls on nothing, `imports` being the
+    /// name of what it imports: those it names itself come first.
+    pub fn functions(&self, imports: &str, name: &str) -> Vec<&'a Callable> {
+        let is_imported = |function: &&Declaration| imports_function(imports, &function.package, name);
+        let imported = self.kotlin.imported_functions(name).iter().filter(is_imported);
+        imported.chain(self.kotlin.functions(name)).map(|function| &function.callable).collect()
+    }
+
+    /// The type of `step`, a call on nothing, in a file with `imports`:
+    /// `listOf(order)`.
+    pub fn function_type(&self, imports: &str, step: &MemberStep) -> Option<(String, MemberView)> {
+        seen_outside(self.function(imports, step)?.told(step, self)?)
+    }
+
+    pub fn function_depends_on_arguments(&self, imports: &str, step: &MemberStep) -> bool {
+        self.function(imports, step).is_some_and(|found| found.depends_on_arguments(step))
     }
 
     /// The functions `step` may be, among those that are called on nothing.
     /// One that extends any type takes that value first: `a to b` is `to(a, b)`,
     /// whatever `a` is.
-    fn function(&self, step: &MemberStep) -> Option<Found> {
-        let functions = self.kotlin.functions(&step.name).iter().filter(|function| is_called(function, step));
+    fn function(&self, imports: &str, step: &MemberStep) -> Option<Found> {
+        let functions = self.functions(imports, &step.name).into_iter().filter(|function| is_called(function, step));
         let mut callees: Vec<Callee> = functions.map(|function| callee(function, &Vec::new())).collect();
         if callees.is_empty() {
             let of_any = self.kotlin.extensions("").iter().map(|extension| &extension.callable);
@@ -184,8 +215,17 @@ impl<'a> KotlinView<'a> {
         (!callees.is_empty()).then_some(Found::Functions(callees))
     }
 
-    /// The member `step` of `written`, or of its companion.
+    /// The member `step` of `written`, or of its companion, or the function of
+    /// that name in full that extends it.
     fn found_with_companion(&self, written: &str, step: &MemberStep) -> Option<Found> {
+        if let (package, name) = split_name(&step.name)
+            && !package.is_empty()
+        {
+            let step = MemberStep { name: name.to_string(), ..step.clone() };
+            let is_wanted = |extension: &Declaration| *extension.package == *package && is_called(&extension.callable, &step);
+            let extensions = self.extensions(&self.owners(written), |receiver| self.kotlin.imported_extensions(receiver), is_wanted);
+            return of_nearest(extensions).filter(|found| found.can_be(&step, self));
+        }
         if step.kind == StepKind::Creation {
             return created(&self.jvm.find(java_name(written).unwrap_or(written))?, step).map(as_kotlin);
         }
@@ -197,7 +237,7 @@ impl<'a> KotlinView<'a> {
     fn companion(&self, owner: &Owner) -> Option<String> {
         match &owner.declared {
             Declared::Kotlin(class, _) => Some(format!("{}.Companion", class.name)).filter(|name| self.kotlin.class(name).is_some()),
-            Declared::ClassFile(found) => Some(dotted(&self.jvm.kotlin_object(found)?.class.name)),
+            Declared::ClassFile(found, _) => Some(dotted(&self.jvm.kotlin_object(found)?.class.name)),
         }
     }
 
@@ -230,14 +270,14 @@ impl<'a> KotlinView<'a> {
         let (name, arguments) = name_and_arguments(written).unwrap_or((written, Vec::new()));
         let Some(class) = self.kotlin.class(name) else {
             let found = self.jvm.find(written)?;
-            return Some(Owner { name: dotted(&found.class.name), written: written.to_string(), declared: Declared::ClassFile(found) });
+            let class = self.jvm.kotlin_class(&found.class).map(|class| {
+                let arguments = standing_for(&class.parameters, &arguments);
+                (class, arguments)
+            });
+            return Some(Owner { name: dotted(&found.class.name), written: written.to_string(), declared: Declared::ClassFile(found, class) });
         };
-        let has_all = arguments.len() == class.parameters.len();
-        let arguments = class.parameters.iter().enumerate().map(|(at, (parameter, _))| {
-            let argument = if has_all { without_wildcard(arguments[at]) } else { UNKNOWN };
-            (parameter.clone(), argument.to_string())
-        });
-        Some(Owner { name: name.to_string(), written: written.to_string(), declared: Declared::Kotlin(class, arguments.collect()) })
+        let arguments = standing_for(&class.parameters, &arguments);
+        Some(Owner { name: name.to_string(), written: written.to_string(), declared: Declared::Kotlin(class, arguments) })
     }
 
     /// The JDK's type that `owner`, one of Kotlin's own, is when it runs.
@@ -262,14 +302,14 @@ impl<'a> KotlinView<'a> {
 
         let mut listed = Listed::default();
         for (at, owner) in owners.iter().enumerate() {
-            match &owner.declared {
-                Declared::ClassFile(found) => {
+            match (&owner.declared, owner.kotlin(view)) {
+                (Declared::ClassFile(found, _), None) => {
                     listed.add_fields(found, at == 0, view, true);
-                    listed.add_methods(found, at == 0, view, true, |method| {
+                    listed.add_methods(self.jvm, found, at == 0, view, true, |method| {
                         !renamed.contains(&(method.member.name.clone(), method.type_.arguments.len()))
                     });
                 }
-                Declared::Kotlin(class, arguments) => {
+                (_, Some((class, arguments))) => {
                     for member in class.members.iter().filter(|member| !is_component(&member.name)) {
                         add_new(&mut listed, member_of(member, arguments, owner.name == KOTLIN_ANY));
                     }
@@ -278,7 +318,7 @@ impl<'a> KotlinView<'a> {
                         && let Some(java) = self.of_java(owner)
                     {
                         let known = listed.members.len();
-                        listed.add_methods(&java, false, MemberView::Outside, true, |method| seen.contains(&method.member.name.as_str()));
+                        listed.add_methods(self.jvm, &java, false, MemberView::Outside, true, |method| seen.contains(&method.member.name.as_str()));
                         for member in &mut listed.members[known..] {
                             let gives_a_value = !matches!(member.type_text.as_str(), "" | "Boolean");
                             if gives_a_value && MAY_GIVE_NULL.contains(&member.name.as_str()) {
@@ -287,6 +327,7 @@ impl<'a> KotlinView<'a> {
                         }
                     }
                 }
+                (Declared::Kotlin(..), None) => {}
             }
         }
         // `toString` of `String` too.
@@ -296,9 +337,8 @@ impl<'a> KotlinView<'a> {
         };
         listed.members.iter_mut().for_each(|member| member.is_common |= everyones(member));
         if view == MemberView::Outside {
-            for (extension, found, is_common) in self.extensions(&owners, |extension| {
-                !extension.is_deprecated && !is_component(&extension.callable.name)
-            }) {
+            let is_wanted = |extension: &Declaration| !extension.is_deprecated && !is_component(&extension.callable.name);
+            for (extension, found, is_common) in self.extensions(&owners, |receiver| self.kotlin.extensions(receiver), is_wanted) {
                 // `also` of `Any` gives `T`: the project's types are asked for
                 // by that name, and it is not one they give back.
                 let is_any = owners.len() == 1 && owners[0].name == KOTLIN_ANY;
@@ -309,18 +349,19 @@ impl<'a> KotlinView<'a> {
         listed
     }
 
-    /// Those that extend one of `owners`, with what their type parameters stand
-    /// for as far as `owners` tell, and whether every type has them. The
-    /// nearest type's come first.
+    /// Those `extending` one of `owners`, asked for by its name, with what their
+    /// type parameters stand for as far as `owners` tell, and whether every type
+    /// has them. The nearest type's come first.
     fn extensions(
         &self,
         owners: &[Owner],
-        is_wanted: impl Fn(&Extension) -> bool,
-    ) -> Vec<(&'a Extension, TypeArguments, bool)> {
+        extending: impl Fn(&str) -> &'a [Declaration],
+        is_wanted: impl Fn(&Declaration) -> bool,
+    ) -> Vec<(&'a Declaration, TypeArguments, bool)> {
         let mut found = Vec::new();
         let of_any = owners.first().map(|first| (first, "")).into_iter();
         for (owner, receiver) in owners.iter().map(|owner| (owner, owner.name.as_str())).chain(of_any) {
-            for extension in self.kotlin.extensions(receiver).iter().filter(|extension| is_wanted(extension)) {
+            for extension in extending(receiver).iter().filter(|extension| is_wanted(extension)) {
                 let callable = &extension.callable;
                 let mut arguments = Vec::new();
                 let receiver = callable.receiver.as_deref().unwrap_or_default();
@@ -395,16 +436,18 @@ impl<'a> KotlinView<'a> {
 
     /// The member `step` of `written`, or the functions that extend it.
     fn found(&self, written: &str, step: &MemberStep) -> Option<Found> {
-        // A property is told as a function without parameters is.
-        let found_among = |callees: &mut dyn Iterator<Item = Callee>| {
-            Some(callees.collect::<Vec<_>>()).filter(|callees| !callees.is_empty()).map(Found::Functions)
-        };
         let owners = self.owners(written);
+        let of_class = |class: &Class, arguments: &TypeArguments| {
+            let called = class.members.iter().filter(|member| is_called(member, step));
+            found_among(called.map(|member| callee(member, arguments)))
+        };
         let of_owner = |owner: &Owner| match &owner.declared {
-            Declared::ClassFile(found) => found_in(found, step, true).map(as_kotlin),
+            Declared::ClassFile(found, class) => {
+                let of_kotlin = class.as_ref().and_then(|(class, arguments)| of_class(class, arguments));
+                of_kotlin.or_else(|| found_in(found, step, true).map(as_kotlin))
+            }
             Declared::Kotlin(class, arguments) => {
-                let called = class.members.iter().filter(|member| is_called(member, step));
-                found_among(&mut called.map(|member| callee(member, arguments))).or_else(|| {
+                of_class(class, arguments).or_else(|| {
                     let (_, seen) = SEEN_OF_JAVAS.iter().find(|(name, _)| *name == owner.name)?;
                     let java = self.of_java(owner)?;
                     let is_seen = |name: &str| seen.iter().any(|seen| kotlin_property(seen).as_deref() == Some(name));
@@ -414,13 +457,35 @@ impl<'a> KotlinView<'a> {
             }
         };
         owners.iter().find_map(|owner| of_owner(owner).filter(|found| found.can_be(step, self))).or_else(|| {
-            let found = self.extensions(&owners, |extension| is_called(&extension.callable, step));
-            // Of overloads, those that extend the nearest type.
-            let nearest = extended(found.first()?.0);
-            let nearest = found.iter().take_while(|(extension, ..)| extended(extension) == nearest);
-            found_among(&mut nearest.map(|(extension, arguments, _)| callee(&extension.callable, arguments)))
+            let is_wanted = |extension: &Declaration| is_called(&extension.callable, step);
+            of_nearest(self.extensions(&owners, |receiver| self.kotlin.extensions(receiver), is_wanted))
         })
     }
+}
+
+/// What a call may be of. A property is told as a function without parameters
+/// is.
+fn found_among(callees: impl Iterator<Item = Callee>) -> Option<Found> {
+    Some(callees.collect::<Vec<_>>()).filter(|callees| !callees.is_empty()).map(Found::Functions)
+}
+
+/// Of overloads, those that extend the nearest type.
+fn of_nearest(found: Vec<(&Declaration, TypeArguments, bool)>) -> Option<Found> {
+    let nearest = extended(found.first()?.0);
+    let nearest = found.iter().take_while(|(extension, ..)| extended(extension) == nearest);
+    found_among(nearest.map(|(extension, arguments, _)| callee(&extension.callable, arguments)))
+}
+
+/// What each of a class's `parameters` stands for in one written with
+/// `arguments`: its bound when these are not all of them.
+fn standing_for(parameters: &TypeArguments, arguments: &[&str]) -> TypeArguments {
+    let has_all = arguments.len() == parameters.len();
+    let unknown: TypeArguments = parameters.iter().map(|(name, _)| (name.clone(), UNKNOWN.to_string())).collect();
+    let bound = |bound: &str| if bound == ANY { UNKNOWN.to_string() } else { with_arguments(bound, &unknown) };
+    let argument = |(at, (name, of)): (usize, &(String, String))| {
+        (name.clone(), if has_all { without_wildcard(arguments[at]).to_string() } else { bound(of) })
+    };
+    parameters.iter().enumerate().map(argument).collect()
 }
 
 impl Types for KotlinView<'_> {
@@ -451,16 +516,30 @@ impl Types for KotlinView<'_> {
 }
 
 impl Owner<'_> {
-    fn supertypes(&self) -> Vec<String> {
+    /// What Kotlin itself tells of its members as `view` shows them. Only of
+    /// the public ones: a type that extends it goes by the class file.
+    fn kotlin(&self, view: MemberView) -> Option<(&Class, &TypeArguments)> {
         match &self.declared {
-            Declared::Kotlin(class, arguments) => {
+            Declared::Kotlin(class, arguments) => Some((class, arguments)),
+            Declared::ClassFile(_, class) => class.as_ref().filter(|_| view == MemberView::Outside).map(|(class, arguments)| (&**class, arguments)),
+        }
+    }
+
+    fn supertypes(&self) -> Vec<String> {
+        let kotlin = match &self.declared {
+            Declared::Kotlin(class, arguments) => Ok((*class, arguments)),
+            Declared::ClassFile(_, Some((class, arguments))) => Ok((&**class, arguments)),
+            Declared::ClassFile(found, None) => Err(found),
+        };
+        match kotlin {
+            Ok((class, arguments)) => {
                 let mut supertypes: Vec<String> = class.supertypes.iter().map(|supertype| with_arguments(supertype, arguments)).collect();
                 // The `iterator()` of a `MutableList` is a `MutableCollection`'s
                 // before it is a `List`'s.
                 supertypes.sort_by_key(|supertype| !supertype.starts_with("kotlin.collections.Mutable"));
                 supertypes
             }
-            Declared::ClassFile(found) => found.supertypes().iter().map(|supertype| in_kotlin(supertype)).collect(),
+            Err(found) => found.supertypes().iter().map(|supertype| in_kotlin(supertype)).collect(),
         }
     }
 }
@@ -469,7 +548,7 @@ impl Owner<'_> {
 fn is_kotlins_function(written: &str) -> bool {
     let name = written.split('<').next().unwrap_or(written);
     let is_of = |prefix: &str| name.strip_prefix(prefix).is_some_and(|count| count.parse::<u8>().is_ok());
-    is_of("kotlin.Function") || is_of("kotlin.coroutines.SuspendFunction")
+    is_of("kotlin.Function") || is_of(SUSPEND_FUNCTION)
 }
 
 /// Of two functions that take as many values the nearest type's is listed.
@@ -480,7 +559,7 @@ fn add_new(listed: &mut Listed, member: TypeMember) {
 }
 
 /// The type `extension` extends, without its arguments.
-fn extended(extension: &Extension) -> &str {
+fn extended(extension: &Declaration) -> &str {
     let receiver = extension.callable.receiver.as_deref().unwrap_or_default();
     receiver.split('<').next().unwrap_or_default().trim_end_matches('?')
 }
@@ -546,7 +625,18 @@ pub(crate) fn member_of(callable: &Callable, arguments: &TypeArguments, is_commo
         params: params.collect(),
         read_only: callable.read_only,
         is_common,
+        takes_lambda: takes_lambda(&callable.arguments),
     }
+}
+
+/// Whether a function is all that has to be given for `arguments`, the last of
+/// them: `launch { }`.
+fn takes_lambda(arguments: &[Argument]) -> bool {
+    let Some((last, others)) = arguments.split_last() else { return false };
+    !last.is_optional
+        && !last.is_variadic
+        && is_kotlins_function(last.type_.trim_end_matches('?'))
+        && others.iter().all(|argument| argument.is_optional || argument.is_variadic)
 }
 
 /// Whether `step` can be `callable`.

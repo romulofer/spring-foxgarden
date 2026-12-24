@@ -175,18 +175,18 @@ fn declared<'a>(language_id: &str, tree: &'a Tree, source: &str) -> Vec<Declared
     let mut cursor = root.walk();
     let declarations = root.named_children(&mut cursor);
     declarations.filter_map(|node| {
-        let (kind, name, type_text, params, read_only) = match kotlin_function_signature(node, source, true) {
-            Some(function) => (MemberKind::Method, function.name, function.return_type, function.params, false),
+        let (kind, name, type_text, params, read_only, takes_lambda) = match kotlin_function_signature(node, source, true) {
+            Some(function) => (MemberKind::Method, function.name, function.return_type, function.params, false, function.takes_lambda),
             None => {
                 let property = kotlin_member_property(node, source)?;
-                (MemberKind::Field, property.name, property.java_type, Vec::new(), property.is_final)
+                (MemberKind::Field, property.name, property.java_type, Vec::new(), property.is_final, false)
             }
         };
         let extends = receiver_type_node(node).map(|receiver| extended_names(&model, node, &source[receiver.byte_range()], source));
         let is_common = extends.as_ref().is_some_and(|names| names[0] == ANY);
         let free = FreeMember {
             qualified_name: if package.is_empty() { name.clone() } else { format!("{package}.{name}") },
-            member: TypeMember { name, kind, type_text: without_packages(&type_text), params, read_only, is_common },
+            member: TypeMember { name, kind, type_text: without_packages(&type_text), params, read_only, is_common, takes_lambda },
             extends: extends.unwrap_or_default(),
             visibility: if has_private_modifier(node, source) { Visibility::File } else { Visibility::Everywhere },
         };

@@ -59,6 +59,7 @@ mod name_site;
 mod gradle;
 pub mod http_routes;
 mod identifier_type;
+mod implicit_receivers;
 mod imported_functions;
 mod function_types;
 mod inferred_arguments;
@@ -575,6 +576,10 @@ impl Extension for SpringExtension {
         range: std::ops::Range<usize>,
     ) -> Option<ReceiverType> {
         code_model::argument_type(language_id, tree, source, range)
+    }
+
+    fn implicit_receivers(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, byte: usize) -> Vec<ReceiverType> {
+        implicit_receivers::implicit_receivers(language_id, tree, source, byte)
     }
 
     fn call_targets(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, start: usize) -> Vec<CallTarget> {

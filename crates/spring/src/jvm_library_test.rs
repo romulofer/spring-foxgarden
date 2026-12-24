@@ -567,3 +567,36 @@ fn a_lambdas_parameter_is_told_by_real_libraries() {
         assert_eq!(shown(JAVA, type_name, step.clone()), expected, "{type_name} {}", step.name);
     }
 }
+
+#[test]
+fn kotlin_gives_a_lambda_to_a_method_that_takes_a_functional_interface() {
+    let http = "web/Http
+        csrf (Lweb/Customizer<Lweb/Csrf;>;)Lweb/Http;
+        csrf ()Lweb/Http;
+        any (Lweb/Http$Matcher;)V
+        listen (Lweb/Listener;)V
+        add (ILweb/Customizer<Lweb/Csrf;>;)V
+        onEnd (Lkotlin/jvm/functions/Function0<Lkotlin/Unit;>;)V";
+    let project = Project::new().with_jar(&[
+        ("web/Http", http),
+        ("web/Customizer", "functional interface web/Customizer <T:Ljava/lang/Object;>Ljava/lang/Object;\n abstract customize (TT;)V"),
+        ("web/Http$Matcher", "functional interface web/Http$Matcher\n abstract matches ()Z"),
+        // It has one method too, but nothing says that it stands for a function.
+        ("web/Listener", "interface web/Listener\n abstract heard ()V"),
+    ]);
+    let library = project.library();
+    let methods = |language_id: &str| {
+        let members = library.members(language_id, "web.Http", MemberView::Outside).unwrap().into_iter().filter(|member| !member.is_common);
+        members.map(|member| (member.name, member.params.len(), member.takes_lambda)).collect::<Vec<_>>()
+    };
+    let told = |name: &str, params: usize, takes_lambda: bool| (name.to_string(), params, takes_lambda);
+    // `csrf { }` and `csrf()` are two.
+    assert_eq!(
+        methods(KOTLIN),
+        [told("csrf", 1, true), told("csrf", 0, false), told("any", 1, true), told("listen", 1, false), told("add", 2, false), told("onEnd", 1, true)]
+    );
+    assert_eq!(
+        methods(JAVA),
+        [told("csrf", 1, false), told("any", 1, false), told("listen", 1, false), told("add", 2, false), told("onEnd", 1, false)]
+    );
+}

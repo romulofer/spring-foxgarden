@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use fg_extension::NameSite;
-use tree_sitter::Tree;
+use tree_sitter::{Node, Tree};
 
 use crate::declared_types::declared_types;
 use crate::imports::{imported_paths, known_packages, package_of};
@@ -14,6 +14,21 @@ use crate::{JAVA, KOTLIN};
 const NOT_CODE: &[&str] = &[
     "line_comment", "block_comment", "character_literal", "string_literal", "multiline_string_literal", "import",
     "import_declaration", "package_header", "package_declaration",
+];
+
+/// What values are written in, rather than declarations.
+const JAVA_BODIES: &[&str] = &["block", "constructor_body", "lambda_expression", "argument_list", "variable_declarator", "switch_block"];
+const KOTLIN_BODIES: &[&str] = &[
+    "function_body", "lambda_literal", "value_arguments", "property_declaration", "getter", "setter", "anonymous_initializer", "block",
+];
+
+/// The bodies of types, in either language.
+const TYPE_BODIES: &[&str] = &["class_body", "interface_body", "enum_body", "enum_class_body", "annotation_type_body"];
+
+/// The keywords of Java that a type follows, and no value.
+const JAVA_BEFORE_A_TYPE: &[&str] = &[
+    "abstract", "extends", "final", "implements", "instanceof", "native", "new", "permits", "private", "protected", "public",
+    "sealed", "static", "strictfp", "throws", "transient", "volatile",
 ];
 
 /// After these a Java file names what it declares.
@@ -29,6 +44,20 @@ pub(crate) const JAVA_KEYWORDS: &[&str] = &[
 ];
 
 pub fn name_site(language_id: &str, tree: &Tree, source: &str, byte: usize) -> Option<NameSite> {
+    let types_only = names_a_type(language_id, tree, source, byte)?;
+
+    let root = tree.root_node();
+    let own = declared_types(language_id, Path::new(""), source).into_iter().map(|own| own.qualified_name);
+    let mut known = imported_paths(root, source, language_id);
+    known.extend(own);
+    known.extend(known_packages(language_id).iter().map(|package| format!("{package}.*")));
+    Some(NameSite { package: package_of(root, source).unwrap_or_default().to_string(), known, types_only })
+}
+
+/// Whether the word that starts at `byte` can only be the name of a type or, in
+/// Java, may be one: nothing else is imported there. `None` where it names
+/// nothing declared elsewhere.
+fn names_a_type(language_id: &str, tree: &Tree, source: &str, byte: usize) -> Option<bool> {
     if !matches!(language_id, JAVA | KOTLIN) || !is_code(tree, byte) {
         return None;
     }
@@ -40,17 +69,31 @@ pub fn name_site(language_id: &str, tree: &Tree, source: &str, byte: usize) -> O
     if is_member || line.starts_with("import ") || line.starts_with("package ") {
         return None;
     }
-    let types_only = match language_id {
-        JAVA => names_a_java_type(before, gap)?,
-        _ => names_a_kotlin_type(tree, before, gap, byte)?,
-    };
+    match language_id {
+        JAVA => names_a_java_type(before, gap),
+        _ => names_a_kotlin_type(tree, before, gap, byte),
+    }
+}
 
-    let root = tree.root_node();
-    let own = declared_types(language_id, Path::new(""), source).into_iter().map(|own| own.qualified_name);
-    let mut known = imported_paths(root, source, language_id);
-    known.extend(own);
-    known.extend(known_packages(language_id).iter().map(|package| format!("{package}.*")));
-    Some(NameSite { package: package_of(root, source).unwrap_or_default().to_string(), known, types_only })
+/// Whether the word that starts at `byte` may name a value or a function.
+pub(crate) fn may_name_a_value(language_id: &str, tree: &Tree, source: &str, byte: usize) -> bool {
+    let Some(types_only) = names_a_type(language_id, tree, source, byte) else { return false };
+    let before = source[..byte].trim_end();
+    let in_type_arguments = before.ends_with('<') && !before.ends_with(" <");
+    let fits = match language_id {
+        JAVA => !before.ends_with('@') && !in_type_arguments && !JAVA_BEFORE_A_TYPE.contains(&last_word(before)),
+        _ => !types_only,
+    };
+    let bodies = if language_id == JAVA { JAVA_BODIES } else { KOTLIN_BODIES };
+    let node = tree.root_node().descendant_for_byte_range(byte, byte);
+    // What a variable is called, not what it is set to.
+    let is_declared = |name: Node| {
+        let declarator = name.parent().filter(|parent| parent.kind() == "variable_declarator");
+        declarator.and_then(|declarator| declarator.child_by_field_name("name")) == Some(name)
+    };
+    let around = std::iter::successors(node.filter(|node| !is_declared(*node)), |node| node.parent());
+    let nearest = around.map(|node| node.kind()).find(|kind| bodies.contains(kind) || TYPE_BODIES.contains(kind));
+    fits && nearest.is_some_and(|kind| bodies.contains(&kind))
 }
 
 pub(crate) fn is_code(tree: &Tree, byte: usize) -> bool {

@@ -4,7 +4,7 @@ use fg_extension::{GivenValue, ReceiverType, TypeLibrary};
 
 use super::*;
 use crate::library_types::call;
-use crate::test_classes::{class, jar, jdk, kotlin_stdlib};
+use crate::test_classes::{class, jar, jdk, kotlin_class, kotlin_file, kotlin_module, kotlin_stdlib};
 use crate::{JAVA, KOTLIN};
 
 const OBJECT_CLASS: &str = "java/lang/Object
@@ -66,11 +66,12 @@ fn a_string_has_kotlins_members_and_the_functions_that_extend_it() {
     let dir = tempfile::tempdir().unwrap();
     let library = open(dir.path());
 
-    // `trim` is listed once, with parameters, and not a `CharSequence`'s too.
+    // `trim()` and `trim { }`, and not a `CharSequence`'s too.
     let expected = [
         "get(Int): Char",
         "compareTo(String): Int",
         "length: Int",
+        "trim(): String",
         "trim((Char) -> Boolean): String",
         "split(String..., Boolean): List<String>",
         "lastIndex: Int",
@@ -389,4 +390,220 @@ fn every_overload_of_a_function_is_told() {
     assert_eq!(told("shop.Order", MemberView::Static, "open"), ["open()"], "of the companion");
     // What a file calls by name alone.
     assert_eq!(told("static ", MemberView::Inside, "listOf"), ["listOf(T)", "listOf(T...)"]);
+}
+
+/// A library of Kotlin's that extends the types of `open`: a page and what
+/// writes one.
+fn with_pages(dir: &Path) -> JvmLibrary {
+    jdk(&dir.join("jdk"), 21, &[OBJECT_CLASS, STRING, COLLECTION, LIST, ARRAY_LIST, MAP]);
+    let pages = dir.join("pages.jar");
+    let modules = [kotlin_module(&["web/PagesKt", "web/internal/PartsKt", "web/api/NoneKt"]), kotlin_module(&["web/PagesKt", "web/api/PagesKt"])];
+    let functions = "fun web.Page.change(kotlin.Function1<this web.PageDsl<kotlin.Int>, kotlin.Unit>): web.Page
+        fun web.Page.old(): kotlin.Int
+        fun <T> kotlin.collections.List<T>.table(kotlin.Function2<this web.Page, T, kotlin.Unit>): web.Table<T>
+        fun <T> T.shown(): T
+        val kotlin.CharSequence.title: web.Page
+        fun page(suspend kotlin.Function2<this web.PageDsl<kotlin.String>, kotlin.coroutines.Continuation<in kotlin.Unit>, kotlin.Any?>): web.Page
+        fun Page(kotlin.String): web.Page
+        fun Text(kotlin.String): kotlin.Unit
+        fun pageOf(): web.Page
+        fun pageOf(vararg kotlin.String): web.Page";
+    let classes = [
+        ("META-INF/web.kotlin_module", modules[0].clone()),
+        ("META-INF/api.kotlin_module", modules[1].clone()),
+        ("web/PagesKt.class", kotlin_file("web/PagesKt", functions, &[("old", "(Lweb/Page;)I", false)])),
+        ("web/internal/PartsKt.class", kotlin_file("web/internal/PartsKt", "fun pageParts(): web.Page", &[])),
+        (
+            "web/api/PagesKt.class",
+            kotlin_file("web/api/PagesKt", "fun web.Page.change(kotlin.String): kotlin.String\nfun pageOf(kotlin.Int): kotlin.String", &[]),
+        ),
+        ("web/Table.class", kotlin_class("web/Table", "class web.Table<T>\nval rows: kotlin.collections.List<T>")),
+        (
+            "web/PageDsl.class",
+            kotlin_class(
+                "web/PageDsl",
+                "class web.PageDsl<T> : web.Block<T>
+                fun head(kotlin.String =, kotlin.Function1<this web.Table<T>, kotlin.Unit>): kotlin.Unit
+                fun kotlin.String.inside(): kotlin.Int
+                var lang: kotlin.String?",
+            ),
+        ),
+        ("web/Block.class", kotlin_class("web/Block", "class web.Block<B>\nfun last(): B")),
+        // Java's.
+        ("web/Page.class", class("web/Page\n getUrl ()Ljava/lang/String;")),
+    ];
+    jar(&pages, &classes.each_ref().map(|(name, bytes)| (*name, &bytes[..])));
+    JvmLibrary::open(dir, &[pages, kotlin_stdlib(dir)], || vec![dir.join("jdk")]).unwrap()
+}
+
+#[test]
+fn a_type_has_the_functions_of_libraries_to_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = with_pages(dir.path());
+    let extending = |type_name: &str, name: Option<&str>| -> Vec<String> {
+        let found = library.extending(KOTLIN, type_name, name).into_iter();
+        found.map(|free| format!("{} {}{}", free.qualified_name, if free.member.is_common { "common " } else { "" }, written(free.member))).collect()
+    };
+
+    const ALL: &str = "web.shown common shown(): Page";
+    assert_eq!(
+        extending("web.Page", None),
+        ["web.change change(PageDsl<Int>.() -> Unit): Page", "web.api.change change(String): String", ALL]
+    );
+    assert_eq!(extending("web.Page", Some("shown")), [ALL]);
+    assert_eq!(extending("kotlin.String", Some("title")), ["web.title title: Page"]);
+    assert_eq!(extending("java.util.ArrayList<Order>", Some("table")), ["web.table table(Page.(Order) -> Unit): Table<Order>"]);
+    assert_eq!(extending("web.Nowhere", None), [""; 0]);
+    assert!(library.extending(JAVA, "web.Page", None).is_empty());
+    assert!(library.extending(KOTLIN, "static web.*", None).is_empty());
+    let given = |type_name: &str, name: &str| library.extending(KOTLIN, type_name, Some(name))[0].member.takes_lambda;
+    assert!(given("web.Page", "change") && given("java.util.ArrayList<Order>", "table") && !given("web.Page", "shown"));
+    // What has a default need not be given.
+    let of_dsl = library.members(KOTLIN, "web.PageDsl<kotlin.Int>", MemberView::Outside).unwrap();
+    let given: Vec<String> = of_dsl.into_iter().filter(|member| member.takes_lambda && !member.is_common).map(|member| member.name).collect();
+    assert_eq!(given, ["head"]);
+    // They are not the type's own.
+    let listed = listed(&library, "web.Page", MemberView::Outside);
+    assert_eq!(listed, ["url: String"]);
+}
+
+/// What `step` leads to in a call given one function as its last value.
+fn with_lambda(name: &str, kind: StepKind) -> MemberStep {
+    let given = vec![GivenValue { range: 0..0, is_function: true, name: None, type_: None }];
+    MemberStep { arguments: Some(1), given, kind, ..call(name) }
+}
+
+fn property(name: &str) -> MemberStep {
+    MemberStep { arguments: None, ..call(name) }
+}
+
+fn lambda_parameter(index: usize, count: usize) -> StepKind {
+    StepKind::LambdaParameter(fg_extension::LambdaParameter { function: 0, index, count, otherwise: None })
+}
+
+#[test]
+fn a_chain_goes_through_the_functions_of_libraries() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = with_pages(dir.path());
+    let receiver = |name: &str| with_lambda(name, StepKind::LambdaReceiver { function: 0 });
+    for (type_name, step, expected) in [
+        ("web.Page", receiver("web.change"), Some("web.PageDsl<kotlin.Int>")),
+        ("web.Page", receiver("web.api.change"), None),
+        ("web.Page", MemberStep { arguments: Some(1), ..call("web.change") }, Some("web.Page")),
+        ("web.Page", MemberStep { arguments: Some(1), ..call("web.api.change") }, Some("kotlin.String")),
+        // By its name alone it is not known which one it is.
+        ("web.Page", MemberStep { arguments: Some(1), ..call("change") }, None),
+        ("web.Page", MemberStep { arguments: Some(0), ..call("web.shown") }, Some("web.Page")),
+        ("kotlin.String", property("web.title"), Some("web.Page")),
+        ("kotlin.collections.List<Order>", receiver("web.table"), Some("web.Page")),
+        ("kotlin.collections.List<Order>", with_lambda("web.table", lambda_parameter(0, 1)), Some("Order")),
+        ("kotlin.collections.List<Order>", with_lambda("web.table", StepKind::Member), Some("web.Table<Order>")),
+        // Kotlin's own view of a class tells what `this` is, and the class file
+        // of none here has a member.
+        ("web.PageDsl<kotlin.Int>", receiver("head"), Some("web.Table<kotlin.Int>")),
+        ("web.PageDsl<kotlin.Int>", property("lang"), Some("kotlin.String")),
+        ("web.PageDsl<kotlin.Int>", MemberStep { arguments: Some(0), ..call("last") }, Some("kotlin.Int")),
+        ("web.Table<Order>", property("rows"), Some("kotlin.collections.List<Order>")),
+        // What a file calls on nothing, by what it imports.
+        ("static web.page", receiver("page"), Some("web.PageDsl<kotlin.String>")),
+        ("static web.*", MemberStep { arguments: Some(1), ..call("page") }, Some("web.Page")),
+        ("static web.api.*", receiver("page"), None),
+        ("static ", receiver("page"), None),
+        ("static web.*|web.api.pageOf", MemberStep { arguments: Some(0), ..call("pageOf") }, Some("web.Page")),
+        ("static web.api.pageOf", MemberStep { arguments: Some(1), ..call("pageOf") }, Some("kotlin.String")),
+    ] {
+        let told = library.member_type(KOTLIN, type_name, &step).map(|(written, _)| written);
+        assert_eq!(told.as_deref(), expected, "{type_name} {}", step.name);
+    }
+}
+
+#[test]
+fn a_class_of_a_kotlin_library_has_what_kotlin_sees_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = with_pages(dir.path());
+
+    // `inside` is for a `String` where `this` is a `PageDsl`.
+    let expected = ["head(String, Table<Int>.() -> Unit): ", "lang: String?", "last(): Int"];
+    assert_eq!(listed(&library, "web.PageDsl<kotlin.Int>", MemberView::Outside), expected);
+    let named = |type_name: &str, view: MemberView, name: &str| -> Vec<String> {
+        library.overloads(KOTLIN, type_name, view, name).into_iter().map(written).collect()
+    };
+    assert_eq!(named("web.PageDsl<kotlin.Int>", MemberView::Outside, "head"), expected[..1]);
+    assert_eq!(named("static web.*", MemberView::Inside, "pageOf"), ["pageOf(): Page", "pageOf(String...): Page"]);
+    assert_eq!(named("static web.api.pageOf", MemberView::Inside, "pageOf"), ["pageOf(Int): String"]);
+}
+
+#[test]
+fn a_word_may_name_a_function_of_a_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = with_pages(dir.path());
+    let names = |typed: &str| -> Vec<(String, MemberKind)> {
+        library.names(KOTLIN, typed, 30).into_iter().map(|free| (free.qualified_name, free.member.kind)).collect()
+    };
+    let function = |name: &str| (name.to_string(), MemberKind::Method);
+
+    // Nothing of what the library keeps to itself, nor what extends a type.
+    assert_eq!(names("pag"), ["web.page", "web.api.pageOf", "web.pageOf"].map(function));
+    assert_eq!(names("chan"), []);
+    // The function called like a type is not offered besides it.
+    let types: Vec<_> = names("Pag").into_iter().filter(|(name, _)| name == "web.Page").collect();
+    assert_eq!(types, [("web.Page".to_string(), MemberKind::Type)]);
+    assert_eq!(names("Tex"), [function("web.Text")]);
+    assert!(library.names(JAVA, "page", 30).is_empty());
+}
+
+/// With `FOXGARDEN_JDK` a JDK's home and `FOXGARDEN_JARS` jars joined by `:`,
+/// `kotlin-stdlib`, `spring-security-config`, `spring-web`,
+/// `spring-data-commons`, `spring-boot` and `kotlinx-coroutines-core-jvm` among
+/// them.
+#[test]
+#[ignore = "needs real libraries"]
+fn real_libraries_tell_their_functions() {
+    let home = PathBuf::from(std::env::var("FOXGARDEN_JDK").expect("FOXGARDEN_JDK"));
+    let jars: Vec<PathBuf> = std::env::var("FOXGARDEN_JARS").expect("FOXGARDEN_JARS").split(':').map(PathBuf::from).collect();
+    let library = JvmLibrary::open(Path::new(""), &jars, || vec![home.clone()]).unwrap();
+    const HTTP: &str = "org.springframework.security.config.annotation.web.builders.HttpSecurity";
+    const DSL: &str = "org.springframework.security.config.annotation.web.HttpSecurityDsl";
+    const RESPONSE: &str = "org.springframework.web.client.RestClient.ResponseSpec";
+    const FLOW: &str = "kotlinx.coroutines.flow.Flow<Order>";
+    const SCOPE: &str = "kotlinx.coroutines.CoroutineScope";
+    let receiver = |name: &str| with_lambda(name, StepKind::LambdaReceiver { function: 0 });
+    let given = |name: &str, count: usize| MemberStep { arguments: Some(count), ..call(name) };
+    let typed = |name: &str| MemberStep { type_arguments: vec!["Order".to_string()], ..given(name, 0) };
+    for (type_name, step, expected) in [
+        (HTTP, receiver("org.springframework.security.config.annotation.web.invoke"), DSL),
+        (DSL, receiver("csrf"), "org.springframework.security.config.annotation.web.CsrfDsl"),
+        (DSL, receiver("authorizeHttpRequests"), "org.springframework.security.config.annotation.web.AuthorizeHttpRequestsDsl"),
+        (RESPONSE, typed("org.springframework.web.client.body"), "Order"),
+        ("org.springframework.data.repository.CrudRepository<Order, kotlin.Long>", given("org.springframework.data.repository.findByIdOrNull", 1), "Order"),
+        (SCOPE, receiver("kotlinx.coroutines.launch"), SCOPE),
+        (SCOPE, with_lambda("kotlinx.coroutines.launch", StepKind::Member), "kotlinx.coroutines.Job"),
+        (FLOW, with_lambda("kotlinx.coroutines.flow.map", lambda_parameter(0, 1)), "Order"),
+        (FLOW, given("kotlinx.coroutines.flow.toList", 0), "kotlin.collections.List<Order>"),
+        ("static kotlinx.coroutines.*", receiver("runBlocking"), SCOPE),
+        ("static org.springframework.boot.runApplication", typed("runApplication"), "org.springframework.context.ConfigurableApplicationContext"),
+        // One with `reified` types, which Java cannot call.
+        ("kotlin.collections.List<kotlin.Any>", typed("filterIsInstance"), "kotlin.collections.List<Order>"),
+    ] {
+        let told = library.member_type(KOTLIN, type_name, &step).map(|(written, _)| written);
+        assert_eq!(told.as_deref(), Some(expected), "{type_name} {}", step.name);
+    }
+    const SPEC: &str = "java.util.concurrent.ExecutorService";
+    for (type_name, given, not_given) in [
+        (HTTP, &["csrf", "authorizeHttpRequests", "sessionManagement"][..], &["build", "addFilter"][..]),
+        (DSL, &["csrf", "authorizeHttpRequests"], &["securityMatcher"]),
+        (SPEC, &["submit", "execute"], &["shutdown", "invokeAll"]),
+        ("kotlin.collections.List<kotlin.String>", &["filter", "map", "forEach", "sumOf", "first"], &["fold", "contains", "take", "plus"]),
+    ] {
+        let members = library.members(KOTLIN, type_name, MemberView::Outside).unwrap();
+        let takes_lambda = |name: &str| members.iter().any(|member| member.name == name && member.takes_lambda);
+        assert!(given.iter().all(|name| takes_lambda(name)), "{type_name}");
+        assert!(!not_given.iter().any(|name| takes_lambda(name)), "{type_name}");
+    }
+    let launch = library.extending(KOTLIN, SCOPE, Some("launch"));
+    assert!(launch.iter().any(|free| free.member.takes_lambda), "its context and its start have defaults");
+    for (typed, expected) in [("runA", "org.springframework.boot.runApplication"), ("runB", "kotlinx.coroutines.runBlocking"), ("measureTimeM", "kotlin.system.measureTimeMillis")] {
+        let names = library.names(KOTLIN, typed, 30);
+        assert!(names.iter().any(|free| free.qualified_name == expected), "{typed}: {names:?}");
+    }
 }

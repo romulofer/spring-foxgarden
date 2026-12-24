@@ -222,3 +222,10 @@ fun plain(data: Order): Order = data
     let depends = |name: &str, given: &[&str]| free_member_depends_on_arguments(KOTLIN, &tree, source, &free(name), &called(name, given));
     assert!(depends("ok", &["_"]) && !depends("plain", &["_"]) && !depends("second", &[]));
 }
+
+#[test]
+fn a_function_tells_whether_a_lambda_is_all_it_needs() {
+    let declared = members("fun order(by: Order.() -> Unit) = Order()\nfun Order.edit(id: Int = 1, by: () -> Unit) { }\nfun find(id: Int, by: () -> Unit) { }\nval by: () -> Unit = { }\n");
+    let given: Vec<&str> = declared.iter().filter(|free| free.member.takes_lambda).map(|free| free.member.name.as_str()).collect();
+    assert_eq!(given, ["order", "edit"]);
+}

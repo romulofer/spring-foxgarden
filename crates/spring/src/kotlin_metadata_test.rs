@@ -1,6 +1,6 @@
 use super::*;
-use crate::class_file::parse_kotlin_file;
-use crate::test_classes::{kotlin_builtins, kotlin_file};
+use crate::class_file::parse_kotlin;
+use crate::test_classes::{kotlin_builtins, kotlin_class, kotlin_file, kotlin_module};
 
 /// `fun <T> kotlin.Array<T>.first(kotlin.Int=): T?`
 fn written(callable: &Callable) -> String {
@@ -26,7 +26,7 @@ fn a_files_functions_are_read_with_their_types() {
         val size: kotlin.Int",
         &[],
     );
-    let file = parse_kotlin_file(&class).unwrap();
+    let file = parse_kotlin(&class).unwrap();
     let callables = package(&file.data, &file.strings).unwrap();
 
     assert_eq!(file.package, "kotlin.text");
@@ -71,7 +71,7 @@ fn a_function_tells_its_method() {
         fun kotlin.collections.List<kotlin.Int>.b(shop.Order): kotlin.String = bOfInt(Ljava/util/List;)Lx;",
         &[],
     );
-    let file = parse_kotlin_file(&class).unwrap();
+    let file = parse_kotlin(&class).unwrap();
     let methods: Vec<(String, String)> = package(&file.data, &file.strings).unwrap().into_iter().map(|callable| callable.method).collect();
 
     assert_eq!(
@@ -127,13 +127,68 @@ fn a_type_can_be_a_shared_one() {
 #[test]
 fn what_is_cut_short_is_read_as_far_as_it_goes() {
     let class = kotlin_file("kotlin/AKt", "fun kotlin.Int.a(): kotlin.Int\nfun kotlin.Int.b(): kotlin.Int", &[]);
-    let file = parse_kotlin_file(&class).unwrap();
+    let file = parse_kotlin(&class).unwrap();
     for end in 0..file.data.len() {
         let read = package(&file.data[..end], &file.strings).unwrap_or_default();
         assert!(read.len() <= 2);
     }
     for end in 0..class.len() {
-        assert_eq!(parse_kotlin_file(&class[..end]), None);
+        assert_eq!(parse_kotlin(&class[..end]), None);
     }
-    assert_eq!(parse_kotlin_file(&crate::test_classes::class("shop/Order\n a I")), None);
+    assert_eq!(parse_kotlin(&crate::test_classes::class("shop/Order\n a I")), None);
+}
+
+#[test]
+fn a_class_of_a_library_is_read() {
+    let file = kotlin_class(
+        "shop/Page$Head",
+        "class shop.Page.Head<T> : shop.Block<T>
+        fun table(vararg T, kotlin.Function1<this shop.Table<T>, kotlin.Unit> =): kotlin.Unit
+        val title: kotlin.String?",
+    );
+    let file = parse_kotlin(&file).unwrap();
+    assert!(file.is_class);
+    let class = class(&file.data, &file.strings).unwrap();
+
+    assert_eq!((class.name.as_str(), &class.supertypes[..]), ("shop.Page.Head", &["shop.Block<T>".to_string()][..]));
+    assert_eq!(
+        class.members.iter().map(written).collect::<Vec<_>>(),
+        ["table(T..., kotlin.Function1<this shop.Table<T>, kotlin.Unit>=): kotlin.Unit", "title: kotlin.String?"]
+    );
+}
+
+/// To the class file such a function takes one more value and gives any.
+#[test]
+fn a_suspend_function_is_a_type_of_its_own() {
+    let class = kotlin_file(
+        "shop/OrdersKt",
+        "fun a(suspend kotlin.Function3<this shop.Scope, kotlin.Int, kotlin.coroutines.Continuation<in shop.Order>, kotlin.Any?>): kotlin.Unit
+        fun b(suspend kotlin.Function1<kotlin.coroutines.Continuation<in kotlin.Unit>, kotlin.Any?>?): kotlin.Unit",
+        &[],
+    );
+    let file = parse_kotlin(&class).unwrap();
+    let callables = package(&file.data, &file.strings).unwrap();
+
+    assert_eq!(
+        callables.iter().map(written).collect::<Vec<_>>(),
+        [
+            "a(kotlin.coroutines.SuspendFunction2<this shop.Scope, kotlin.Int, shop.Order>): kotlin.Unit",
+            "b(kotlin.coroutines.SuspendFunction0<kotlin.Unit>?): kotlin.Unit",
+        ]
+    );
+    assert_eq!(callables[0].method.1, "(Lkotlin/jvm/functions/Function3;)V");
+}
+
+#[test]
+fn a_module_names_the_classes_with_functions() {
+    let file = kotlin_module(&["shop/api/OrdersKt", "shop/PagesKt"]);
+    let classes = ["shop/api/OrdersKt", "shop/PagesKt"].map(str::to_string);
+    assert_eq!(module(&file).unwrap(), classes);
+    // Without the flags, which came with Kotlin 1.4.
+    let old = [&[3u32, 1, 3, 0].map(u32::to_be_bytes).concat()[..], &file[20..]].concat();
+    assert_eq!(module(&old).unwrap(), classes);
+    for end in 0..file.len() {
+        assert!(module(&file[..end]).unwrap_or_default().len() <= 2);
+    }
+    assert_eq!(module(&[0xff; 40]), None);
 }

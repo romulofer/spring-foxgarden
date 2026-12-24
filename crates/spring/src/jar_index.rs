@@ -19,6 +19,9 @@ pub(crate) struct JarIndex {
     classes: Vec<Entry>,
     /// Those a file may import, until they are taken.
     names: Vec<String>,
+    /// The files that say which classes hold what Kotlin declares outside of
+    /// any.
+    kotlin_modules: Vec<Entry>,
 }
 
 struct Entry {
@@ -70,7 +73,7 @@ impl JarIndex {
                 continue;
             }
             let number = index.jars.len() as u32;
-            let Some(found) = entries(&jar, number, &class_name, &mut index.names) else { continue };
+            let Some(found) = entries(&jar, number, &class_name, &mut index) else { continue };
             index.classes.extend(found);
             index.jars.push(jar);
         }
@@ -82,6 +85,11 @@ impl JarIndex {
     /// The names of the classes a file may import, which it keeps no longer.
     pub fn take_names(&mut self) -> Vec<String> {
         std::mem::take(&mut self.names)
+    }
+
+    /// The content of each `META-INF/*.kotlin_module`.
+    pub fn kotlin_modules(&self) -> impl Iterator<Item = Vec<u8>> {
+        self.kotlin_modules.iter().filter_map(|entry| read(self.jars.get(entry.jar as usize)?, entry))
     }
 
     /// The class file of `class_name`, `java/util/Map$Entry`.
@@ -100,8 +108,9 @@ fn hash(name: &str) -> u64 {
 }
 
 /// What `jar`'s table of contents says of its classes, each named by
-/// `class_name`. Adds to `names` those a file may import.
-fn entries(jar: &Path, number: u32, class_name: impl Fn(&str) -> Option<String>, names: &mut Vec<String>) -> Option<Vec<Entry>> {
+/// `class_name`. Adds to `index` the names of those a file may import, and the
+/// jar's Kotlin modules.
+fn entries(jar: &Path, number: u32, class_name: impl Fn(&str) -> Option<String>, index: &mut JarIndex) -> Option<Vec<Entry>> {
     let mut file = File::open(jar).ok()?;
     let length = file.metadata().ok()?.len();
     // The end record, followed by a comment of up to 64 KB.
@@ -117,17 +126,23 @@ fn entries(jar: &Path, number: u32, class_name: impl Fn(&str) -> Option<String>,
         let length = |offset: usize| u16_at(&table, at + offset).map(usize::from);
         let (name_length, extra, comment) = (length(28)?, length(30)?, length(32)?);
         let name = table.get(at + ENTRY_SIZE..at + ENTRY_SIZE + name_length)?;
-        if let Some(name) = std::str::from_utf8(name).ok().and_then(&class_name) {
-            entries.push(Entry {
-                name: hash(&name),
+        let name = std::str::from_utf8(name).unwrap_or_default();
+        let entry = |name: &str| {
+            Some(Entry {
+                name: hash(name),
                 jar: number,
                 header: u32_at(&table, at + 42)?,
                 compressed_size: u32_at(&table, at + 20)?,
                 is_compressed: length(10)? != 0,
-            });
+            })
+        };
+        if let Some(name) = class_name(name) {
+            entries.push(entry(&name)?);
             if is_offered(&name) {
-                names.push(name);
+                index.names.push(name);
             }
+        } else if name.starts_with("META-INF/") && name.ends_with(".kotlin_module") {
+            index.kotlin_modules.push(entry(name)?);
         }
         at += ENTRY_SIZE + name_length + extra + comment;
     }

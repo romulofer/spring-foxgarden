@@ -863,6 +863,23 @@ fn this_in_a_kotlin_lambda_is_what_the_projects_function_gives_it() {
     }
 }
 
+/// `http { }` calls the `invoke` of a value, unless a function has its name.
+#[test]
+fn a_value_called_with_a_lambda_is_invoked() {
+    let shop = "class Shop(val http: Http) {\n    class Http {\n        operator fun invoke(by: Dsl.() -> Unit) { }\n    }\n    class Dsl(val color: Color) {\n        fun both(by: Dsl.() -> Unit) { }\n    }\n    class Color(val shade: Shade)\n    class Shade\n    fun both(by: Color.() -> Unit) { }\n    fun go(own: Http, both: Http, any: Any) {\n        BODY\n    }\n}\n";
+    for (body, expected) in [
+        ("http { this.y }", Some("Shop.Dsl")),
+        ("own { color.y }", Some("Shop.Color")),
+        ("own { color.shade.y }", Some("Shop.Shade")),
+        ("val it = own\n it { this.y }", Some("Shop.Dsl")),
+        ("both { this.y }", Some("Shop.Color")),
+        ("own { both { this.y } }", Some("Shop.Dsl")),
+        ("any { this.y }", Some("Shop")),
+    ] {
+        assert_eq!(followed_in(KOTLIN, shop, body).as_deref(), expected, "{body}");
+    }
+}
+
 /// Each may be given to a function of any of those around it.
 #[test]
 fn many_lambdas_in_each_other_are_given_up() {
@@ -1035,13 +1052,13 @@ fn a_call_is_of_what_the_file_names_or_imports() {
         // What it is given may tell its type arguments.
         ("java.io.File(\"a\")", expected("File", &["java.io.File"], "File")),
         ("mock(Shop::class.java)", expected("Mockito", &["org.mockito.Mockito"], "mock")),
-        ("listOf(1)", expected("Shop", &["static "], "listOf")),
-        ("name.apply { listOf(1).first()", expected("", &["static "], "listOf first")),
+        ("listOf(1)", expected("Shop", &["static java.util.*"], "listOf")),
+        ("name.apply { listOf(1).first()", expected("", &["static java.util.*"], "listOf first")),
         ("(1 to 2)", expected("", &["static "], "to")),
     ] {
         assert_eq!(found(KOTLIN, body, ".HERE"), answer, "{body}");
     }
-    assert_eq!(found(KOTLIN, "listOf(1)", ".THERE"), expected("", &["static "], "listOf"));
+    assert_eq!(found(KOTLIN, "listOf(1)", ".THERE"), expected("", &["static java.util.*"], "listOf"));
 }
 
 #[test]

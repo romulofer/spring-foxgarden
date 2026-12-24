@@ -19,7 +19,7 @@ fn a_functions_type_tells_what_it_takes_and_gives() {
         ("Comparator<Order>", Some(&["Order", "Order"]), None),
         ("kotlin.Function2<Order, Int, Line>", Some(&["Order", "Int"]), None),
         ("Customizer<Order>", None, None),
-        ("Runnable", None, None),
+        ("Runnable", Some(&[]), None),
         ("List<(Order) -> Line>", None, None),
         ("(Order", None, None),
     ] {

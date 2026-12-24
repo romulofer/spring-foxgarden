@@ -22,7 +22,7 @@ pub(crate) fn constructors(language_id: &str, tree: &Tree, source: &str, type_na
     let Some((name, all)) = found.and_then(|(node, all)| Some((declared_name(node, source)?, all))) else {
         return Vec::new();
     };
-    all.into_iter().map(|params| MethodSignature { name: name.clone(), return_type: String::new(), params }).collect()
+    all.into_iter().map(|params| MethodSignature { name: name.clone(), return_type: String::new(), params, takes_lambda: false }).collect()
 }
 
 type Parameters = Vec<(String, String)>;

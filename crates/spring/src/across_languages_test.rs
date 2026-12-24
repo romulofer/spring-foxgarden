@@ -232,3 +232,20 @@ fn constructors_are_written_in_the_readers_language() {
     let kotlin = "class Order(id: Int, name: String?, vararg tags: Long)";
     assert_eq!(listed(KOTLIN, kotlin, "Order", MemberView::Constructors), ["Order(int, String, long...): "]);
 }
+
+#[test]
+fn a_java_method_that_takes_a_function_is_given_a_lambda_in_kotlin() {
+    let source = "class Orders {
+    void each(Consumer<Order> by) { }
+    void start(Runnable by) { }
+    void edit(int id, Consumer<Order> by) { }
+    void add(Order order) { }
+}
+";
+    let tree = parse(JAVA, source);
+    let members = type_members(KOTLIN, JAVA, &tree, source, "Orders", MemberView::Outside);
+    let given: Vec<&str> = members.iter().filter(|member| member.takes_lambda).map(|member| member.name.as_str()).collect();
+    assert_eq!(given, ["each", "start"]);
+    let to_itself = code_model::type_members(JAVA, &tree, source, "Orders", MemberView::Outside);
+    assert!(!to_itself.iter().any(|member| member.takes_lambda));
+}

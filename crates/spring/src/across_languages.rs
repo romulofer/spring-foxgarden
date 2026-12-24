@@ -7,6 +7,7 @@ use tree_sitter::{Node, Tree};
 
 use crate::code_model::{self, Model};
 use crate::fields::record_components;
+use crate::function_types::values_of_function;
 use crate::identifier_type::{child_by_kind, receiver_type_node, type_body_kotlin};
 use crate::jvm_library::{kotlin_property, shown};
 use crate::kotlin_members::{
@@ -126,7 +127,7 @@ impl Seen {
         read_only: bool,
         told_by: ToldBy,
     ) -> Self {
-        let member = TypeMember { name: name.to_string(), kind, type_text, params, read_only, is_common: false };
+        let member = TypeMember { name: name.to_string(), kind, type_text, params, read_only, is_common: false, takes_lambda: false };
         Self { member, told_by }
     }
 }
@@ -205,7 +206,8 @@ fn java_seen_from_kotlin(tree: &Tree, source: &str, type_name: &str, view: Membe
             }
             None => {
                 let params = member.params.iter().map(|(type_, name)| (shown(type_, true), name.clone())).collect();
-                Seen { member: TypeMember { type_text, params, ..member.clone() }, told_by: ToldBy::Itself }
+                let takes_lambda = matches!(&member.params[..], [(type_, _)] if values_of_function(type_).is_some());
+                Seen { member: TypeMember { type_text, params, takes_lambda, ..member.clone() }, told_by: ToldBy::Itself }
             }
         });
     }

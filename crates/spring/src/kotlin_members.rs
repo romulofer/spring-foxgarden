@@ -11,6 +11,7 @@ use crate::identifier_type::{
     is_property_named, property_declaration_type, property_value, receiver_type_node, type_body_kotlin,
 };
 use crate::fields::FieldInfo;
+use crate::function_types::values_of_function;
 use crate::methods::{MethodSignature, simple_name};
 use crate::static_members::implicit_enum_methods;
 use crate::type_names::{KOTLIN_TYPES, declared_name};
@@ -281,13 +282,32 @@ pub(crate) fn kotlin_function_signature(node: Node, source: &str, unfiltered: bo
 
     let params_node = child_by_kind(node, "function_value_parameters")?;
     let mut cursor = params_node.walk();
-    let given = params_node.named_children(&mut cursor).collect();
+    let given: Vec<Node> = params_node.named_children(&mut cursor).collect();
 
     Some(MethodSignature {
         name: source[name_node.byte_range()].to_string(),
         return_type,
+        takes_lambda: takes_lambda(&given, source),
         params: kotlin_parameters(given, source),
     })
+}
+
+/// Whether a function is all that has to be given for the parameters in `list`,
+/// the children of a function's: the last of them, the others having a default
+/// or being a `vararg`.
+fn takes_lambda(list: &[Node], source: &str) -> bool {
+    let Some(last) = list.last().filter(|last| last.kind() == "parameter") else { return false };
+    let (_, type_) = identifier_and_type_children(*last);
+    let is_function = type_.is_some_and(|type_| values_of_function(&source[type_.byte_range()]).is_some());
+    // Its modifiers come before a parameter, its default after it.
+    let is_vararg = |at: usize| {
+        let before = at.checked_sub(1).map(|before| list[before]).filter(|before| before.kind() == "parameter_modifiers");
+        before.is_some_and(|modifiers| source[modifiers.byte_range()].split_whitespace().any(|modifier| modifier == "vararg"))
+    };
+    let has_default = |at: usize| !matches!(list[at + 1].kind(), "parameter" | "parameter_modifiers");
+    let at_last = list.len() - 1;
+    let mut others = (0..at_last).filter(|at| list[*at].kind() == "parameter");
+    is_function && !is_vararg(at_last) && others.all(|at| has_default(at) || is_vararg(at))
 }
 
 /// The type and name of each parameter among the children of a function's or a

@@ -13,6 +13,8 @@ pub struct MethodSignature {
     pub return_type: String,
     /// `(type, name)` per parameter, in declaration order.
     pub params: Vec<(String, String)>,
+    /// `TypeMember::takes_lambda`
+    pub takes_lambda: bool,
 }
 
 /// The class declaration whose body contains `cursor_byte`, if any — the
@@ -110,6 +112,7 @@ pub(crate) fn method_signature(node: Node, source: &str) -> Option<MethodSignatu
         name: source[name_node.byte_range()].to_string(),
         return_type: source[type_node.byte_range()].to_string(),
         params: parameters(params_node, source),
+        takes_lambda: false,
     })
 }
 
@@ -208,6 +211,7 @@ fn methods_without(tree: &Tree, source: &str, type_name: &str, hidden: &[&str]) 
             name: component.name,
             return_type: component.java_type,
             params: Vec::new(),
+            takes_lambda: false,
         })
         .collect();
     methods.extend(declared);

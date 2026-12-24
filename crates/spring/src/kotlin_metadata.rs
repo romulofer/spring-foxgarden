@@ -1,15 +1,20 @@
 //! What Kotlin's compiler writes of the declarations it compiled, for itself:
 //! the `@Metadata` of a class file, and the `.kotlin_builtins` files of the
 //! standard library, which are all there is of `String` or `List`. Both hold
-//! the same messages, in Protocol Buffers' format.
+//! the same messages, in Protocol Buffers' format, and so does the
+//! `.kotlin_module` of a jar, which says where to look for functions.
 //!
 //! A type is written here as in Kotlin's source with every name in full, a
 //! function type by its class: `kotlin.Function1<T, kotlin.Boolean>`, with
-//! `library_types::THIS` before the first argument when that one is `this`.
+//! `library_types::THIS` before the first argument when that one is `this`. A
+//! `suspend` function's is `kotlin.coroutines.SuspendFunction1`.
 
 use crate::kotlin_names::java_name;
-use crate::library_types::THIS;
+use crate::library_types::{THIS, name_and_arguments, without_wildcard};
 use crate::type_signature::TypeArguments;
+
+/// How the class of a `suspend` function's type starts.
+pub(crate) const SUSPEND_FUNCTION: &str = "kotlin.coroutines.SuspendFunction";
 
 /// The bound of a type parameter that is declared without one.
 pub(crate) const ANY: &str = "kotlin.Any?";
@@ -52,11 +57,36 @@ pub(crate) struct Argument {
 /// The functions and properties a file declares outside of a class, from the
 /// `d1` and `d2` of its class's `@Metadata`.
 pub(crate) fn package(data: &[u8], strings: &[String]) -> Option<Vec<Callable>> {
+    let (names, package) = of_class_file(data, strings)?;
+    Some(Scope::new(&names, package).callables(package, 3, 4))
+}
+
+/// The class whose class file has `d1` and `d2` in its `@Metadata`.
+pub(crate) fn class(data: &[u8], strings: &[String]) -> Option<Class> {
+    let (names, class) = of_class_file(data, strings)?;
+    Some(class_of(&names, class))
+}
+
+fn of_class_file<'a>(data: &'a [u8], strings: &'a [String]) -> Option<(Names<'a>, Message<'a>)> {
     let mut reader = Reader { bytes: data };
     let length = reader.number()?;
     let records = Message(reader.take(length)?);
-    let names = Names::of_class_file(records, strings);
-    Some(Scope::new(&names, Message(reader.bytes)).callables(Message(reader.bytes), 3, 4))
+    Some((Names::of_class_file(records, strings), Message(reader.bytes)))
+}
+
+/// The classes that hold what the module of a `.kotlin_module` file declares
+/// outside of any, by the names of their files.
+pub(crate) fn module(file: &[u8]) -> Option<Vec<String>> {
+    let number = |at: usize| Some(u32::from_be_bytes(file.get(at..at + 4)?.try_into().ok()?));
+    // The version, as a count and its numbers, and flags since Kotlin 1.4.
+    let count = usize::try_from(number(0)?).ok().filter(|count| (2..=8).contains(count))?;
+    let has_flags = (number(4)?, number(8)?) >= (1, 4);
+    let content = Message(file.get(4 * (1 + count + usize::from(has_flags))..)?);
+    let classes = content.messages(1).flat_map(|package| {
+        let name = package.texts(1).concat().replace('.', "/");
+        package.texts(2).into_iter().map(move |class| if name.is_empty() { class } else { format!("{name}/{class}") })
+    });
+    Some(classes.collect())
 }
 
 /// The classes of a `.kotlin_builtins` file.
@@ -261,6 +291,17 @@ impl<'a> Scope<'a> {
             }
         });
         let mut arguments: Vec<String> = if depth < MAX_DEPTH { arguments.collect() } else { Vec::new() };
+        // `suspend (T) -> R`, a `(T, Continuation<R>) -> Any?` to the class
+        // file.
+        if type_.number(1).unwrap_or(0) & 1 != 0
+            && let [.., continuation, _] = &arguments[..]
+            && let Some((_, result)) = name_and_arguments(continuation)
+        {
+            let result = without_wildcard(result[0]).to_string();
+            arguments.truncate(arguments.len() - 2);
+            written = format!("{SUSPEND_FUNCTION}{}", arguments.len());
+            arguments.push(result);
+        }
         // What the compiler marks `T.() -> R` with, which is a `(T) -> R` else.
         let mut marks = type_.messages(100).filter_map(|mark| mark.number(1));
         if let Some(first) = arguments.first_mut().filter(|_| marks.any(|mark| self.names.class(mark) == "kotlin.ExtensionFunctionType")) {
@@ -346,6 +387,9 @@ fn descriptor_of(type_: &str) -> String {
         && let Some((letter, _)) = PRIMITIVES.iter().find(|(_, primitive)| *primitive == element)
     {
         return format!("[{letter}");
+    }
+    if let Some(count) = name.strip_prefix(SUSPEND_FUNCTION).and_then(|count| count.parse::<usize>().ok()) {
+        return format!("Lkotlin/jvm/functions/Function{};", count + 1);
     }
     if let Some(function) = name.strip_prefix("kotlin.").filter(|name| name.starts_with("Function")) {
         return format!("Lkotlin/jvm/functions/{function};");
