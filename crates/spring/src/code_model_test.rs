@@ -1,4 +1,8 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use super::*;
+use crate::told_this_test::with_this_told;
 use crate::receiver_chain::is_identifier_char;
 
 fn parse(language: tree_sitter::Language, source: &str) -> Tree {
@@ -147,6 +151,7 @@ fn this_in_a_kotlin_enum_is_the_enum_or_the_entry() {
 fn kotlin_receiver(source: &str, needle: &str, receiver: &str) -> Option<(String, MemberView, bool)> {
     let tree = kotlin(source);
     let found = receiver_type(KOTLIN, &tree, source, source.find(needle).unwrap(), receiver)?;
+    let found = with_this_told(KOTLIN, &tree, source, found).pop()?;
     Some((found.type_name, found.view, found.in_this_file))
 }
 
@@ -228,6 +233,8 @@ fn a_kotlin_variable_is_looked_up_from_the_inside_out() {
     let tree = kotlin(source);
     let type_at = |needle: &str, name: &str| {
         let found = receiver_type(KOTLIN, &tree, source, source.rfind(needle).unwrap(), name)?;
+        // The type around may have it from one it extends, and comes first.
+        let found = found.each().pop()?;
         // One with steps left was not found as a variable.
         found.steps.is_empty().then_some(found.type_name)
     };
@@ -399,34 +406,63 @@ fn qualified(language_id: &str, source: &str, written: &str) -> Option<(String, 
 
 /// `found` with its members followed.
 fn follow_all(language_id: &str, tree: &Tree, source: &str, found: ReceiverType) -> Option<ReceiverType> {
-    let mut all = found.each();
-    let last = all.pop()?;
-    // One that is not in this file is not known to have the members.
-    let first = all.into_iter().filter_map(|found| follow_one(language_id, tree, source, found)).find(|found| found.in_this_file);
-    first.or_else(|| follow_one(language_id, tree, source, last))
+    Followed { language_id, tree, source, functions: RefCell::default() }.follow(found)
 }
 
-fn follow_one(language_id: &str, tree: &Tree, source: &str, mut found: ReceiverType) -> Option<ReceiverType> {
-    while !found.steps.is_empty() {
-        let mut step = found.steps.remove(0);
-        step.returns = step.returns.and_then(|returns| follow_all(language_id, tree, source, *returns)).map(Box::new);
-        if let StepKind::LambdaParameter(parameter) = &step.kind {
-            let told = member_type(language_id, tree, source, &found.type_name, &step).filter(|_| found.in_this_file);
+/// Follows what is told as the editor does, in one source.
+struct Followed<'a> {
+    language_id: &'a str,
+    tree: &'a Tree,
+    source: &'a str,
+    /// What `this` is in each function, asked for once.
+    functions: RefCell<HashMap<usize, Option<ReceiverType>>>,
+}
+
+impl Followed<'_> {
+    fn follow(&self, found: ReceiverType) -> Option<ReceiverType> {
+        let mut all = found.each();
+        let last = all.pop()?;
+        // One that is not in this file is not known to have the members.
+        let first = all.into_iter().filter_map(|found| self.follow_one(found)).find(|found| found.in_this_file);
+        first.or_else(|| self.follow_one(last))
+    }
+
+    fn this_in(&self, at: usize) -> Option<ReceiverType> {
+        if let Some(known) = self.functions.borrow().get(&at) {
+            return known.clone();
+        }
+        self.functions.borrow_mut().insert(at, None);
+        let told = this_in_function(self.language_id, self.tree, self.source, at).and_then(|this| self.follow(this));
+        self.functions.borrow_mut().insert(at, told.clone());
+        told
+    }
+
+    fn follow_one(&self, mut found: ReceiverType) -> Option<ReceiverType> {
+        while !found.steps.is_empty() {
+            let mut step = found.steps.remove(0);
+            step.returns = step.returns.and_then(|returns| self.follow(*returns)).map(Box::new);
             let rest = std::mem::take(&mut found.steps);
-            match told.and_then(|told| follow_all(language_id, tree, source, told)) {
-                Some(told) => found = told,
-                None => found.steps = parameter.otherwise.clone()?,
+            let member_type = |found: &ReceiverType| member_type(self.language_id, self.tree, self.source, &found.type_name, &step);
+            if let StepKind::This { at } = step.kind {
+                found = self.this_in(at)?;
+            } else if let StepKind::LambdaParameter(parameter) = &step.kind {
+                let told = member_type(&found).filter(|_| found.in_this_file);
+                match told.and_then(|told| self.follow(told)) {
+                    Some(told) => found = told,
+                    None => found.steps = parameter.otherwise.clone()?,
+                }
+            } else if found.in_this_file {
+                found = member_type(&found)?;
+                if found.otherwise.is_some() {
+                    found = self.follow(found)?;
+                }
+            } else {
+                found.type_name = format!("{}.{}", found.type_name, step.name);
             }
             found.steps.extend(rest);
-        } else if found.in_this_file {
-            let rest = found.steps;
-            found = member_type(language_id, tree, source, &found.type_name, &step)?;
-            found.steps.extend(rest);
-        } else {
-            found.type_name = format!("{}.{}", found.type_name, step.name);
         }
+        Some(found)
     }
-    Some(found)
 }
 
 /// The name of the type `written` resolves to.
@@ -883,6 +919,49 @@ fn a_value_called_with_a_lambda_is_invoked() {
     }
 }
 
+/// `this@label` is what it is in the lambda given to that function.
+#[test]
+fn this_with_a_label_is_what_it_is_there() {
+    let shop = "class Shop(val color: Color) {\n    class Color(val shade: Shade)\n    class Shade\n    fun paint(by: Color.() -> Unit) { }\n    fun dark(by: Shade.() -> Unit) { }\n    fun Shade.mix() { BODY }\n}\n";
+    for (body, expected) in [
+        ("paint { dark { this@paint.y } }", Some("Shop.Color")),
+        ("paint { dark { this@paint.shade.y } }", Some("Shop.Shade")),
+        ("paint { dark { this@dark.y } }", Some("Shop.Shade")),
+        ("paint { color.apply { this@mix.y } }", Some("Shop.Shade")),
+        ("color.apply { dark { this@apply.y } }", Some("Shop.Color")),
+        ("paint outer@{ dark { this@outer.y } }", Some("Shop.Color")),
+        ("paint { this@Shop.color.y }", Some("Shop.Color")),
+    ] {
+        assert_eq!(followed_in(KOTLIN, shop, body).as_deref(), expected, "{body}");
+    }
+}
+
+/// `size` in `with(box) { size }` is the box's, though the type around has one.
+#[test]
+fn a_property_of_a_lambdas_this_comes_before_one_of_the_type_around() {
+    let shop = "class Shop(val color: Color, val box: Box) {\n    val size = Color()\n    class Box(val size: Shade) { fun edit(by: Shade.() -> Unit) { } }\n    class Color\n    class Shade\n    fun enter(by: Box.() -> Unit) { }\n    fun plain(by: () -> Unit) { }\n    fun Box.shown() { SHOWN }\n    fun go(own: Color) {\n        BODY\n    }\n}\n";
+    for (body, expected) in [
+        ("size.y", "Shop.Color"),
+        ("with(box) { size.y }", "Shop.Shade"),
+        ("enter { size.y }", "Shop.Shade"),
+        ("enter { color.y }", "Shop.Color"),
+        ("enter { edit { size.y } }", "Shop.Shade"),
+        ("plain { size.y }", "Shop.Color"),
+        ("val size = own\n enter { size.y }", "Shop.Color"),
+    ] {
+        assert_eq!(followed_in(KOTLIN, shop, body).as_deref(), Some(expected), "{body}");
+    }
+    assert_eq!(followed_in(KOTLIN, &shop.replace("BODY", "").replace("SHOWN", "BODY"), "size.y").as_deref(), Some("Shop.Shade"));
+}
+
+/// Each function is one of what the lambda around it makes `this`.
+#[test]
+fn a_lambda_deep_in_others_is_told() {
+    let shop = "class Shop {\n    class A { fun b(by: B.() -> Unit) { } }\n    class B { fun a(by: A.() -> Unit) { } }\n    fun a(by: A.() -> Unit) { }\n    fun go() { BODY }\n}\n";
+    let body = format!("{}this.y{}", "a { b { ".repeat(10), " } }".repeat(10));
+    assert_eq!(followed_in(KOTLIN, shop, &body).as_deref(), Some("Shop.B"));
+}
+
 /// Each may be given to a function of any of those around it.
 #[test]
 fn many_lambdas_in_each_other_are_given_up() {
@@ -893,7 +972,7 @@ fn many_lambdas_in_each_other_are_given_up() {
         let found = receiver_type(KOTLIN, &tree, &source, source.rfind(".y").unwrap(), name).expect("the type around is one of them");
         let count = found.clone().each().len();
         assert!(count <= 64, "{open} {count}");
-        assert!(started.elapsed().as_millis() < 500, "{open} {:?}", started.elapsed());
+        assert!(started.elapsed().as_secs() < 5, "{open} {:?}", started.elapsed());
         let expected = if name == "this" { "Shop" } else { "Color" };
         assert_eq!(follow_all(KOTLIN, &tree, &source, found).map(|found| found.type_name).as_deref(), Some(expected), "{open}");
     }

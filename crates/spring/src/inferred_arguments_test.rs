@@ -4,6 +4,7 @@ use tree_sitter::Tree;
 use crate::across_languages::member_type;
 use crate::code_model::{argument_type, member_depends_on_arguments, receiver_type};
 use crate::library_types::call;
+use crate::told_this_test::with_this_told;
 use crate::{JAVA, KOTLIN};
 
 fn parse(language_id: &str, source: &str) -> Tree {
@@ -28,7 +29,7 @@ fn value(written: &str) -> GivenValue {
         steps: Vec::new(),
         is_the_receivers: false, otherwise: None,
     };
-    GivenValue { range: 0..0, is_function, name, type_: (type_name != "_").then_some(type_) }
+    GivenValue { supertypes: Vec::new(), range: 0..0, is_function, name, type_: (type_name != "_").then_some(type_) }
 }
 
 fn called(name: &str, given: &[&str]) -> MemberStep {
@@ -102,6 +103,26 @@ fn a_java_methods_type_arguments_are_told_by_the_values_it_is_given() {
     let of_kotlin = |name: &str, given: &[&str]| told(KOTLIN, JAVA, JAVA_REPLY, "Reply", &called(name, given));
     assert_eq!(of_kotlin("ok", &["Int"]).as_deref(), Some("Reply<java.lang.Integer>"));
     assert_eq!(of_kotlin("ok", &["kotlin.String"]).as_deref(), Some("Reply<java.lang.Void>"));
+}
+
+#[test]
+fn a_value_counts_as_each_type_it_extends() {
+    let source = "package api;
+class Reply<T> {
+    static <T> Reply<T> of(Named<T> named) { return null; }
+    static Reply<Order> pick(Base one) { return null; }
+    static Reply<Line> pick(Other one) { return null; }
+}
+";
+    let given = |name: &str, supertypes: &[&str]| {
+        let supertypes = supertypes.iter().map(|supertype| supertype.to_string()).collect();
+        let step = MemberStep { arguments: Some(1), given: vec![GivenValue { supertypes, ..value("shop.Box<shop.Order>") }], ..call(name) };
+        told(JAVA, JAVA, source, "Reply", &step)
+    };
+    assert_eq!(given("of", &[]).as_deref(), Some("Reply"));
+    assert_eq!(given("of", &["shop.Base", "api.Named<shop.Order>"]).as_deref(), Some("Reply<shop.Order>"));
+    assert_eq!(given("pick", &[]), None);
+    assert_eq!(given("pick", &["shop.Other"]).as_deref(), Some("Reply<Line>"));
 }
 
 #[test]
@@ -391,6 +412,7 @@ class Reply<T>(val first: T, by: (T) -> Unit)
 class Page(title: String = \"\", by: Page.(Int) -> Unit)
 open class Held<T>(by: (T) -> Unit) { class Part(by: Part.(Line) -> Unit) }
 fun interface Rule { fun check(order: Order): Boolean }
+class Both<A, B>(by: (B) -> Unit)
 ";
     for (body, expected) in [
         ("Reply<Line>(line) { it.HERE }", Some("Line")),
@@ -409,6 +431,10 @@ fun interface Rule { fun check(order: Order): Boolean }
         ("} } class Mine : Held<Line>({ it.HERE }) { init {", Some("Line")),
         ("object : Held<Line>({ o -> o.HERE }) { }", Some("Line")),
         ("} } class Mine : Held<Line> { constructor() : super({ it.HERE }) {", Some("Line")),
+        ("} } interface Own { fun go(a: Order) }; class Mine : Own, Held<Line> { constructor() : super({ it.HERE }) {", Some("Line")),
+        ("run(Held<Line> { it.HERE })", Some("Line")),
+        ("run(Both<Int, Line> { it.HERE })", Some("Line")),
+        ("run(1, Both<Int, Line>({ it.HERE }))", Some("Line")),
     ] {
         assert_eq!(given_by_constructor(KOTLIN, source, body).as_deref(), expected, "{body}");
     }
@@ -431,6 +457,7 @@ fn a_lambdas_parameter_is_what_the_constructor_of_the_type_around_gives_it() {
         let source = source.replace("package shop;\n", "package shop;\nimport java.util.function.Consumer;\n");
         let tree = parse(language_id, &source);
         let found = receiver_type(language_id, &tree, &source, source.find(".HERE").unwrap(), "").expect(&source);
+        let found = with_this_told(language_id, &tree, &source, found).swap_remove(0);
         let given = member_type(language_id, language_id, &tree, &source, &found.type_name, &found.steps[0]);
         assert_eq!(given.map(|given| given.type_name).as_deref(), Some("Order"), "{source} {found:?}");
     }
@@ -443,7 +470,9 @@ fn given_by_constructor(language_id: &str, source: &str, body: &str) -> Option<S
         JAVA => format!("package shop;\nimport api.*;\nclass Till {{\n    void run(Line line) {{ {body}; }}\n}}\n"),
         _ => format!("package shop\nimport api.*\nclass Till {{\n    fun run(line: Line) {{ {body} }}\n}}\n"),
     };
-    let found = receiver_type(language_id, &parse(language_id, &written), &written, written.find(".HERE").unwrap(), "")?;
+    let tree = parse(language_id, &written);
+    let found = receiver_type(language_id, &tree, &written, written.find(".HERE").unwrap(), "")?;
+    let found = ReceiverType::first_of(with_this_told(language_id, &tree, &written, found))?;
     // Of a function given no `this`, it is the type around.
     if let Some(around) = found.otherwise.as_ref().filter(|_| body.contains("this")) {
         let declared = parse(language_id, source);

@@ -129,8 +129,8 @@ fn a_builder_has_a_method_per_field() {
     );
     let source = format!("import lombok.Builder;\n{code}");
     let tree = parse(&source);
-    assert_eq!(written(static_members(&tree, &source, "A").1), ["ABuilder<T> builder()"]);
-    assert_eq!(nested_types(&tree, &source, "A"), [("ABuilder".to_string(), "class")]);
+    assert_eq!(written(static_members(&tree, &source, "A", false).1), ["ABuilder<T> builder()"]);
+    assert_eq!(nested_types(&tree, &source, "A", false), [("ABuilder".to_string(), "class")]);
     assert_eq!(generated_type(&tree, &source, "A.ABuilder").as_deref(), Some("A.ABuilder"));
     assert_eq!(generated_type(&tree, &source, "A.Other"), None);
 }
@@ -158,7 +158,7 @@ fn a_builder_the_type_declares_gets_the_methods_it_lacks() {
     let code = "@Builder class A { String name; int size; static class ABuilder { ABuilder size(int a, int b) { return this; } } }";
     assert_eq!(methods("A.ABuilder", code), ["ABuilder size(int, int)", "ABuilder name(String)", "A build()"]);
     let source = format!("import lombok.Builder;\n{code}");
-    assert_eq!(nested_types(&parse(&source), &source, "A").len(), 1);
+    assert_eq!(nested_types(&parse(&source), &source, "A", false).len(), 1);
 }
 
 #[test]
@@ -204,13 +204,13 @@ fn english_plurals_have_the_singular_lombok_gives_them() {
 /// The constants and the methods `type_name` has by its name alone.
 fn statics(type_name: &str, code: &str) -> (Vec<String>, Vec<String>) {
     let source = format!("import lombok.*;\nimport lombok.experimental.*;\n{code}\n");
-    let (fields, methods) = static_members(&parse(&source), &source, type_name);
+    let (fields, methods) = static_members(&parse(&source), &source, type_name, false);
     (fields.into_iter().map(|field| format!("{} {}", field.java_type, field.name)).collect(), written(methods))
 }
 
 fn nested(type_name: &str, code: &str) -> Vec<(String, &'static str)> {
     let source = format!("import lombok.*;\nimport lombok.experimental.*;\n{code}\n");
-    nested_types(&parse(&source), &source, type_name)
+    nested_types(&parse(&source), &source, type_name, false)
 }
 
 #[test]
@@ -278,7 +278,7 @@ fn a_delegate_is_named_by_its_annotation_or_by_its_own_type() {
 #[test]
 fn a_utility_class_has_only_static_members() {
     let source = "import lombok.experimental.UtilityClass;\n@UtilityClass class A { int count; private int hidden; int twice(int x) { return x; } }";
-    let (fields, methods) = static_members(&parse(source), source, "A");
+    let (fields, methods) = static_members(&parse(source), source, "A", false);
     assert_eq!(fields.iter().map(|field| field.name.as_str()).collect::<Vec<_>>(), ["count"]);
     assert_eq!(written(methods), ["int twice(int)"]);
 }
@@ -307,8 +307,8 @@ fn unfinished_code_is_no_problem() {
         let tree = parse(typed);
         for type_name in ["Aé", "Aé.AéBuilder", "A", "B", "B.BBuilder", "B.Fields", ".", ""] {
             all_methods_in_type(&tree, typed, type_name);
-            static_members(&tree, typed, type_name);
-            nested_types(&tree, typed, type_name);
+            static_members(&tree, typed, type_name, false);
+            nested_types(&tree, typed, type_name, false);
             extended_builder(&tree, typed, type_name);
             field_name_constants(&tree, typed, type_name);
             if let Some(type_node) = JAVA_TYPES.find(&tree, typed, type_name) {

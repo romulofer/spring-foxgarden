@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use fg_extension::{FreeMember, GivenValue, LambdaParameter, MemberKind, MemberStep, MemberView, ReceiverType, StepKind, TypeMember, Visibility};
+use fg_extension::{FreeMember, GivenValue, LambdaParameter, MemberKind, MemberStep, MemberView, ReceiverType, StepKind, TypeMember, Visibility, split_name};
 use tree_sitter::{Node, Tree};
 
 use crate::KOTLIN;
@@ -16,8 +16,8 @@ use crate::kotlin_members::{has_private_modifier, kotlin_function_signature, kot
 use crate::kotlin_names::in_kotlin;
 use crate::kotlin_view::with_arguments;
 use crate::library_types::{UNKNOWN, holds_others, name_and_arguments};
-use crate::type_names::type_path;
-use crate::type_parameters::type_parameters;
+use crate::type_names::{KOTLIN_TYPES, starts_with_a_capital, type_path};
+use crate::type_parameters::{fill, type_parameters};
 use crate::type_signature::{TypeArguments, without_packages};
 
 /// The type every other one extends.
@@ -59,6 +59,34 @@ pub fn extended_type(member: &FreeMember, types: &[String]) -> Option<usize> {
     types.iter().position(|type_| member.extends.iter().any(|extended| is_one(type_, extended)))
 }
 
+/// `Extension::extending_member`
+pub fn extending_member(member: &FreeMember, types: &[String]) -> Option<TypeMember> {
+    if member.type_parameters.is_empty() || member.receiver.is_empty() {
+        return None;
+    }
+    let written = match member.type_parameters.contains(&member.receiver) {
+        true => in_full(types)?,
+        false => &types[extended_type(member, types)?],
+    };
+    let arguments = inferred_arguments::found_in(&member.type_parameters, &member.receiver, &in_kotlin(written));
+    let mut filled = member.member.clone();
+    fill(&mut filled, &arguments, KOTLIN);
+    Some(filled)
+}
+
+/// The first of `types`, by its name in full where a library has it.
+fn in_full(types: &[String]) -> Option<&String> {
+    let first = types.first()?;
+    let name = |written: &str| name_and_arguments(written).map_or(written, |(name, _)| name).to_string();
+    let is_it = |known: &&String| type_path(&name(known)) != name(known) && type_path(&name(known)) == type_path(&name(first));
+    Some(types.iter().find(is_it).unwrap_or(first))
+}
+
+/// The type that an extension's `written` names, without what is around it.
+fn extended(written: &str) -> &str {
+    written.trim_matches(['(', ')']).trim_end_matches('?').trim()
+}
+
 /// `Extension::free_member_type`
 pub fn free_member_type(
     language_id: &str,
@@ -80,8 +108,7 @@ pub fn free_member_type(
     if step.kind.is_of_function_given() {
         let called = called();
         let StepKind::LambdaReceiver { function } = called.kind else { return None };
-        let written = inferred_arguments::receiver(&[signature], &called, function)?;
-        return Some(model.receiver(model.type_named("", &written), MemberView::Outside));
+        return Some(model.receiver_taken("", &Vec::new(), inferred_arguments::receiver(&[signature], &called, function)?));
     }
     let value = match declared.free.member.kind {
         MemberKind::Method => child_by_kind(declared.node, "function_body").and_then(expression_after_equals),
@@ -97,7 +124,7 @@ pub fn free_member_type(
     if !type_text.is_empty() && !value.is_some_and(|value| is_told_by_creation(value, source, type_text)) {
         return Some(model.receiver(model.type_named("", type_text), MemberView::Outside));
     }
-    model.value_type(value?, MAX_VALUES)
+    model.value_type(value?, MAX_VALUES).map(|value| model.by_own_names(value))
 }
 
 /// `Extension::free_member_depends_on_arguments`
@@ -110,7 +137,13 @@ pub fn free_member_depends_on_arguments(language_id: &str, tree: &Tree, source: 
 }
 
 fn declaration_of<'a>(language_id: &str, tree: &'a Tree, source: &str, member: &FreeMember) -> Option<Declared<'a>> {
-    declared(language_id, tree, source).into_iter().find(|declared| {
+    let (within, _) = split_name(&member.qualified_name);
+    let type_name = type_path(within);
+    let declared = match starts_with_a_capital(&type_name) {
+        true => declared_in(language_id, tree, source, &type_name, |_| true),
+        false => declared(language_id, tree, source),
+    };
+    declared.into_iter().find(|declared| {
         let free = &declared.free;
         free.member == member.member && free.extends == member.extends
     })
@@ -119,8 +152,7 @@ fn declaration_of<'a>(language_id: &str, tree: &'a Tree, source: &str, member: &
 impl Declared<'_> {
     /// The type it extends, as written.
     fn extended<'s>(&self, source: &'s str) -> Option<&'s str> {
-        let written = &source[receiver_type_node(self.node)?.byte_range()];
-        Some(written.trim_matches(['(', ')']).trim_end_matches('?').trim())
+        Some(extended(&source[receiver_type_node(self.node)?.byte_range()]))
     }
 
     /// What it takes and gives. What it extends is the first value it takes.
@@ -139,13 +171,8 @@ impl Declared<'_> {
         let mut step = step.clone();
         let Some(extended) = self.extended(source) else { return step };
         let is_own = type_parameters(self.node, source).iter().any(|(name, _)| name == extended);
-        // `T` is the type itself, by its name in full where a library has it.
-        let name = |written: &str| name_and_arguments(written).map_or(written, |(name, _)| name).to_string();
-        let itself = types.first().map(|first| {
-            let in_full = |known: &&String| type_path(&name(known)) != name(known) && type_path(&name(known)) == type_path(&name(first));
-            types.iter().find(in_full).unwrap_or(first)
-        });
-        let type_ = if is_own { itself } else { extended_type(&self.free, types).and_then(|at| types.get(at)) };
+        // `T` is the type itself.
+        let type_ = if is_own { in_full(types) } else { extended_type(&self.free, types).and_then(|at| types.get(at)) };
         let type_ = type_.map(|type_name| ReceiverType {
             type_name: in_kotlin(type_name),
             source_name: String::new(),
@@ -156,7 +183,7 @@ impl Declared<'_> {
             is_the_receivers: false,
             otherwise: None,
         });
-        step.given.insert(0, GivenValue { range: 0..0, is_function: false, name: None, type_ });
+        step.given.insert(0, GivenValue { supertypes: Vec::new(), range: 0..0, is_function: false, name: None, type_ });
         step.arguments = Some(step.arguments.unwrap_or_default() + 1);
         match &mut step.kind {
             StepKind::LambdaParameter(LambdaParameter { function, .. }) | StepKind::LambdaReceiver { function } => *function += 1,
@@ -171,10 +198,47 @@ fn declared<'a>(language_id: &str, tree: &'a Tree, source: &str) -> Vec<Declared
         return Vec::new();
     };
     let root = tree.root_node();
-    let package = package_of(root, source).unwrap_or_default();
-    let mut cursor = root.walk();
-    let declarations = root.named_children(&mut cursor);
-    declarations.filter_map(|node| {
+    declared_by(&model, root, package_of(root, source).unwrap_or_default(), source, |_| true)
+}
+
+/// `Extension::member_extensions`
+pub fn member_extensions(language_id: &str, tree: &Tree, source: &str, type_name: &str) -> Vec<FreeMember> {
+    declared_in(language_id, tree, source, type_name, |node| receiver_type_node(node).is_some()).into_iter().map(|declared| declared.free).collect()
+}
+
+/// What the body of `type_name` declares, each named after the type: those that
+/// `is_wanted`, as the others need not be read then.
+fn declared_in<'a>(language_id: &str, tree: &'a Tree, source: &str, type_name: &str, is_wanted: impl Fn(Node) -> bool) -> Vec<Declared<'a>> {
+    let Some(model) = Model::of(language_id, tree, source).filter(|_| language_id == KOTLIN) else {
+        return Vec::new();
+    };
+    let type_name = name_and_arguments(type_name).map_or(type_name, |(name, _)| name);
+    let body = KOTLIN_TYPES.find(tree, source, type_name).and_then(|type_node| {
+        child_by_kind(type_node, "class_body").or_else(|| child_by_kind(type_node, "enum_class_body"))
+    });
+    let package = package_of(tree.root_node(), source).map(|package| format!("{package}.")).unwrap_or_default();
+    body.map(|body| declared_by(&model, body, &format!("{package}{}", type_path(type_name)), source, is_wanted)).unwrap_or_default()
+}
+
+/// What stands right in `scope`, a file or the body of a type called `within`.
+fn declared_by<'a>(model: &Model, scope: Node<'a>, within: &str, source: &str, is_wanted: impl Fn(Node) -> bool) -> Vec<Declared<'a>> {
+    let mut cursor = scope.walk();
+    let declarations = scope.named_children(&mut cursor);
+    // A file is gone through for each name, and many extend the same type.
+    let mut known: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut names_of = |node: Node, receiver: Node| {
+        let written = &source[receiver.byte_range()];
+        if !type_parameters(node, source).is_empty() {
+            return extended_names(model, node, written, source);
+        }
+        if let Some((_, names)) = known.iter().find(|(name, _)| *name == written) {
+            return names.clone();
+        }
+        let names = extended_names(model, node, written, source);
+        known.push((written, names.clone()));
+        names
+    };
+    declarations.filter(|node| is_wanted(*node)).filter_map(|node| {
         let (kind, name, type_text, params, read_only, lambda) = match kotlin_function_signature(node, source, true) {
             Some(function) => (MemberKind::Method, function.name, function.return_type, function.params, false, function.lambda),
             None => {
@@ -182,11 +246,13 @@ fn declared<'a>(language_id: &str, tree: &'a Tree, source: &str) -> Vec<Declared
                 (MemberKind::Field, property.name, property.java_type, Vec::new(), property.is_final, None)
             }
         };
-        let extends = receiver_type_node(node).map(|receiver| extended_names(&model, node, &source[receiver.byte_range()], source));
+        let extends = receiver_type_node(node).map(|receiver| names_of(node, receiver));
         let is_common = extends.as_ref().is_some_and(|names| names[0] == ANY);
         let free = FreeMember {
-            qualified_name: if package.is_empty() { name.clone() } else { format!("{package}.{name}") },
+            qualified_name: if within.is_empty() { name.clone() } else { format!("{within}.{name}") },
             member: TypeMember { name, kind, type_text: without_packages(&type_text), params, read_only, is_common, lambda },
+            receiver: receiver_type_node(node).map(|receiver| extended(&source[receiver.byte_range()]).to_string()).unwrap_or_default(),
+            type_parameters: type_parameters(node, source).into_iter().map(|(name, _)| name).collect(),
             extends: extends.unwrap_or_default(),
             visibility: if has_private_modifier(node, source) { Visibility::File } else { Visibility::Everywhere },
         };

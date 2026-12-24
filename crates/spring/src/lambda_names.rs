@@ -5,8 +5,9 @@ use fg_extension::TakenLambda;
 
 use crate::declared_names::names_for;
 use crate::function_types::named_values_of_function;
-use crate::library_types::without_wildcard;
+use crate::library_types::{holds_others, without_wildcard};
 use crate::snippets::keywords;
+use crate::type_names::{starts_with_a_capital, type_path};
 use crate::{JAVA, KOTLIN};
 
 /// Those whose values are named after nothing but their first letter.
@@ -19,7 +20,16 @@ const PLAIN: &[&str] = &[
 pub(crate) fn lambda_of(written: &str, after_others: bool) -> Option<TakenLambda> {
     let values = named_values_of_function(written)?;
     let (names, types): (Vec<&str>, Vec<&str>) = values.iter().map(|(name, type_)| (*name, type_.as_str())).unzip();
-    Some(TakenLambda { names: names_of_values(&names, &types), after_others })
+    Some(TakenLambda { names: names_of_values(&names, &types), after_others, told_by: String::new() })
+}
+
+/// The same where the declaration of the type may tell it when its name does
+/// not.
+pub(crate) fn lambda_told_by(written: &str, after_others: bool) -> Option<TakenLambda> {
+    let name = type_path(written);
+    let may_be_one = starts_with_a_capital(&name) && !PLAIN.contains(&name.as_str()) && !written.contains("->") && !holds_others(written);
+    let told_by = || TakenLambda { names: Vec::new(), after_others, told_by: name.clone() };
+    lambda_of(written, after_others).or_else(|| may_be_one.then(told_by))
 }
 
 /// The names of the parameters of a function that is given values of `types`,

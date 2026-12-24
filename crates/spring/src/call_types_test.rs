@@ -65,9 +65,18 @@ fn step_given(given: &[&str]) -> MemberStep {
             steps: Vec::new(),
             is_the_receivers: false, otherwise: None,
         };
-        GivenValue { range: 0..0, name: None, is_function: written.starts_with("->"), type_: (!matches!(*written, "_" | "->")).then_some(type_) }
+        GivenValue { supertypes: Vec::new(), range: 0..0, name: None, is_function: written.starts_with("->"), type_: (!matches!(*written, "_" | "->")).then_some(type_) }
     });
     MemberStep { arguments: Some(given.len()), given: given.collect(), ..call("f") }
+}
+
+#[test]
+fn a_value_of_a_type_of_the_project_counts_as_what_it_extends() {
+    let of_list = "<T:Ljava/lang/Object;>(Ljava/util/Collection<TT;>;)Ljava/util/Set<TT;>;";
+    let callees = || vec![Callee { variadic: None, type_: method_type(of_list, &Vec::new()).unwrap() }];
+    let mut step = step_given(&["shop.Orders"]);
+    step.given[0].supertypes = vec!["java.util.Collection<shop.Order>".to_string()];
+    assert_eq!(told(callees(), &step, &Zoo).flatten().as_deref(), Some("java.util.Set<shop.Order>"));
 }
 
 const ANY_OF: &str = "...<T:Ljava/lang/Object;>([TT;)Ljava/util/List<TT;>;";
@@ -186,7 +195,7 @@ fn a_lambdas_parameter_is_what_the_call_gives_it() {
 #[test]
 fn a_type_that_says_it_all_needs_no_values() {
     let callee = |signature: &str| Callee { type_: method_type(signature, &Vec::new()).unwrap(), variadic: None };
-    let given = vec![GivenValue { range: 0..1, name: None, is_function: false, type_: None }];
+    let given = vec![GivenValue { supertypes: Vec::new(), range: 0..1, name: None, is_function: false, type_: None }];
     let step = MemberStep { arguments: Some(1), given, ..call("f") };
     let depends = |signatures: &[&str], step: &MemberStep| {
         depends_on_arguments(&signatures.iter().map(|signature| callee(signature)).collect::<Vec<_>>(), step)

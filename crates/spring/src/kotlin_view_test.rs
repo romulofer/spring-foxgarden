@@ -198,7 +198,7 @@ fn a_call_gives_what_the_values_it_is_given_tell() {
     let dir = tempfile::tempdir().unwrap();
     let library = open(dir.path());
     let given = |name: &str, given: &[&str]| {
-        let given = given.iter().map(|written| GivenValue {
+        let given = given.iter().map(|written| GivenValue { supertypes: Vec::new(),
             range: 0..0,
             name: None,
             is_function: written.starts_with("->"),
@@ -301,7 +301,7 @@ fn the_real_standard_library_tells_its_types_members() {
         }
         assert!(!listed.iter().any(|listed| listed.starts_with("sumBy") || listed.starts_with("toUpperCase")), "{type_name}");
     }
-    let value = |type_name: &str| GivenValue {
+    let value = |type_name: &str| GivenValue { supertypes: Vec::new(),
         range: 0..0,
         is_function: false,
         name: None,
@@ -321,7 +321,7 @@ fn the_real_standard_library_tells_its_types_members() {
     assert_eq!(told.as_deref(), Some("kotlin.Pair<shop.Order, kotlin.Int>"));
     let of_lambda = |name: &str, before: &[&str], index: usize, count: usize| {
         let mut given: Vec<GivenValue> = before.iter().map(|type_name| value(type_name)).collect();
-        given.push(GivenValue { range: 0..0, is_function: true, name: None, type_: None });
+        given.push(GivenValue { supertypes: Vec::new(), range: 0..0, is_function: true, name: None, type_: None });
         let parameter = fg_extension::LambdaParameter { function: before.len(), index, count, otherwise: None };
         MemberStep { arguments: Some(given.len()), given, kind: StepKind::LambdaParameter(parameter), ..call(name) }
     };
@@ -434,6 +434,16 @@ fn with_pages(dir: &Path) -> JvmLibrary {
                 var lang: kotlin.String?",
             ),
         ),
+        (
+            "web/Screen.class",
+            kotlin_class(
+                "web/Screen",
+                "class web.Screen
+                constructor(kotlin.String =, kotlin.Function1<this web.PageDsl<kotlin.Int>, kotlin.Unit>)
+                constructor(kotlin.Int)",
+            ),
+        ),
+        ("web/Cell.class", kotlin_class("web/Cell", "class web.Cell<T>\nconstructor(T, kotlin.Function2<this web.Table<T>, T, kotlin.Unit>)")),
         ("web/Block.class", kotlin_class("web/Block", "class web.Block<B>\nfun last(): B")),
         // Java's.
         ("web/Page.class", class("web/Page\n getUrl ()Ljava/lang/String;")),
@@ -477,7 +487,7 @@ fn a_type_has_the_functions_of_libraries_to_import() {
 
 /// What `step` leads to in a call given one function as its last value.
 fn with_lambda(name: &str, kind: StepKind) -> MemberStep {
-    let given = vec![GivenValue { range: 0..0, is_function: true, name: None, type_: None }];
+    let given = vec![GivenValue { supertypes: Vec::new(), range: 0..0, is_function: true, name: None, type_: None }];
     MemberStep { arguments: Some(1), given, kind, ..call(name) }
 }
 
@@ -525,12 +535,55 @@ fn a_chain_goes_through_the_functions_of_libraries() {
     }
 }
 
+/// What the class file alone does not tell: `this`, and what has a default.
+#[test]
+fn a_constructor_of_a_kotlin_library_says_what_this_is_in_a_lambda() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = with_pages(dir.path());
+    let of_type = |type_name: &str| ReceiverType {
+        type_name: type_name.to_string(),
+        source_name: String::new(),
+        view: MemberView::Outside,
+        in_this_file: false,
+        library_names: Vec::new(),
+        steps: Vec::new(),
+        is_the_receivers: false,
+        otherwise: None,
+    };
+    let created = |name: &str, given: &[Option<&str>], kind: StepKind| {
+        let given = given.iter().map(|type_| GivenValue { supertypes: Vec::new(), range: 0..0, is_function: type_.is_none(), name: None, type_: type_.map(of_type) });
+        MemberStep { arguments: Some(given.len()), given: given.collect(), kind, ..call(name) }
+    };
+    let receiver = |function: usize| StepKind::LambdaReceiver { function };
+    for (type_name, step, expected) in [
+        ("web.Screen", created("<init>", &[None], receiver(0)), Some("web.PageDsl<kotlin.Int>")),
+        ("web.Screen", created("<init>", &[Some("kotlin.String"), None], receiver(1)), Some("web.PageDsl<kotlin.Int>")),
+        ("web.Cell", created("<init>", &[Some("kotlin.String"), None], receiver(1)), Some("web.Table<kotlin.String>")),
+        ("web.Cell", created("Cell", &[Some("kotlin.String"), None], StepKind::Creation), Some("web.Cell<kotlin.String>")),
+        ("web.Screen", created("<init>", &[None, None, None], receiver(0)), None),
+    ] {
+        let told = library.member_type(KOTLIN, type_name, &step).map(|(written, _)| written);
+        assert_eq!(told.as_deref(), expected, "{type_name} {step:?}");
+    }
+}
+
 #[test]
 fn a_class_of_a_kotlin_library_has_what_kotlin_sees_in_it() {
     let dir = tempfile::tempdir().unwrap();
     let library = with_pages(dir.path());
 
     // `inside` is for a `String` where `this` is a `PageDsl`.
+    let of_this = |type_name: &str, name: Option<&str>| -> Vec<String> {
+        let found = library.member_extensions(KOTLIN, "web.PageDsl<kotlin.Int>", type_name, name).into_iter();
+        found.map(|free| format!("{} {}", free.qualified_name, written(free.member))).collect()
+    };
+    assert_eq!(of_this("kotlin.String", None), ["web.PageDsl<kotlin.Int>.inside inside(): Int"]);
+    assert_eq!(of_this("kotlin.String", Some("outside")), [""; 0]);
+    assert_eq!(of_this("web.Page", None), [""; 0]);
+    let inside = MemberStep { arguments: Some(0), ..call("web.PageDsl<kotlin.Int>.inside") };
+    let told = library.member_type(KOTLIN, "kotlin.String", &inside).map(|(written, _)| written);
+    assert_eq!(told.as_deref(), Some("kotlin.Int"));
+
     let expected = ["head(String, Table<Int>.() -> Unit): ", "lang: String?", "last(): Int"];
     assert_eq!(listed(&library, "web.PageDsl<kotlin.Int>", MemberView::Outside), expected);
     let named = |type_name: &str, view: MemberView, name: &str| -> Vec<String> {
@@ -624,6 +677,20 @@ fn real_libraries_tell_their_functions() {
         let given: Vec<String> = members.iter().filter(|member| member.name == name).map(|member| as_written(&member.lambda)).collect();
         assert!(given.iter().any(|given| given == expected), "{type_name} {name}: {given:?}");
     }
+    // What only a `RouterFunctionDsl` has for a string.
+    const ROUTER: &str = "org.springframework.web.servlet.function.RouterFunctionDsl";
+    let nest = library.member_extensions(KOTLIN, ROUTER, "kotlin.String", Some("nest"));
+    assert_eq!(nest.iter().map(|free| as_written(&free.member.lambda)).collect::<Vec<_>>(), ["{ }"]);
+    let told = library.member_type(KOTLIN, "kotlin.String", &receiver(&nest[0].qualified_name)).map(|(written, _)| written);
+    assert_eq!(told.as_deref(), Some(ROUTER));
+    // A constructor's own `this`, and a companion that has a name.
+    let of_recursion = library.member_type(KOTLIN, "kotlin.DeepRecursiveFunction<kotlin.Int, kotlin.Long>", &with_lambda("<init>", StepKind::LambdaReceiver { function: 0 }));
+    assert!(of_recursion.as_ref().is_some_and(|(written, _)| written.starts_with("kotlin.DeepRecursiveScope<")), "{of_recursion:?}");
+    let random = library.members(KOTLIN, "kotlin.random.Random", MemberView::Static).unwrap();
+    assert!(random.iter().any(|member| member.name == "nextInt"));
+    let collect = library.members(KOTLIN, FLOW, MemberView::Outside).unwrap();
+    let collect: Vec<String> = collect.iter().filter(|member| member.name == "collect").map(|member| as_written(&member.lambda)).collect();
+    assert_eq!(collect, ["{ }"], "`FlowCollector` is a `fun interface` that suspends");
     let launch = library.extending(KOTLIN, SCOPE, Some("launch"));
     assert!(launch.iter().any(|free| as_written(&free.member.lambda) == "{ }"), "its context and its start have defaults");
     for (typed, expected) in [("runA", "org.springframework.boot.runApplication"), ("runB", "kotlinx.coroutines.runBlocking"), ("measureTimeM", "kotlin.system.measureTimeMillis")] {

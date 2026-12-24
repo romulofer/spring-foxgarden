@@ -124,7 +124,8 @@ impl KotlinLibrary {
             let file = parse_kotlin(&read()?).filter(|file| file.is_class)?;
             let mut class = class(&file.data, &file.strings)?;
             // One that extends another type is for those inside the class.
-            class.members.retain(|member| member.receiver.is_none() && file.deprecation(member) != Some(false));
+            class.members.retain(|member| file.deprecation(member) != Some(false));
+            (class.extensions, class.members) = class.members.into_iter().partition(|member| member.receiver.is_some());
             Some(Arc::new(class))
         });
         class.clone()

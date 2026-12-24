@@ -320,3 +320,24 @@ fn kotlin_properties_in_type_skips_private_properties_unless_unfiltered() {
     assert_eq!(outside, vec!["open", "shown"]);
     assert_eq!(kotlin_properties_in_type(&tree, source, "Foo", true).len(), 4);
 }
+
+/// As kotlin-language-server 1.3.13 writes them.
+#[test]
+fn a_function_a_server_describes_is_read() {
+    let told = |described: &str| described_function(described).map(|function| (function.name, function.params.len(), as_written(&function.lambda)));
+    for (described, name, params, lambda) in [
+        ("fun csrf(by: Dsl.() -> Unit): Unit", "csrf", 1, "{ }"),
+        ("fun pair(a: Int, by: (order: Order, Int) -> Boolean): Unit", "pair", 2, "() { order, i -> }"),
+        ("fun opt(a: Int = ..., by: (Order) -> Unit): Unit", "opt", 2, "{ }"),
+        ("inline fun <T> Iterable<T>.filterIndexed(predicate: (index: Int, T) -> Boolean): List<T>", "filterIndexed", 1, "{ index, t -> }"),
+        ("inline fun <T, C : MutableCollection<in T>> Iterable<T>.filterTo(destination: C, predicate: (T) -> Boolean): C", "filterTo", 2, "() { }"),
+        ("fun <T : Any> Iterable<T?>.filterNotNull(): List<T>", "filterNotNull", 0, ""),
+        ("fun hashCode(): Int", "hashCode", 0, ""),
+        ("fun charge(order: Order!): Unit", "charge", 1, ""),
+    ] {
+        assert_eq!(told(described), Some((name.to_string(), params, lambda.to_string())), "{described}");
+    }
+    for described in ["val size: Int", "class Order", "", "java.lang.String"] {
+        assert_eq!(told(described), None, "{described}");
+    }
+}

@@ -2,17 +2,28 @@
 //! a method of the type a chain leads to, of a type around, or what creates a
 //! value.
 
-use fg_extension::{CallTarget, MemberView, ReceiverType};
+use fg_extension::{CallTarget, MemberView, ReceiverType, split_name};
 use tree_sitter::Tree;
 
 use crate::code_model::{MAX_VALUES, Model, supertypes};
+use crate::imports::import_aliases;
 use crate::receiver_chain::{Link, callee_before, is_after_new, is_identifier_char};
 use crate::type_names::starts_with_a_capital;
 use crate::{JAVA, KOTLIN};
 
 /// `Extension::call_targets`
 pub fn call_targets(language_id: &str, tree: &Tree, source: &str, start: usize) -> Vec<CallTarget> {
-    targets(language_id, tree, source, start).unwrap_or_default()
+    let mut targets = targets(language_id, tree, source, start).unwrap_or_default();
+    let aliases = import_aliases(tree.root_node(), source, language_id);
+    if let Some(model) = Model::of(language_id, tree, source).filter(|_| !aliases.is_empty()) {
+        for target in &mut targets {
+            target.owner = model.by_own_names(target.owner.clone());
+            if let Some((path, _)) = aliases.iter().find(|(_, called)| *called == target.name) {
+                target.name = split_name(path).1.to_string();
+            }
+        }
+    }
+    targets
 }
 
 fn targets(language_id: &str, tree: &Tree, source: &str, start: usize) -> Option<Vec<CallTarget>> {
@@ -71,7 +82,7 @@ fn targets(language_id: &str, tree: &Tree, source: &str, start: usize) -> Option
         }
         // Its companion's, and what it has of those above it.
         if language_id == KOTLIN {
-            targets.push(method(model.receiver(type_name, MemberView::StaticWithInherited)));
+            targets.push(method(model.receiver(type_name, MemberView::StaticInside)));
         }
     }
     Some(targets)

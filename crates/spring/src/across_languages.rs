@@ -13,7 +13,7 @@ use crate::kotlin_members::{
     kotlin_function_signature, kotlin_member_property, kotlin_nested_types, modifiers_of, primary_constructor_parameters,
 };
 use crate::kotlin_names::{in_java_words, in_kotlin, known_everywhere};
-use crate::lambda_names::lambda_of;
+use crate::lambda_names::lambda_told_by;
 use crate::library_types::{call, name_and_arguments, name_in_full, without_wildcard};
 use crate::static_members::implicit_enum_methods;
 use crate::type_names::{JAVA_TYPES, KOTLIN_TYPES, declared_name};
@@ -88,11 +88,13 @@ pub fn member_type(
 fn with_known_names(reader: &str, language_id: &str, step: &MemberStep) -> MemberStep {
     let translated = |written: &str| if language_id == KOTLIN { in_kotlin(written) } else { in_java_words(written) };
     let mut step = step.clone();
-    for type_ in step.given.iter_mut().filter_map(|given| given.type_.as_mut()) {
-        let name = name_in_full(type_);
-        let known = known_everywhere(name, reader == KOTLIN);
-        type_.type_name = translated(known.as_deref().unwrap_or(name));
-        type_.library_names.clear();
+    let known = |name: &str| translated(known_everywhere(name, reader == KOTLIN).as_deref().unwrap_or(name));
+    for given in &mut step.given {
+        if let Some(type_) = &mut given.type_ {
+            type_.type_name = known(name_in_full(type_));
+            type_.library_names.clear();
+        }
+        given.supertypes.iter_mut().for_each(|name| *name = known(name));
     }
     step.type_arguments.iter_mut().for_each(|argument| *argument = translated(argument));
     step
@@ -137,7 +139,7 @@ impl Seen {
 }
 
 fn seen_from(reader: &str, language_id: &str, tree: &Tree, source: &str, type_name: &str, view: MemberView) -> Vec<Seen> {
-    let view = if matches!(view, MemberView::StaticWithInherited | MemberView::InheritedStatic) { MemberView::Static } else { view };
+    let view = if code_model::is_by_name(view) { MemberView::Static } else { view };
     match (reader, language_id, view) {
         // Nobody asks: "Override Method" stays in one language.
         (.., MemberView::Overridable) => Vec::new(),
@@ -211,7 +213,7 @@ fn java_seen_from_kotlin(tree: &Tree, source: &str, type_name: &str, view: Membe
             }
             None => {
                 let params: Vec<_> = member.params.iter().map(|(type_, name)| (shown(type_, true), name.clone())).collect();
-                let lambda = params.last().and_then(|(type_, _)| lambda_of(type_, params.len() > 1));
+                let lambda = params.last().and_then(|(type_, _)| lambda_told_by(type_, params.len() > 1));
                 Seen { member: TypeMember { type_text, params, lambda, ..member.clone() }, told_by: ToldBy::Itself }
             }
         });
@@ -262,7 +264,7 @@ fn kotlin_statics_seen_from_java(tree: &Tree, source: &str, type_name: &str) -> 
         let itself = KOTLIN_TYPES.name_of(companion, source)?;
         seen.push(Seen::field(name, name.to_string(), true, ToldBy::Type(itself)));
     }
-    for (name, keyword) in kotlin_nested_types(tree, source, type_name) {
+    for (name, keyword) in kotlin_nested_types(tree, source, type_name, false) {
         let keyword = if keyword == "object" { "class" } else { keyword };
         seen.push(Seen::new(&name, MemberKind::Type, keyword.to_string(), Vec::new(), false, ToldBy::Itself));
     }

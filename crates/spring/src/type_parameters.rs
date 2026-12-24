@@ -9,7 +9,7 @@ use crate::KOTLIN;
 use crate::identifier_type::child_by_kind;
 use crate::kotlin_names::{in_java_words, in_kotlin};
 use crate::kotlin_view::with_arguments;
-use crate::lambda_names::lambda_of;
+use crate::lambda_names::lambda_told_by;
 use crate::jvm_library::shown;
 use crate::type_signature::TypeArguments;
 
@@ -67,7 +67,7 @@ pub(crate) fn fill(member: &mut TypeMember, arguments: &TypeArguments, reader: &
     });
     // Its parameters are named by their types.
     if let (Some(lambda), Some((type_, _))) = (&mut member.lambda, member.params.last())
-        && let Some(filled) = lambda_of(type_, lambda.after_others)
+        && let Some(filled) = lambda_told_by(type_, lambda.after_others)
     {
         *lambda = filled;
     }

@@ -57,6 +57,17 @@ pub(crate) fn returned(signatures: &[Signature], step: &MemberStep) -> Option<St
     told.reduce(|first, other| if first == other { first } else { None })?
 }
 
+/// What each of `parameters` that `pattern`, a type written with them, names is
+/// for a value of the type `written`. Those that it does not tell are left out.
+pub(crate) fn found_in(parameters: &[String], pattern: &str, written: &str) -> TypeArguments {
+    let parameters = parameters.iter().map(|name| (name.clone(), None)).collect();
+    let signature = Signature { parameters, takes: Vec::new(), returns: String::new() };
+    let mut found = Vec::new();
+    signature.find_parameters(pattern, written, &mut found, 0);
+    found.retain(|(_, argument)| argument != UNKNOWN);
+    found
+}
+
 /// What the declaration of a call tells of a parameter of a function it is
 /// given.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,9 +96,12 @@ pub(crate) fn taken(signatures: &[Signature], step: &MemberStep, parameter: &Lam
 
 /// What `this` is in the `function`th value given to the call `step`, which is
 /// of one of `signatures`. `None` when it is what it is around the call.
-pub(crate) fn receiver(signatures: &[Signature], step: &MemberStep, function: usize) -> Option<String> {
-    let told = with_function(signatures, step, function)
-        .filter_map(|(signature, function)| Some(signature.known(receiver_of_function(function)?, step)));
+pub(crate) fn receiver(signatures: &[Signature], step: &MemberStep, function: usize) -> Option<Taken> {
+    let told = with_function(signatures, step, function).filter_map(|(signature, function)| match receiver_of_function(function) {
+        Some(receiver) => Some(signature.known(receiver, step).map(Taken::Value)),
+        None if values_of_function(function).is_some() || matches!(simple_name(function), "Object" | "Any") => None,
+        None => Some(signature.known(function, step).map(Taken::By)),
+    });
     told.reduce(|first, other| if first == other { first } else { None })?
 }
 
@@ -174,7 +188,11 @@ impl Signature {
                 let takes_none = is_final(parameter) || element(parameter).is_some() || is_one_of(&self.parameters, parameter);
                 return (!takes_none).then_some(Fit::Exact);
             }
-            written.map_or(Some(Fit::Unsure), |written| self.fit(written, parameter))
+            let is_one = given.supertypes.iter().any(|supertype| simple_name(supertype) == simple_name(parameter));
+            match written.map_or(Some(Fit::Unsure), |written| self.fit(written, parameter)) {
+                Some(Fit::Unsure) if is_one => Some(Fit::Exact),
+                fit => fit,
+            }
         };
         self.given(step).map(fit).collect()
     }
@@ -215,6 +233,9 @@ impl Signature {
             for (given, written, parameter) in self.given(step) {
                 let parameter = if given.is_function { result_of_function(parameter) } else { Some(parameter) };
                 if let (Some(written), Some(parameter)) = (written, parameter) {
+                    let as_parameter = given.supertypes.iter().find(|supertype| simple_name(supertype) == simple_name(parameter));
+                    let is_itself = simple_name(written) == simple_name(parameter);
+                    let written = as_parameter.filter(|_| !is_itself).map_or(written, String::as_str);
                     self.find_parameters(parameter, written, &mut found, 0);
                 }
             }

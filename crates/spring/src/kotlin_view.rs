@@ -19,6 +19,7 @@ use crate::kotlin_metadata::{ANY, Argument, Callable, Class, SUSPEND_FUNCTION};
 use crate::kotlin_names::{in_kotlin, java_name, shown_in_kotlin};
 use crate::lambda_names::names_of_values;
 use crate::library_types::{CONSTRUCTOR, THIS, UNKNOWN, name_and_arguments, without_wildcard};
+use crate::type_names::{starts_with_a_capital, type_path};
 use crate::type_signature::{MethodType, OBJECT, TypeArguments, dotted};
 
 const KOTLIN_ANY: &str = "kotlin.Any";
@@ -73,6 +74,27 @@ enum Declared<'a> {
     ClassFile(Type, Option<(Arc<Class>, TypeArguments)>),
 }
 
+impl Owner<'_> {
+    /// What Kotlin's compiler tells of it, and what its type parameters stand
+    /// for.
+    fn class(&self) -> Option<(&Class, &TypeArguments)> {
+        match &self.declared {
+            Declared::Kotlin(class, arguments) => Some((class, arguments)),
+            Declared::ClassFile(_, class) => class.as_ref().map(|(class, arguments)| (&**class, arguments)),
+        }
+    }
+
+    fn class_arguments(&self) -> &TypeArguments {
+        const NONE: &TypeArguments = &Vec::new();
+        self.class().map_or(NONE, |(_, arguments)| arguments)
+    }
+
+    /// Its members that extend another type.
+    fn extensions(&self) -> impl Iterator<Item = &Callable> {
+        self.class().into_iter().flat_map(|(class, _)| &class.extensions)
+    }
+}
+
 impl<'a> KotlinView<'a> {
     pub fn new(jvm: &'a JvmLibrary, kotlin: &'a KotlinLibrary) -> Self {
         Self { jvm, kotlin, known: RefCell::default() }
@@ -87,14 +109,15 @@ impl<'a> KotlinView<'a> {
             return Some(self.listed(&type_name, view).members);
         }
         let mut members = Vec::new();
-        for companion in self.companions(&owners, view) {
-            members.extend(self.listed(&companion, MemberView::Outside).members);
+        let companions = self.companions(&owners, view);
+        for companion in &companions {
+            members.extend(self.listed(companion, MemberView::Outside).members);
         }
         if let Declared::ClassFile(found, _) = &first.declared {
             members.extend(self.jvm.statics(found, view, true));
         }
         if view == MemberView::InheritedStatic {
-            members.retain(|member| member.name != "Companion");
+            members.retain(|member| !companions.iter().any(|companion| companion.rsplit('.').next() == Some(&member.name)));
         }
         Some(members)
     }
@@ -127,7 +150,7 @@ impl<'a> KotlinView<'a> {
             match (&owner.declared, owner.kotlin(view)) {
                 (Declared::ClassFile(type_, _), None) => type_.overloads(view, name, true).for_each(&mut add),
                 (_, Some((class, arguments))) => {
-                    class.members.iter().filter(|member| is_it(member)).for_each(|member| add(member_of(member, arguments, false)));
+                    class.members.iter().filter(|member| is_it(member)).for_each(|member| add(self.member_of(member, arguments, false)));
                     if SEEN_OF_JAVAS.iter().any(|(of, seen)| *of == owner.name && seen.contains(&name))
                         && let Some(java) = self.of_java(owner)
                     {
@@ -140,7 +163,7 @@ impl<'a> KotlinView<'a> {
         if view == MemberView::Outside {
             let is_wanted = |extension: &Declaration| !extension.is_deprecated && is_it(&extension.callable);
             for (extension, arguments, _) in self.extensions(&owners, |receiver| self.kotlin.extensions(receiver), is_wanted) {
-                add(member_of(&extension.callable, &arguments, false));
+                add(self.member_of(&extension.callable, &arguments, false));
             }
         }
         found
@@ -177,12 +200,48 @@ impl<'a> KotlinView<'a> {
         };
         let found = self.extensions(&owners, |receiver| self.kotlin.imported_extensions(receiver), is_wanted).into_iter();
         let free = |(extension, arguments, is_common): (&Declaration, TypeArguments, bool)| FreeMember {
-            member: member_of(&extension.callable, &arguments, is_common),
+            member: self.member_of(&extension.callable, &arguments, is_common),
             extends: vec![extended(extension).to_string()],
+            receiver: String::new(),
+            type_parameters: Vec::new(),
             qualified_name: extension.qualified_name(),
             visibility: Visibility::Everywhere,
         };
         found.map(free).collect()
+    }
+
+    /// `TypeLibrary::member_extensions`
+    pub fn member_extensions(&self, declaring: &str, type_name: &str, name: Option<&str>) -> Vec<FreeMember> {
+        let extended = self.owners(&in_kotlin(type_name));
+        let declaring = self.owners(&in_kotlin(declaring));
+        let mut found: Vec<FreeMember> = Vec::new();
+        for owner in declaring.iter() {
+            let is_wanted = |callable: &&Callable| name.is_none_or(|name| callable.name == name);
+            for callable in owner.extensions().filter(is_wanted) {
+                let Some(arguments) = self.extends_one_of(callable, owner, &extended) else { continue };
+                found.push(FreeMember {
+                    member: self.member_of(callable, &arguments, false),
+                    extends: vec![without_arguments(callable.receiver.as_deref().unwrap_or_default()).to_string()],
+                    receiver: String::new(),
+                    type_parameters: Vec::new(),
+                    qualified_name: format!("{}.{}", owner.written, callable.name),
+                    visibility: Visibility::Everywhere,
+                });
+            }
+        }
+        found
+    }
+
+    /// What the type parameters in `callable`, of `owner`, stand for where it
+    /// extends one of the types `extended`, `None` where it does not.
+    fn extends_one_of(&self, callable: &Callable, owner: &Owner, extended: &[Owner]) -> Option<TypeArguments> {
+        let of_owner = owner.class_arguments();
+        let receiver = with_arguments(callable.receiver.as_deref()?, of_owner);
+        extended.iter().find_map(|type_| {
+            let mut arguments = Vec::new();
+            let fits = self.fits(&type_.written, &receiver, &callable.parameters, &mut arguments, 0);
+            fits.then(|| arguments.into_iter().chain(of_owner.iter().cloned()).collect())
+        })
     }
 
     /// The functions `name` that a file calls on nothing, `imports` being the
@@ -227,11 +286,24 @@ impl<'a> KotlinView<'a> {
             && !package.is_empty()
         {
             let step = MemberStep { name: name.to_string(), ..step.clone() };
+            if starts_with_a_capital(&type_path(without_arguments(package))) {
+                let (owner, extended) = (self.owner(package)?, self.owners(written));
+                let called = owner.extensions().filter(|callable| is_called(callable, &step));
+                let callees = called.filter_map(|callable| Some(callee(callable, &self.extends_one_of(callable, &owner, &extended)?)));
+                return found_among(callees);
+            }
             let is_wanted = |extension: &Declaration| *extension.package == *package && is_called(&extension.callable, &step);
             let extensions = self.extensions(&self.owners(written), |receiver| self.kotlin.imported_extensions(receiver), is_wanted);
             return of_nearest(extensions).filter(|found| found.can_be(&step, self));
         }
         if step.kind == StepKind::Creation || step.name == CONSTRUCTOR {
+            let owner = self.owner(written)?;
+            if let Some((class, _)) = owner.class().filter(|(class, _)| !class.constructors.is_empty()) {
+                let is_wanted = step.name == CONSTRUCTOR || !class.parameters.is_empty();
+                let callees = class.constructors.iter().filter(|constructor| is_wanted && is_created(constructor, step));
+                let callees: Vec<Callee> = callees.map(|constructor| callee(constructor, &Vec::new())).collect();
+                return (!callees.is_empty()).then_some(Found::Functions(callees));
+            }
             return created(&self.jvm.find(java_name(written).unwrap_or(written))?, step).map(as_kotlin);
         }
         self.found(written, step).or_else(|| self.found(&self.companion(self.owners(written).first()?)?, step))
@@ -304,6 +376,47 @@ impl<'a> KotlinView<'a> {
         self.jvm.find(&if arguments.is_empty() { name.to_string() } else { format!("{name}<{}>", arguments.join(", ")) })
     }
 
+    /// `callable` as a list shows it, `arguments` in place of its type's
+    /// parameters.
+    pub(crate) fn member_of(&self, callable: &Callable, arguments: &TypeArguments, is_common: bool) -> TypeMember {
+        let shown = |written: &str| shown_in_kotlin(&with_arguments(written, arguments));
+        let params = callable.arguments.iter().map(|argument| {
+            let type_text = shown(&argument.type_);
+            (if argument.is_variadic { type_text + "..." } else { type_text }, argument.name.clone())
+        });
+        TypeMember {
+            name: callable.name.clone(),
+            kind: if callable.is_function { MemberKind::Method } else { MemberKind::Field },
+            type_text: shown(&callable.returns),
+            params: params.collect(),
+            read_only: callable.read_only,
+            is_common,
+            lambda: self.taken_lambda(&callable.arguments, arguments),
+        }
+    }
+
+    /// The function that has to be given for the last of `arguments`:
+    /// `launch { }`. `known` is what stands for the type parameters in them.
+    fn taken_lambda(&self, arguments: &[Argument], known: &TypeArguments) -> Option<TakenLambda> {
+        let (last, others) = arguments.split_last()?;
+        let type_ = last.type_.trim_end_matches('?');
+        if last.is_optional || last.is_variadic {
+            return None;
+        }
+        let shown = |written: &str| shown_in_kotlin(&with_arguments(written, known));
+        let types: Vec<String> = if is_kotlins_function(type_) {
+            values_of_kotlins(type_)?.into_iter().map(shown).collect()
+        } else {
+            // A type parameter, or one of Kotlin's own, is no interface.
+            let is_other = type_.contains('.') && !type_.starts_with("kotlin.");
+            self.jvm.values_of_interface(type_).filter(|_| is_other)?.iter().map(|value| shown(value)).collect()
+        };
+        let types: Vec<&str> = types.iter().map(String::as_str).collect();
+        let written: Vec<&str> = last.names.iter().map(String::as_str).collect();
+        let after_others = !others.iter().all(|argument| argument.is_optional || argument.is_variadic);
+        Some(TakenLambda { names: names_of_values(&written, &types), after_others, told_by: String::new() })
+    }
+
     /// The members a value of the type `written` has, and for `Outside` the
     /// functions that extend it: of `super.` there are none.
     fn listed(&self, written: &str, view: MemberView) -> Listed {
@@ -327,7 +440,7 @@ impl<'a> KotlinView<'a> {
                 }
                 (_, Some((class, arguments))) => {
                     for member in class.members.iter().filter(|member| !is_component(&member.name)) {
-                        add_new(&mut listed, member_of(member, arguments, owner.name == KOTLIN_ANY));
+                        add_new(&mut listed, self.member_of(member, arguments, owner.name == KOTLIN_ANY));
                     }
                     let seen = SEEN_OF_JAVAS.iter().find(|(name, _)| *name == owner.name).map_or(&[][..], |(_, seen)| *seen);
                     if !seen.is_empty()
@@ -359,7 +472,7 @@ impl<'a> KotlinView<'a> {
                 // by that name, and it is not one they give back.
                 let is_any = owners.len() == 1 && owners[0].name == KOTLIN_ANY;
                 let found = if is_any { Vec::new() } else { found };
-                add_new(&mut listed, member_of(&extension.callable, &found, is_common));
+                add_new(&mut listed, self.member_of(&extension.callable, &found, is_common));
             }
         }
         listed
@@ -574,8 +687,11 @@ fn add_new(listed: &mut Listed, member: TypeMember) {
 
 /// The type `extension` extends, without its arguments.
 fn extended(extension: &Declaration) -> &str {
-    let receiver = extension.callable.receiver.as_deref().unwrap_or_default();
-    receiver.split('<').next().unwrap_or_default().trim_end_matches('?')
+    without_arguments(extension.callable.receiver.as_deref().unwrap_or_default())
+}
+
+fn without_arguments(written: &str) -> &str {
+    written.split('<').next().unwrap_or_default().trim_end_matches('?')
 }
 
 /// `component1`, for `val (a, b) = pair` and not to be written.
@@ -624,39 +740,6 @@ pub(crate) fn with_arguments(written: &str, arguments: &TypeArguments) -> String
     if replaced == UNKNOWN { ANY.to_string() } else { replaced }
 }
 
-/// `callable` as a list shows it, `arguments` in place of its type's
-/// parameters.
-pub(crate) fn member_of(callable: &Callable, arguments: &TypeArguments, is_common: bool) -> TypeMember {
-    let shown = |written: &str| shown_in_kotlin(&with_arguments(written, arguments));
-    let params = callable.arguments.iter().map(|argument| {
-        let type_text = shown(&argument.type_);
-        (if argument.is_variadic { type_text + "..." } else { type_text }, argument.name.clone())
-    });
-    TypeMember {
-        name: callable.name.clone(),
-        kind: if callable.is_function { MemberKind::Method } else { MemberKind::Field },
-        type_text: shown(&callable.returns),
-        params: params.collect(),
-        read_only: callable.read_only,
-        is_common,
-        lambda: taken_lambda(&callable.arguments, &shown),
-    }
-}
-
-/// The function that has to be given for the last of `arguments`: `launch { }`.
-fn taken_lambda(arguments: &[Argument], shown: &dyn Fn(&str) -> String) -> Option<TakenLambda> {
-    let (last, others) = arguments.split_last()?;
-    let type_ = last.type_.trim_end_matches('?');
-    if last.is_optional || last.is_variadic || !is_kotlins_function(type_) {
-        return None;
-    }
-    let types: Vec<String> = values_of_kotlins(type_)?.into_iter().map(shown).collect();
-    let types: Vec<&str> = types.iter().map(String::as_str).collect();
-    let written: Vec<&str> = last.names.iter().map(String::as_str).collect();
-    let after_others = !others.iter().all(|argument| argument.is_optional || argument.is_variadic);
-    Some(TakenLambda { names: names_of_values(&written, &types), after_others })
-}
-
 /// The types of the values given to a function of the type `written`, one of
 /// Kotlin's. What is `this` in it is none of them.
 fn values_of_kotlins(written: &str) -> Option<Vec<&str>> {
@@ -677,6 +760,11 @@ fn is_called(callable: &Callable, step: &MemberStep) -> bool {
         && callable.name == step.name
         && count >= needed
         && (takes_any || count <= callable.arguments.len())
+}
+
+/// Whether `step` can be a call of `constructor`.
+fn is_created(constructor: &Callable, step: &MemberStep) -> bool {
+    is_called(constructor, &MemberStep { name: String::new(), ..step.clone() })
 }
 
 /// `callable`, with `arguments` for the type parameters they name.

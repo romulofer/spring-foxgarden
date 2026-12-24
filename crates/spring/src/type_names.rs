@@ -25,12 +25,12 @@ pub(crate) const JAVA_TYPES: TypeKinds = TypeKinds {
 };
 
 pub(crate) const KOTLIN_TYPES: TypeKinds = TypeKinds {
-    named: &["class_declaration", "object_declaration"],
+    named: &["class_declaration", "object_declaration", "type_alias"],
     unnamed: &["companion_object", "object_literal", "enum_entry"],
 };
 
 /// What comes before a type's name where it is declared, in either language.
-const DECLARING: &[&str] = &["class", "interface", "enum", "record", "object"];
+const DECLARING: &[&str] = &["class", "interface", "enum", "record", "object", "typealias"];
 
 impl TypeKinds {
     fn is_named(&self, node: Node) -> bool {
@@ -102,7 +102,7 @@ impl TypeKinds {
         places.find_map(|(start, _)| {
             let written = tree.root_node().descendant_for_byte_range(start, start + name.len())?;
             let declaration = written.parent().filter(|parent| self.is_named(*parent))?;
-            let is_its_name = declaration.child_by_field_name("name") == Some(written);
+            let is_its_name = name_node(declaration) == Some(written);
             Some(declaration).filter(|declaration| is_its_name && self.is_at_path(*declaration, source, path))
         })
     }
@@ -136,8 +136,23 @@ impl TypeKinds {
 }
 
 pub(crate) fn declared_name(declaration: Node, source: &str) -> Option<String> {
-    let name = declaration.child_by_field_name("name")?;
-    Some(source[name.byte_range()].to_string())
+    Some(source[name_node(declaration)?.byte_range()].to_string())
+}
+
+fn name_node(declaration: Node) -> Option<Node> {
+    // The grammar has another name for that of Kotlin's `typealias`.
+    let field = if declaration.kind() == "type_alias" { "type" } else { "name" };
+    declaration.child_by_field_name(field)
+}
+
+/// The type that Kotlin's `typealias` stands for.
+pub(crate) fn aliased(declaration: Node) -> Option<Node> {
+    if declaration.kind() != "type_alias" {
+        return None;
+    }
+    let mut cursor = declaration.walk();
+    let after = declaration.children(&mut cursor).skip_while(|child| child.kind() != "=").skip(1);
+    after.into_iter().find(|child| !child.is_extra())
 }
 
 /// A written type without its type arguments, package and `?`: `Foo.Builder`

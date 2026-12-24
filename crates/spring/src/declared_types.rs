@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use fg_extension::{FreeMember, MemberKind, TypeMember, Visibility};
+use fg_extension::{FreeMember, MemberKind, TakenLambda, TypeMember, Visibility};
 
 use crate::{JAVA, KOTLIN};
 
@@ -36,9 +36,19 @@ pub fn declared_types(language_id: &str, path: &Path, source: &str) -> Vec<FreeM
             _ => Visibility::Everywhere,
         };
         let qualified_name = if package.is_empty() { name.to_string() } else { format!("{package}.{name}") };
-        types.push(type_named(qualified_name, visibility));
+        let mut type_ = type_named(qualified_name, visibility);
+        let is_function = match language_id {
+            JAVA => is_after(modifiers, "interface"),
+            _ => is_after(modifiers, "typealias") || modifiers.trim_end().ends_with("fun interface"),
+        };
+        type_.member.lambda = is_function.then(TakenLambda::default);
+        types.push(type_);
     }
     types
+}
+
+fn is_after(modifiers: &str, keyword: &str) -> bool {
+    modifiers.split_whitespace().next_back() == Some(keyword)
 }
 
 /// The type `qualified_name` as other files know it.
@@ -53,10 +63,10 @@ pub(crate) fn type_named(qualified_name: String, visibility: Visibility) -> Free
         is_common: false,
         lambda: None,
     };
-    FreeMember { member, extends: Vec::new(), qualified_name, visibility }
+    FreeMember { member, extends: Vec::new(), receiver: String::new(), type_parameters: Vec::new(), qualified_name, visibility }
 }
 
-/// What comes before the type `line` declares, and its name.
+/// What comes before the name of the type `line` declares, and that name.
 fn declared_name<'a>(line: &'a str, keywords: &[&str]) -> Option<(&'a str, &'a str)> {
     let mut rest = line;
     loop {
@@ -66,7 +76,7 @@ fn declared_name<'a>(line: &'a str, keywords: &[&str]) -> Option<(&'a str, &'a s
         if keywords.contains(&word) {
             let end = after.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(after.len());
             let name = Some(&after[..end]).filter(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_'))?;
-            return Some((&line[..line.len() - rest.len()], name));
+            return Some((line[..line.len() - after.len()].trim_end(), name));
         }
         // Kotlin's `fun interface` alone goes on after it.
         let is_function = word == "fun" && !after.starts_with("interface ");

@@ -48,7 +48,9 @@ pub fn name_site(language_id: &str, tree: &Tree, source: &str, byte: usize) -> O
 
     let root = tree.root_node();
     let own = declared_types(language_id, Path::new(""), source).into_iter().map(|own| own.qualified_name);
-    let mut known = imported_paths(root, source, language_id);
+    let imported = imported_paths(root, source, language_id).into_iter();
+    // Of one under another name, that name is what is taken.
+    let mut known: Vec<String> = imported.map(|path| path.split_once(" as ").map(|(_, name)| name.trim().to_string()).unwrap_or(path)).collect();
     known.extend(own);
     known.extend(known_packages(language_id).iter().map(|package| format!("{package}.*")));
     Some(NameSite { package: package_of(root, source).unwrap_or_default().to_string(), known, types_only })

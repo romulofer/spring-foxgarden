@@ -21,7 +21,6 @@ use crate::jimage::JImage;
 use crate::kotlin_library::{self, Declaration, KotlinLibrary};
 use crate::kotlin_metadata::Class;
 use crate::kotlin_names::{in_java, in_kotlin, shown_in_kotlin};
-use crate::kotlin_view::member_of;
 use crate::imported_functions::imported_from;
 use crate::lambda_names::names_of_values;
 use crate::library_types::{CONSTRUCTOR, UNKNOWN, is_kotlins_own, name_and_arguments, without_wildcard};
@@ -143,12 +142,13 @@ impl JvmLibrary {
     fn kotlin_names(&self, typed: &str, limit: usize) -> Vec<FreeMember> {
         let Some(kotlin) = &self.kotlin else { return Vec::new() };
         let (types, functions) = kotlin.fitting(typed);
+        let view = kotlin.view(self);
         let is_everywhere = |name: &str| kotlin_library::PACKAGES.contains(&split_name(name).0);
         // Of several, one that is called with something.
         let shown = |functions: &[&Declaration]| {
             let function = functions.iter().find(|function| !function.callable.arguments.is_empty()).or(functions.first())?;
-            let member = member_of(&function.callable, &Vec::new(), false);
-            Some(FreeMember { member, extends: Vec::new(), qualified_name: function.qualified_name(), visibility: Visibility::Everywhere })
+            let member = view.member_of(&function.callable, &Vec::new(), false);
+            Some(FreeMember { member, extends: Vec::new(), receiver: String::new(), type_parameters: Vec::new(), qualified_name: function.qualified_name(), visibility: Visibility::Everywhere })
         };
         let functions = functions.into_iter().flat_map(|functions| {
             let mut functions: Vec<&Declaration> = functions.iter().filter(|function| !function.is_deprecated).collect();
@@ -209,12 +209,11 @@ impl JvmLibrary {
             let (_, given) = name_and_arguments(last).unwrap_or_default();
             given.iter().rev().skip(1).rev().map(|value| value.to_string()).collect()
         } else {
-            self.class_named(name).filter(|class| class.is_function)?;
-            self.values_of_function(last).unwrap_or_default()
+            self.values_of_interface(last)?
         };
         let values: Vec<String> = values.iter().map(|value| shown_in_kotlin(value)).collect();
         let types: Vec<&str> = values.iter().map(String::as_str).collect();
-        Some(TakenLambda { names: names_of_values(&[], &types), after_others: !others.is_empty() })
+        Some(TakenLambda { names: names_of_values(&[], &types), after_others: !others.is_empty(), told_by: String::new() })
     }
 
     /// `found`, then every type it extends or implements, the nearest first and
@@ -244,14 +243,19 @@ impl JvmLibrary {
     /// or the `object` it is.
     pub(crate) fn kotlin_object(&self, found: &Type) -> Option<Type> {
         let class = &found.class;
-        let is_object = class.fields.iter().any(|field| {
-            field.name == "INSTANCE" && field.access & STATIC != 0 && field.signature == format!("L{};", class.name)
-        });
-        if is_object {
+        let holds = |name: &str, type_name: &str| {
+            class.fields.iter().any(|field| {
+                field.name == name && field.access & STATIC != 0 && field.signature == format!("L{type_name};")
+            })
+        };
+        if holds("INSTANCE", &class.name) {
             return Some(found.clone());
         }
-        let companion = self.class(&format!("{}$Companion", class.name))?;
-        Some(type_with(companion, Vec::new()))
+        // The class has it in a field of the companion's own name.
+        let named = || class.fields.iter().map(|field| (&field.name, format!("{}${}", class.name, field.name)));
+        let named = named().filter(|_| class.is_kotlins).find(|(name, type_name)| holds(name, type_name));
+        let companion = named.map_or_else(|| format!("{}$Companion", class.name), |(_, type_name)| type_name);
+        Some(type_with(self.class(&companion)?, Vec::new()))
     }
 }
 
@@ -370,6 +374,12 @@ impl Type {
     }
 }
 
+/// Whether an interface leaves `method` to be implemented. `Comparator`
+/// declares `equals` again.
+fn is_open(method: &Member) -> bool {
+    method.access & ABSTRACT != 0 && !matches!(method.name.as_str(), "equals" | "hashCode" | "toString")
+}
+
 /// Whether source code can name `member`: constructors, bridges and Kotlin's
 /// mangled names it cannot.
 fn is_written(member: &Member) -> bool {
@@ -378,7 +388,7 @@ fn is_written(member: &Member) -> bool {
 
 /// Whether `view` is of what a type has without a value of it.
 pub(crate) fn is_by_name(view: MemberView) -> bool {
-    matches!(view, MemberView::Static | MemberView::StaticWithInherited | MemberView::InheritedStatic)
+    crate::code_model::is_by_name(view)
 }
 
 /// Whether `view` shows a method or a field with `access` that `owner`, the type
@@ -389,7 +399,7 @@ fn is_seen(access: u16, is_method: bool, owner: &Type, is_own: bool, view: Membe
     let is_kept = is_method && owner.is(INTERFACE);
     match view {
         MemberView::Outside => access & PUBLIC != 0 && !is_static,
-        MemberView::Static | MemberView::StaticWithInherited => access & PUBLIC != 0 && is_static && (is_own || !is_kept),
+        MemberView::Static | MemberView::StaticInside | MemberView::StaticWithInherited => access & PUBLIC != 0 && is_static && (is_own || !is_kept),
         MemberView::InheritedStatic => access & (PUBLIC | PROTECTED) != 0 && is_static && !is_kept,
         MemberView::Inside | MemberView::Inherited => access & (PUBLIC | PROTECTED) != 0 && !(is_static && is_kept),
         // `Type::constructors`
@@ -431,8 +441,9 @@ impl TypeLibrary for JvmLibrary {
         if let Some(types) = imported_from(type_name) {
             let mut found: Vec<TypeMember> =
                 types.flat_map(|type_name| self.overloads(language_id, type_name, MemberView::Static, name)).collect();
-            let functions = kotlin.into_iter().flat_map(|kotlin| kotlin.view(self).functions(type_name, name));
-            found.extend(functions.map(|function| member_of(function, &Vec::new(), false)));
+            if let Some(view) = kotlin.map(|kotlin| kotlin.view(self)) {
+                found.extend(view.functions(type_name, name).into_iter().map(|function| view.member_of(function, &Vec::new(), false)));
+            }
             return found;
         }
         if let Some(kotlin) = kotlin {
@@ -482,6 +493,13 @@ impl TypeLibrary for JvmLibrary {
         match self.kotlin.as_ref().filter(|_| language_id == KOTLIN) {
             Some(kotlin) => kotlin.view(self).with_supertypes(type_name),
             None => Types::with_supertypes(self, &in_java(type_name)),
+        }
+    }
+
+    fn member_extensions(&self, language_id: &str, declaring: &str, type_name: &str, name: Option<&str>) -> Vec<FreeMember> {
+        match self.kotlin.as_ref().filter(|_| language_id == KOTLIN) {
+            Some(kotlin) => kotlin.view(self).member_extensions(declaring, type_name, name),
+            None => Vec::new(),
         }
     }
 
@@ -546,12 +564,39 @@ impl Types for JvmLibrary {
 }
 
 impl JvmLibrary {
+    /// What a function takes that Kotlin can give for a value of the interface
+    /// `written`, `None` when it cannot.
+    pub(crate) fn values_of_interface(&self, written: &str) -> Option<Vec<String>> {
+        let name = written.split('<').next().unwrap_or(written);
+        let class = self.class_named(name)?;
+        // The JDK marks those that are meant to be functions.
+        let is_wanted = || !["java.", "javax."].iter().any(|of| name.starts_with(of));
+        let is_function = match self.kotlin_class(&class) {
+            Some(class) => class.is_function,
+            None => class.is_function || (is_wanted() && self.has_one_to_implement(written)),
+        };
+        let mut values = self.values_of_function(written).filter(|_| is_function)?;
+        if suspended(&values).is_some() {
+            values.pop();
+        }
+        Some(values)
+    }
+
+    /// Whether `written` is an interface of Java's that leaves one method to be
+    /// implemented, so that a function may stand for it.
+    pub(crate) fn has_one_to_implement(&self, written: &str) -> bool {
+        let Some(found) = self.find(written).filter(|found| found.is(INTERFACE) && !found.class.is_kotlins) else { return false };
+        let owners = self.with_supertypes(found);
+        let open = owners.iter().filter(|owner| !is_object(owner)).flat_map(|owner| owner.class.methods.iter().filter(|method| is_open(method)));
+        let mut names: Vec<&str> = open.map(|method| method.name.as_str()).collect();
+        names.dedup();
+        names.len() == 1
+    }
+
     /// The one that a function which stands for a value of `written`
     /// implements.
     fn method_to_implement(&self, written: &str) -> Option<MethodType> {
         let found = self.find(written).filter(|found| found.is(INTERFACE))?;
-        // `Comparator` declares `equals` again.
-        let is_open = |method: &Member| method.access & ABSTRACT != 0 && !matches!(method.name.as_str(), "equals" | "hashCode" | "toString");
         let owners = self.with_supertypes(found);
         owners.iter().filter(|owner| !is_object(owner)).find_map(|owner| Some(owner.methods_that(is_open).next()?.type_))
     }

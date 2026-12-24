@@ -3,7 +3,7 @@
 //! `MethodSignature` as-is rather than forking them: `is_final` maps to
 //! `val`/`var`, `java_type` to Kotlin's declared type.
 
-use fg_extension::{MemberStep, TakenLambda};
+use fg_extension::{MemberKind, MemberStep, TakenLambda, TypeMember};
 use tree_sitter::{Node, Tree};
 
 use crate::identifier_type::{
@@ -11,7 +11,7 @@ use crate::identifier_type::{
     is_property_named, property_declaration_type, property_value, receiver_type_node, type_body_kotlin,
 };
 use crate::fields::FieldInfo;
-use crate::lambda_names::lambda_of;
+use crate::lambda_names::lambda_told_by;
 use crate::methods::{MethodSignature, simple_name};
 use crate::static_members::implicit_enum_methods;
 use crate::type_names::{KOTLIN_TYPES, declared_name};
@@ -26,17 +26,17 @@ pub fn kotlin_enclosing_class(tree: &Tree, source: &str, cursor_byte: usize) -> 
 }
 
 /// What `Foo.` lists: an enum's entries and the members of the companion, or
-/// a named `object`'s own members, `private` ones left out. An enum has three
+/// a named `object`'s own members, `private` ones left out unless `is_inside`. An enum has three
 /// it does not declare.
-pub fn kotlin_static_members(tree: &Tree, source: &str, type_name: &str) -> (Vec<FieldInfo>, Vec<MethodSignature>) {
+pub fn kotlin_static_members(tree: &Tree, source: &str, type_name: &str, is_inside: bool) -> (Vec<FieldInfo>, Vec<MethodSignature>) {
     let (mut fields, mut functions) = (Vec::new(), Vec::new());
     let class_node = KOTLIN_TYPES.find(tree, source, type_name);
     let Some((class_node, body)) = class_node.and_then(|node| Some((node, type_body_kotlin(node)?))) else {
         return (fields, functions);
     };
     let mut add_members_of = |body: Node| {
-        fields.extend(kotlin_properties_in_class_body(body, source, false));
-        functions.extend(kotlin_functions_in_class_body(body, source, false));
+        fields.extend(kotlin_properties_in_class_body(body, source, is_inside));
+        functions.extend(kotlin_functions_in_class_body(body, source, is_inside));
     };
     if class_node.kind() == "object_declaration" {
         add_members_of(body);
@@ -68,14 +68,15 @@ pub fn kotlin_static_members(tree: &Tree, source: &str, type_name: &str) -> (Vec
 }
 
 /// The classes, interfaces and named objects declared in `type_name`'s body,
-/// `private` ones left out, each with the keyword that declares it.
-pub fn kotlin_nested_types(tree: &Tree, source: &str, type_name: &str) -> Vec<(String, &'static str)> {
+/// `private` ones left out unless `is_inside`, each with the keyword that
+/// declares it.
+pub fn kotlin_nested_types(tree: &Tree, source: &str, type_name: &str, is_inside: bool) -> Vec<(String, &'static str)> {
     let Some(body) = KOTLIN_TYPES.find(tree, source, type_name).and_then(type_body_kotlin) else {
         return Vec::new();
     };
     let mut cursor = body.walk();
     body.named_children(&mut cursor)
-        .filter(|member| !has_private_modifier(*member, source))
+        .filter(|member| is_inside || !has_private_modifier(*member, source))
         .filter_map(|member| {
             let keyword = match member.kind() {
                 "object_declaration" => "object",
@@ -99,7 +100,11 @@ pub fn kotlin_superclass_name(tree: &Tree, source: &str, class_name: &str) -> Op
         return declared_name(class_node.parent()?.parent()?, source);
     }
     let delegation_specifiers = child_by_kind(class_node, "delegation_specifiers")?;
-    let specifier = delegation_specifiers.named_child(0)?;
+    // The class is the one whose constructor is called.
+    let mut cursor = delegation_specifiers.walk();
+    let is_created = |specifier: &Node| child_by_kind(*specifier, "constructor_invocation").is_some();
+    let created = delegation_specifiers.named_children(&mut cursor).find(is_created);
+    let specifier = created.or_else(|| delegation_specifiers.named_child(0))?;
     let inner = specifier.named_child(0)?;
     let type_node = match inner.kind() {
         "constructor_invocation" => inner.named_child(0)?,
@@ -292,6 +297,30 @@ pub(crate) fn kotlin_function_signature(node: Node, source: &str, unfiltered: bo
     })
 }
 
+/// The function that kotlin-language-server writes as
+/// `inline fun <T> Iterable<T>.drop(n: Int = ..., by: (T) -> Boolean): List<T>`.
+pub(crate) fn described_function(described: &str) -> Option<TypeMember> {
+    if !described.split_whitespace().any(|word| word == "fun") {
+        return None;
+    }
+    // Of Java's types it says with a `!` that they may be null.
+    let source = described.replace("= ...", "= 0").replace('!', "");
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&crate::kotlin_grammar::LANGUAGE.into()).ok()?;
+    let tree = parser.parse(&source, None)?;
+    let root = tree.root_node();
+    let function = root.named_children(&mut root.walk()).find_map(|node| kotlin_function_signature(node, &source, true))?;
+    Some(TypeMember {
+        name: function.name,
+        kind: MemberKind::Method,
+        type_text: function.return_type,
+        params: function.params,
+        read_only: false,
+        is_common: false,
+        lambda: function.lambda.filter(|lambda| lambda.told_by.is_empty()),
+    })
+}
+
 /// The function that has to be given for the last parameter in `list`, the
 /// children of a function's. One with a default is no reason to give another.
 fn taken_lambda(list: &[Node], source: &str) -> Option<TakenLambda> {
@@ -306,7 +335,7 @@ fn taken_lambda(list: &[Node], source: &str) -> Option<TakenLambda> {
     let at_last = list.len() - 1;
     let mut others = (0..at_last).filter(|at| list[*at].kind() == "parameter");
     let after_others = !others.all(|at| has_default(at) || is_vararg(at));
-    lambda_of(&source[type_?.byte_range()], after_others).filter(|_| !is_vararg(at_last))
+    lambda_told_by(&source[type_?.byte_range()], after_others).filter(|_| !is_vararg(at_last))
 }
 
 /// The type and name of each parameter among the children of a function's or a

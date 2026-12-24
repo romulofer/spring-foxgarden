@@ -12,12 +12,40 @@ fn told(body: &str) -> Vec<String> {
     let tree = parser.parse(&source, None).expect("parse");
     assert!(extension_targets(JAVA, &tree, &source, byte).is_empty());
     let written = |CallTarget { owner, name, .. }: CallTarget| {
-        let is_by_name = owner.view == MemberView::StaticWithInherited;
+        let is_by_name = owner.view == MemberView::StaticInside;
         assert_eq!(is_by_name || owner.view == MemberView::Inside, owner.type_name == "Shop", "{owner:?}");
         let steps: String = owner.steps.iter().map(|step| format!(".{}", step.name)).collect();
         format!("{}{}{steps}.{name}", if is_by_name { "static " } else { "" }, owner.type_name)
     };
-    extension_targets(KOTLIN, &tree, &source, byte).into_iter().map(written).collect()
+    let needed = extension_targets(KOTLIN, &tree, &source, byte).into_iter();
+    needed.flat_map(|alternatives| alternatives.into_iter().map(written).collect::<Vec<_>>()).collect()
+}
+
+#[test]
+fn an_operator_names_the_function_it_stands_for() {
+    for (body, expected) in [
+        ("order!!.line |+ 1", &["Order.line.plus"][..]),
+        ("order |+= 1", &["Order.plusAssign", "Order.plus"]),
+        ("order |..< order", &["Order.rangeUntil"]),
+        ("order |>= order", &["Order.compareTo"]),
+        ("1 |in order", &["Order.contains"]),
+        ("if (1 |!in order) { }", &["Order.contains"]),
+        ("for (line |in order) { }", &["Order.iterator"]),
+        ("|-order", &["Order.unaryMinus"]),
+        ("|!order", &["Order.not"]),
+        ("order|++", &["Order.inc"]),
+        ("order|[1]", &["Order.get"]),
+        ("order|[1] = 2", &["Order.set"]),
+        ("order|[1] += 2", &["Order.get", "Order.set"]),
+        ("val own |by order", &["Order.getValue"]),
+        ("var own: Int |by order", &["Order.getValue", "Order.setValue"]),
+        ("order |== order", &[]),
+        ("order|!!", &[]),
+        ("order |&& order", &[]),
+        ("val own |= order", &[]),
+    ] {
+        assert_eq!(told(body), expected, "{body}");
+    }
 }
 
 #[test]

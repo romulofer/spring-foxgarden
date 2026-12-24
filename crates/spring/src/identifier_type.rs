@@ -144,7 +144,7 @@ fn lambda_parameter(
         return steps.clone();
     }
     let given: Vec<GivenValue> =
-        given.into_iter().map(|range| GivenValue { range, is_function: false, name: None, type_: None }).collect();
+        given.into_iter().map(|range| GivenValue { supertypes: Vec::new(), range, is_function: false, name: None, type_: None }).collect();
     vec![MemberStep {
         arguments: Some(given.len()),
         given,
@@ -372,7 +372,7 @@ pub(crate) fn this_kotlin<'a>(node: Node<'a>, source: &'a str) -> Vec<This<'a>> 
 }
 
 /// What `this` may be in `lambda` that it is not around it.
-fn this_of_lambda<'a>(lambda: Node<'a>, source: &'a str) -> Option<This<'a>> {
+pub(crate) fn this_of_lambda<'a>(lambda: Node<'a>, source: &'a str) -> Option<This<'a>> {
     if lambda.kind() != "lambda_literal" {
         return None;
     }
@@ -384,6 +384,25 @@ fn this_of_lambda<'a>(lambda: Node<'a>, source: &'a str) -> Option<This<'a>> {
         "also" | "let" | "takeIf" | "takeUnless" | "use" | "map" | "filter" | "forEach" if call.value.is_some() => None,
         _ => Some(This::Given(call)),
     }
+}
+
+/// What `this@label` is, should `node` be what has that label: an extension
+/// function of that name, or a lambda that is given to one or has it written
+/// before it.
+pub(crate) fn this_labelled<'a>(node: Node<'a>, source: &'a str, label: &str) -> Option<This<'a>> {
+    if let Some(extended) = receiver_type_node(node) {
+        let name = node.child_by_field_name("name")?;
+        return (&source[name.byte_range()] == label).then_some(This::Extended(extended));
+    }
+    if node.kind() != "lambda_literal" {
+        return None;
+    }
+    let written = source[..node.start_byte()].trim_end().strip_suffix('@');
+    let has_label = match written {
+        Some(before) => before.strip_suffix(label).is_some_and(|before| !before.ends_with(|c: char| c.is_alphanumeric() || c == '_')),
+        None => LambdaCall::of(node, source).is_some_and(|call| call.function == label),
+    };
+    has_label.then(|| this_of_lambda(node, source))?
 }
 
 fn parameter_type_kotlin(function: Node, source: &str, name: &str) -> Option<String> {
@@ -649,6 +668,8 @@ pub(crate) struct LambdaCall<'t, 's> {
     /// Where each value it is given is, and which of them the lambda is.
     pub given: Vec<Range<usize>>,
     pub at: usize,
+    /// Where the lambda starts.
+    pub lambda: usize,
 }
 
 impl<'t, 's> LambdaCall<'t, 's> {
@@ -660,7 +681,7 @@ impl<'t, 's> LambdaCall<'t, 's> {
         };
         if let Some(callee) = called_with_types(lambda, source) {
             let (value, name) = value_and_name(callee)?;
-            return Some(Self { value, function: &source[name.byte_range()], name, arguments: None, given: vec![lambda.byte_range()], at: 0 });
+            return Some(Self { value, function: &source[name.byte_range()], name, arguments: None, given: vec![lambda.byte_range()], at: 0, lambda: lambda.start_byte() });
         }
         let mut call = lambda.parent()?;
         let mut given: Option<(Vec<Range<usize>>, usize)> = None;
@@ -674,7 +695,7 @@ impl<'t, 's> LambdaCall<'t, 's> {
         }
         if call.kind() != "call_expression" {
             let (given, at) = given?;
-            return Some(Self { value: None, function: "", name: created_kotlin(call, source)?, arguments: None, given, at });
+            return Some(Self { value: None, function: "", name: created_kotlin(call, source)?, arguments: None, given, at, lambda: lambda.start_byte() });
         }
         // `fold(0) { }` is a call of what `fold(0)` gives.
         let (mut callee, mut arguments) = (call.named_child(0)?, None);
@@ -690,7 +711,7 @@ impl<'t, 's> LambdaCall<'t, 's> {
             let at = given.len() - 1;
             (given, at)
         });
-        Some(Self { value, function: &source[function.byte_range()], name: function, arguments, given, at })
+        Some(Self { value, function: &source[function.byte_range()], name: function, arguments, given, at, lambda: lambda.start_byte() })
     }
 
     /// What names the type created, should the call create one: `Dialog.Button`
@@ -760,7 +781,25 @@ fn called_with_types<'t>(lambda: Node<'t>, source: &str) -> Option<Node<'t>> {
     // `f<Order>({ })`
     let lambda = lambda.parent().filter(|around| around.kind() == "parenthesized_expression").unwrap_or(lambda);
     let (types, given) = compared(lambda.parent()?, ">")?;
-    (given == lambda).then(|| compared(types, "<"))?.map(|(callee, _)| callee)
+    if given != lambda {
+        return None;
+    }
+    if let Some((callee, _)) = compared(types, "<") {
+        return Some(callee);
+    }
+    // `g(f<A, B> { })`: to the grammar `f < A` is another value given to `g`.
+    let mut value = lambda.parent()?.parent().filter(|value| value.kind() == "value_argument")?;
+    let is_type = |node: Node| matches!(node.kind(), "identifier" | "navigation_expression");
+    while is_type(types) {
+        value = value.prev_named_sibling()?;
+        let other = value.named_child(0)?;
+        match compared(other, "<") {
+            Some((callee, first)) => return is_type(first).then_some(callee),
+            None if is_type(other) => {}
+            None => return None,
+        }
+    }
+    None
 }
 
 /// What the parameter `name` of `lambda`, `it` included, is: its written type,
@@ -838,17 +877,23 @@ fn declared_in_scope_kotlin<'a>(scope: Node<'a>, source: &str, cursor_byte: usiz
 /// then the members of the type around it, so a local `val repo` shadows a
 /// constructor's `val repo`. An object expression or a local class also sees
 /// what is around it; the search ends at a type that is a member of another or
-/// of the file.
-pub(crate) fn declared_kotlin<'a>(tree: &'a Tree, source: &str, cursor_byte: usize, name: &str) -> Option<Declared<'a>> {
+/// of the file. With it comes the type when it is a member of one.
+pub(crate) fn declared_kotlin<'a>(
+    tree: &'a Tree,
+    source: &str,
+    cursor_byte: usize,
+    name: &str,
+) -> Option<(Declared<'a>, Option<Node<'a>>)> {
     let mut scope = tree
         .root_node()
         .named_descendant_for_byte_range(cursor_byte, cursor_byte)?;
     loop {
+        let is_type = matches!(scope.kind(), "class_declaration" | "object_declaration" | "companion_object");
         if let Some(declared) = declared_in_scope_kotlin(scope, source, cursor_byte, name) {
-            return Some(declared);
+            let is_member = is_type || scope.kind() == "object_literal";
+            return Some((declared, is_member.then_some(scope)));
         }
         let parent = scope.parent()?;
-        let is_type = matches!(scope.kind(), "class_declaration" | "object_declaration" | "companion_object");
         if is_type && matches!(parent.kind(), "class_body" | "enum_class_body" | "source_file") {
             return None;
         }

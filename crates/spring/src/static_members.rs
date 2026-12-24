@@ -8,10 +8,10 @@ use crate::methods::{MethodSignature, method_signature};
 use crate::type_names::{JAVA_TYPES, declared_name};
 
 /// `type_name`'s enum constants, interface constants and static fields, and
-/// its static methods, `private` ones left out. An enum has two it does not
+/// its static methods, `private` ones left out unless `is_inside`. An enum has two it does not
 /// declare, and Lombok adds `builder()` and its like, or the whole type
 /// (`Order.Fields`).
-pub fn static_members(tree: &Tree, source: &str, type_name: &str) -> (Vec<FieldInfo>, Vec<MethodSignature>) {
+pub fn static_members(tree: &Tree, source: &str, type_name: &str, is_inside: bool) -> (Vec<FieldInfo>, Vec<MethodSignature>) {
     let (mut fields, mut methods) = (Vec::new(), Vec::new());
     let field_names = field_name_constants(tree, source, type_name);
     let Some(type_node) = JAVA_TYPES.find(tree, source, type_name) else {
@@ -30,13 +30,13 @@ pub fn static_members(tree: &Tree, source: &str, type_name: &str) -> (Vec<FieldI
     methods.extend(
         generated
             .into_iter()
-            .filter(|method| method.has_modifier("static") && !method.has_modifier("private"))
+            .filter(|method| method.has_modifier("static") && (is_inside || !method.has_modifier("private")))
             .map(|generated| generated.method),
     );
     for member in members {
         // An interface's constant is static without saying so.
         let is_static = member.kind() == "constant_declaration" || has_modifier(member, "static") || is_utility;
-        if is_static && !has_modifier(member, "private") {
+        if is_static && (is_inside || !has_modifier(member, "private")) {
             fields.extend(fields_of_declaration(member, source));
             methods.extend(method_signature(member, source));
         }
@@ -90,16 +90,17 @@ pub(crate) fn enum_constants(type_node: Node, source: &str) -> Vec<FieldInfo> {
         .collect()
 }
 
-/// The types declared in `type_name`'s body, `private` ones left out, each
+/// The types declared in `type_name`'s body, `private` ones left out unless
+/// `is_inside`, each
 /// with the keyword that declares it, and those Lombok adds to it.
-pub fn nested_types(tree: &Tree, source: &str, type_name: &str) -> Vec<(String, &'static str)> {
+pub fn nested_types(tree: &Tree, source: &str, type_name: &str, is_inside: bool) -> Vec<(String, &'static str)> {
     let Some(type_node) = JAVA_TYPES.find(tree, source, type_name) else {
         return Vec::new();
     };
     let mut types: Vec<(String, &'static str)> = type_body_java(type_node)
         .into_iter()
         .flat_map(body_members)
-        .filter(|member| !has_modifier(*member, "private"))
+        .filter(|member| is_inside || !has_modifier(*member, "private"))
         .filter_map(|member| {
             let keyword = match member.kind() {
                 "class_declaration" => "class",

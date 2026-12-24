@@ -27,6 +27,13 @@ pub(crate) struct Class {
     pub parameters: TypeArguments,
     pub supertypes: Vec<String>,
     pub members: Vec<Callable>,
+    /// The public ones, each a function without a name of its own.
+    pub constructors: Vec<Callable>,
+    /// Those of its members that extend another type, for where `this` is one of
+    /// this class.
+    pub extensions: Vec<Callable>,
+    /// A `fun interface`: a function may stand for a value of it.
+    pub is_function: bool,
 }
 
 /// A public function or property.
@@ -105,11 +112,31 @@ pub(crate) fn builtins(file: &[u8]) -> Option<Vec<Class>> {
     Some(file.messages(4).map(|class| class_of(&names, class)).collect())
 }
 
+/// The flag of a class that is a `fun interface`.
+const IS_FUN_INTERFACE: u64 = 1 << 14;
+
 fn class_of(names: &Names, class: Message) -> Class {
     let mut scope = Scope::new(names, class);
     let parameters = scope.declare(class.messages(5));
+    let name = names.class(class.number(3).unwrap_or(0));
+    let own: Vec<&str> = parameters.iter().map(|(name, _)| name.as_str()).collect();
+    let created = if own.is_empty() { name.clone() } else { format!("{name}<{}>", own.join(", ")) };
+    let constructors = class.messages(8).filter(|constructor| is_public(constructor.number(1).unwrap_or(6)));
+    let constructors = constructors.map(|constructor| Callable {
+        name: String::new(),
+        is_function: true,
+        receiver: None,
+        parameters: parameters.clone(),
+        arguments: scope.arguments(constructor, 2),
+        returns: created.clone(),
+        read_only: false,
+        method: Default::default(),
+    });
     Class {
-        name: names.class(class.number(3).unwrap_or(0)),
+        constructors: constructors.collect(),
+        extensions: Vec::new(),
+        is_function: class.number(1).unwrap_or(6) & IS_FUN_INTERFACE != 0,
+        name,
         parameters,
         supertypes: scope.types(class, 6, 2),
         members: scope.callables(class, 9, 10),
@@ -349,19 +376,7 @@ impl<'a> Scope<'a> {
         let mut scope = self.clone();
         let parameters = scope.declare(function.messages(4));
         let name = self.names.text(function.number(2)?);
-        let arguments: Vec<Argument> = function
-            .messages(6)
-            .map(|argument| {
-                let repeated = scope.type_at(argument, 4, 6, 0);
-                Argument {
-                    name: argument.number(2).map(|name| self.names.text(name)).unwrap_or_default(),
-                    is_optional: argument.number(1).unwrap_or(0) & 2 != 0,
-                    is_variadic: repeated.is_some(),
-                    names: scope.names_in_function(argument),
-                    type_: repeated.or_else(|| scope.type_at(argument, 3, 5, 0)).unwrap_or_default(),
-                }
-            })
-            .collect();
+        let arguments = scope.arguments(function, 6);
         let receiver = scope.type_at(function, 5, 8, 0);
         let returns = scope.type_at(function, 3, 7, 0)?;
         // What is not written here is as it would be guessed.
@@ -374,6 +389,21 @@ impl<'a> Scope<'a> {
         });
         let method = (text(1).unwrap_or_else(|| name.clone()), descriptor);
         Some(Callable { name, is_function: true, receiver, parameters, arguments, returns, read_only: false, method })
+    }
+
+    /// What the parameters in `field` of `message` take.
+    fn arguments(&self, message: Message<'a>, field: u64) -> Vec<Argument> {
+        let argument = |argument: Message<'a>| {
+            let repeated = self.type_at(argument, 4, 6, 0);
+            Argument {
+                name: argument.number(2).map(|name| self.names.text(name)).unwrap_or_default(),
+                is_optional: argument.number(1).unwrap_or(0) & 2 != 0,
+                is_variadic: repeated.is_some(),
+                names: self.names_in_function(argument),
+                type_: repeated.or_else(|| self.type_at(argument, 3, 5, 0)).unwrap_or_default(),
+            }
+        };
+        message.messages(field).map(argument).collect()
     }
 
     fn property(&self, property: Message<'a>) -> Option<Callable> {

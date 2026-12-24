@@ -5,7 +5,7 @@ fn members(source: &str, type_name: &str) -> Vec<String> {
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&tree_sitter_java::LANGUAGE.into()).expect("a bundled grammar must load");
     let tree = parser.parse(source, None).expect("parse");
-    let (fields, methods) = static_members(&tree, source, type_name);
+    let (fields, methods) = static_members(&tree, source, type_name, false);
     fields.into_iter().map(|f| f.name).chain(methods.into_iter().map(|m| m.name)).collect()
 }
 
@@ -35,7 +35,7 @@ fn the_types_declared_in_a_type_are_listed_with_their_keyword() {
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&tree_sitter_java::LANGUAGE.into()).expect("a bundled grammar must load");
     let tree = parser.parse(source, None).expect("parse");
-    let nested = |name: &str| nested_types(&tree, source, name).into_iter().map(|(name, keyword)| format!("{keyword} {name}")).collect::<Vec<_>>();
+    let nested = |name: &str| nested_types(&tree, source, name, false).into_iter().map(|(name, keyword)| format!("{keyword} {name}")).collect::<Vec<_>>();
     assert_eq!(nested("Foo"), ["class Builder", "interface Listener", "record Id"]);
     assert_eq!(nested("Foo.Listener"), ["enum Kind"]);
     assert_eq!(nested("Color"), ["enum Shade"]);

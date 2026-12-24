@@ -19,6 +19,9 @@ fn the_types_whose_members_are_imported_are_one_type() {
 
     assert_eq!(type_imported_for("sample", &imports), Some("shop.Orders"));
     assert_eq!(type_imported_for("Order", &imports), None);
+    let renamed = ["shop.Orders.sample as first".to_string()];
+    assert_eq!(type_imported_for("first", &renamed), Some("shop.Orders"));
+    assert_eq!(type_imported_for("sample", &renamed), None);
 }
 
 #[test]
@@ -31,7 +34,7 @@ fn a_kotlin_file_can_call_the_functions_it_imports() {
         ("org.boot", "runApplication", true),
         ("org.boot", "run", false),
         ("org.boot.other", "runApplication", false),
-        ("shop", "open", false),
+        ("shop", "open", true),
         ("shop", "Order", false),
     ] {
         assert_eq!(imports_function(&name, package, function), is_imported, "{package}.{function}");

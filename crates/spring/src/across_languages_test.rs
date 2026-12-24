@@ -247,7 +247,7 @@ fn a_java_method_that_takes_a_function_is_given_a_lambda_in_kotlin() {
     let tree = parse(JAVA, source);
     let members = type_members(KOTLIN, JAVA, &tree, source, "Orders", MemberView::Outside);
     let given: Vec<String> = members.iter().map(|member| format!("{} {}", member.name, as_written(&member.lambda))).collect();
-    assert_eq!(given, ["each { }", "start { }", "edit () { }", "add ", "both { i, order -> }"]);
+    assert_eq!(given, ["each { }", "start { }", "edit () { }", "add told by Order", "both { i, order -> }"]);
     let to_itself = code_model::type_members(JAVA, &tree, source, "Orders", MemberView::Outside);
     assert!(!to_itself.iter().any(|member| member.lambda.is_some()));
 }

@@ -5,6 +5,9 @@ use super::lambda_of;
 /// `lambda` as it goes in: `{ }`, `() { at, order -> }`, empty for none.
 pub(crate) fn as_written(lambda: &Option<TakenLambda>) -> String {
     let Some(lambda) = lambda else { return String::new() };
+    if !lambda.told_by.is_empty() {
+        return format!("told by {}", lambda.told_by);
+    }
     let header = if lambda.names.is_empty() { String::new() } else { format!("{} -> ", lambda.names.join(", ")) };
     format!("{}{{ {header}}}", if lambda.after_others { "() " } else { "" })
 }

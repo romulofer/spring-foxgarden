@@ -1,4 +1,5 @@
 use super::*;
+use crate::told_this_test::with_this_told;
 
 fn parse(language_id: &str, source: &str) -> Tree {
     let language = if language_id == JAVA { tree_sitter_java::LANGUAGE.into() } else { crate::kotlin_grammar::LANGUAGE.into() };
@@ -12,16 +13,20 @@ fn parse(language_id: &str, source: &str) -> Tree {
 fn told(language_id: &str, marked: &str) -> Vec<String> {
     let start = marked.find('|').expect("a caret");
     let source = marked.replacen('|', "", 1);
-    let targets = call_targets(language_id, &parse(language_id, &source), &source, start);
+    let tree = parse(language_id, &source);
+    let targets = call_targets(language_id, &tree, &source, start).into_iter().flat_map(|target| {
+        let owners = with_this_told(language_id, &tree, &source, target.owner.clone());
+        owners.into_iter().map(move |owner| CallTarget { owner, ..target.clone() })
+    });
     let written = |target: CallTarget| {
         let steps: String = target.owner.steps.iter().map(|step| format!(".{}", step.name)).collect();
         match target.owner.view {
             MemberView::Constructors => format!("new {}{steps}", target.owner.type_name),
-            MemberView::StaticWithInherited if language_id == KOTLIN => format!("static {}{steps}.{}", target.owner.type_name, target.name),
+            MemberView::StaticInside if language_id == KOTLIN => format!("static {}{steps}.{}", target.owner.type_name, target.name),
             _ => format!("{}{steps}.{}", target.owner.type_name, target.name),
         }
     };
-    targets.into_iter().map(written).collect()
+    targets.map(written).collect()
 }
 
 fn java(statement: &str) -> Vec<String> {

@@ -166,7 +166,7 @@ fun plain(data: Order): Order = data
 ";
     let tree = kotlin(source);
     let free = |name: &str| members(source).into_iter().find(|free| free.member.name == name).expect("declared");
-    let value = |written: &str| GivenValue {
+    let value = |written: &str| GivenValue { supertypes: Vec::new(),
         range: 0..0,
         is_function: written == "->",
         name: None,

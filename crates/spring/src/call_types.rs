@@ -2,7 +2,7 @@
 //! `List<Order>` for `List.of(order)`, `Order` for `getBean(Order.class)`, and
 //! which of several functions of the same name it is.
 
-use fg_extension::{LambdaParameter, MemberStep};
+use fg_extension::{GivenValue, LambdaParameter, MemberStep};
 
 use crate::library_types::{UNKNOWN, name_and_arguments, name_in_full, without_wildcard};
 use crate::type_signature::{MethodType, OBJECT, TypeArguments, match_parameters};
@@ -32,9 +32,40 @@ pub(crate) trait Types {
     fn receiver_of_function(&self, written: &str) -> Option<String>;
 }
 
+/// `types`, and what is told with the values given to a call: a library knows no
+/// type of the project.
+struct WithGiven<'a> {
+    types: &'a dyn Types,
+    step: &'a MemberStep,
+}
+
+impl Types for WithGiven<'_> {
+    fn with_supertypes(&self, written: &str) -> Vec<String> {
+        let known = self.types.with_supertypes(written);
+        let is_it = |given: &&GivenValue| given.type_.as_ref().is_some_and(|type_| name_in_full(type_) == written);
+        match self.step.given.iter().find(is_it).filter(|_| known.is_empty()) {
+            Some(given) => std::iter::once(written.to_string()).chain(given.supertypes.iter().cloned()).collect(),
+            None => known,
+        }
+    }
+
+    fn result_of_function(&self, written: &str) -> Option<String> {
+        self.types.result_of_function(written)
+    }
+
+    fn values_of_function(&self, written: &str) -> Option<Vec<String>> {
+        self.types.values_of_function(written)
+    }
+
+    fn receiver_of_function(&self, written: &str) -> Option<String> {
+        self.types.receiver_of_function(written)
+    }
+}
+
 /// The type of the call `step`, which may be of any of `callees`: `None` when
 /// there are none, `Some(None)` when it is not told.
 pub(crate) fn told(callees: Vec<Callee>, step: &MemberStep, types: &dyn Types) -> Option<Option<String>> {
+    let types = &WithGiven { types, step };
     let distances: Vec<Option<usize>> = callees.iter().map(|callee| callee.distance(step, types)).collect();
     let nearest = distances.iter().flatten().min().copied();
     let is_nearest = |distance: &Option<usize>| *distance == nearest;
@@ -44,6 +75,7 @@ pub(crate) fn told(callees: Vec<Callee>, step: &MemberStep, types: &dyn Types) -
 /// What `parameter`, of a function given to the call `step`, is, the call being
 /// of one of `callees`. `None` when it is not told, or may be one of several.
 pub(crate) fn taken(callees: &[Callee], step: &MemberStep, parameter: &LambdaParameter, types: &dyn Types) -> Option<String> {
+    let types = &WithGiven { types, step };
     let given = step.given.get(parameter.function)?;
     let fitting = callees.iter().filter_map(|callee| {
         let function = callee.parameter_of(parameter.function, step.given.len(), given.is_function)?;
@@ -59,6 +91,7 @@ pub(crate) fn taken(callees: &[Callee], step: &MemberStep, parameter: &LambdaPar
 /// What `this` is in the `at`th value given to the call `step`, which is of one
 /// of `callees`. `None` when it is what it is around the call.
 pub(crate) fn receiver(callees: &[Callee], step: &MemberStep, at: usize, types: &dyn Types) -> Option<String> {
+    let types = &WithGiven { types, step };
     let fitting = callees.iter().filter_map(|callee| {
         let receiver = types.receiver_of_function(callee.parameter_of(at, step.given.len(), true)?)?;
         callee.distance(step, types)?;

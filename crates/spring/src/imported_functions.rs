@@ -17,7 +17,8 @@ pub(crate) fn type_of_imported_functions(imports: &[String], language_id: &str) 
     let mut names: Vec<&str> = imports.iter().filter_map(|path| path.strip_suffix(".*")).filter(|path| is_type(path)).collect();
     if language_id == KOTLIN {
         // `shop.open` and `shop.*`: no type is called like that.
-        names.extend(imports.iter().map(String::as_str).filter(|path| !path.contains(' ') && is_functions(path)));
+        let paths = imports.iter().map(|path| path.split(" as ").next().unwrap_or(path).trim_end());
+        names.extend(paths.filter(|path| is_functions(path)));
     }
     (!names.is_empty() || language_id == KOTLIN).then(|| PREFIX.to_string() + &names.join("|"))
 }
@@ -45,7 +46,12 @@ fn is_functions(path: &str) -> bool {
 
 /// The type that the import of its member `name` names.
 pub(crate) fn type_imported_for<'a>(name: &str, imports: &'a [String]) -> Option<&'a str> {
-    let types = imports.iter().filter_map(|path| path.rsplit_once('.').filter(|(_, member)| *member == name));
+    let named = imports.iter().filter_map(|import| {
+        let (path, called) = import.split_once(" as ").map_or((import.as_str(), None), |(path, called)| (path.trim(), Some(called.trim())));
+        let (type_, member) = path.rsplit_once('.')?;
+        Some((type_, called.unwrap_or(member)))
+    });
+    let types = named.filter(|(_, called)| *called == name);
     types.map(|(type_, _)| type_).find(|type_| is_type(type_))
 }
 

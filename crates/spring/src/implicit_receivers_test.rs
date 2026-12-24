@@ -1,6 +1,7 @@
 use fg_extension::MemberView;
 
 use super::*;
+use crate::told_this_test::with_this_told;
 use crate::{JAVA, KOTLIN};
 
 fn parse(language_id: &str, source: &str) -> Tree {
@@ -16,13 +17,15 @@ fn parse(language_id: &str, source: &str) -> Tree {
 fn told(language_id: &str, marked: &str) -> Vec<String> {
     let byte = marked.find('|').expect("a caret");
     let source = marked.replacen('|', "", 1);
-    let receivers = implicit_receivers(language_id, &parse(language_id, &source), &source, byte);
+    let tree = parse(language_id, &source);
+    let receivers = implicit_receivers(language_id, &tree, &source, byte);
+    let receivers = receivers.into_iter().flat_map(|receiver| with_this_told(language_id, &tree, &source, receiver));
     let written = |receiver: ReceiverType| {
         let steps: String = receiver.steps.iter().map(|step| format!(".{}", step.name)).collect();
-        let view = if receiver.view == MemberView::StaticWithInherited { "static " } else { "" };
+        let view = if receiver.view == MemberView::StaticInside { "static " } else { "" };
         format!("{view}{}{steps}", receiver.type_name)
     };
-    let mut told: Vec<String> = receivers.into_iter().map(written).collect();
+    let mut told: Vec<String> = receivers.map(written).collect();
     for at in (1..told.len()).rev() {
         if told[at] == format!("static {}", told[at - 1]) {
             told.remove(at);

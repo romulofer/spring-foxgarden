@@ -169,7 +169,7 @@ fn a_members_type_has_the_types_arguments_in_it() {
 
 /// The step `name`, given values of the types `given`: a function's after `->`.
 fn given(name: &str, given: &[&str]) -> MemberStep {
-    let given = given.iter().map(|written| fg_extension::GivenValue {
+    let given = given.iter().map(|written| fg_extension::GivenValue { supertypes: Vec::new(),
         range: 0..0,
         name: None,
         is_function: written.starts_with("->"),
@@ -581,6 +581,8 @@ fn kotlin_gives_a_lambda_to_a_method_that_takes_a_functional_interface() {
         csrf ()Lweb/Http;
         any (Lweb/Http$Matcher;)V
         listen (Lweb/Listener;)V
+        pair (Lweb/Pair;)V
+        shut (Ljava/io/Shut;)V
         add (ILweb/Customizer<Lweb/Csrf;>;)V
         onEnd (Lkotlin/jvm/functions/Function0<Lkotlin/Unit;>;)V
         each (Lkotlin/jvm/functions/Function2<-Ljava/lang/String;-Lweb/Csrf;Lkotlin/Unit;>;)V
@@ -590,8 +592,11 @@ fn kotlin_gives_a_lambda_to_a_method_that_takes_a_functional_interface() {
         ("web/Customizer", "functional interface web/Customizer <T:Ljava/lang/Object;>Ljava/lang/Object;\n abstract customize (TT;)V"),
         ("web/Mapper", "functional interface web/Mapper <T:Ljava/lang/Object;>Ljava/lang/Object;\n abstract map (ITT;)V"),
         ("web/Http$Matcher", "functional interface web/Http$Matcher\n abstract matches ()Z"),
-        // It has one method too, but nothing says that it stands for a function.
+        // Nothing says that it stands for a function, but it may.
         ("web/Listener", "interface web/Listener\n abstract heard ()V"),
+        ("web/Pair", "interface web/Pair\n abstract one ()V\n abstract two ()V"),
+        // The JDK would say so.
+        ("java/io/Shut", "interface java/io/Shut\n abstract shut ()V"),
     ]);
     let library = project.library();
     let methods = |language_id: &str| {
@@ -606,7 +611,9 @@ fn kotlin_gives_a_lambda_to_a_method_that_takes_a_functional_interface() {
             told("csrf", 1, "{ }"),
             told("csrf", 0, ""),
             told("any", 1, "{ }"),
-            told("listen", 1, ""),
+            told("listen", 1, "{ }"),
+            told("pair", 1, ""),
+            told("shut", 1, ""),
             told("add", 2, "() { }"),
             told("onEnd", 1, "{ }"),
             told("each", 1, "{ s, csrf -> }"),
@@ -619,6 +626,8 @@ fn kotlin_gives_a_lambda_to_a_method_that_takes_a_functional_interface() {
             told("csrf", 1, ""),
             told("any", 1, ""),
             told("listen", 1, ""),
+            told("pair", 1, ""),
+            told("shut", 1, ""),
             told("add", 2, ""),
             told("onEnd", 1, ""),
             told("each", 1, ""),

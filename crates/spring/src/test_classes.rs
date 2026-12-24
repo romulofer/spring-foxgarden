@@ -228,7 +228,8 @@ pub(crate) fn kotlin_file(name: &str, declarations: &str, deprecated: &[(&str, &
 }
 
 /// The class Kotlin makes of the class `declaration`, written as
-/// `kotlin_builtins` has them, by the name of its file. The class file itself
+/// `kotlin_builtins` has them, with its `constructor(Type)`s and `class fun` for
+/// a `fun interface`, by the name of its file. The class file itself
 /// tells of none of its members.
 pub(crate) fn kotlin_class(name: &str, declaration: &str) -> Vec<u8> {
     let mut metadata = Metadata::default();
@@ -329,15 +330,25 @@ impl Metadata {
     /// The class of `lines`, the first of which names it.
     fn class_message(&mut self, lines: &[&str]) -> Vec<u8> {
         let head = lines[0].strip_prefix("class ").unwrap();
+        let (head, is_function) = head.strip_prefix("fun ").map_or((head, false), |head| (head, true));
         let (head, supertypes) = head.split_once(" : ").unwrap_or((head, ""));
         let (name, parameters) = head.split_once('<').unwrap_or((head, ""));
         let parameters: Vec<&str> = parameters.trim_end_matches('>').split(", ").filter(|name| !name.is_empty()).collect();
         let mut message = number(3, self.class(name));
+        if is_function {
+            // Public, abstract and an interface.
+            message.extend(number(1, 3 << 1 | 2 << 4 | 1 << 6 | 1 << 14));
+        }
         message.extend(self.parameters(5, &parameters, &[]));
         for supertype in supertypes.split(" & ").filter(|supertype| !supertype.is_empty()) {
             message.extend(field(6, &self.type_(supertype, &parameters)));
         }
-        message.extend(self.members(&lines[1..], [9, 10], &parameters));
+        let (constructors, members): (Vec<&str>, Vec<&str>) = lines[1..].iter().partition(|line| line.starts_with("constructor("));
+        for constructor in constructors {
+            let arguments = constructor.trim_start_matches("constructor(").trim_end_matches(')');
+            message.extend(field(8, &self.arguments(2, arguments, &parameters)));
+        }
+        message.extend(self.members(&members, [9, 10], &parameters));
         message
     }
 
@@ -395,15 +406,7 @@ impl Metadata {
             if !receiver.is_empty() {
                 member.extend(field(5, &self.type_(receiver, &known)));
             }
-            for argument in split(arguments.trim_end_matches(')')) {
-                let type_ = argument.trim_start_matches("vararg ").trim_end_matches(" =");
-                let mut value = [number(1, if argument.ends_with(" =") { 2 } else { 0 }), number(2, self.text("a"))].concat();
-                value.extend(field(3, &self.type_(type_, &known)));
-                if argument.starts_with("vararg ") {
-                    value.extend(field(4, &self.type_(type_, &known)));
-                }
-                member.extend(field(6, &value));
-            }
+            member.extend(self.arguments(6, arguments.trim_end_matches(')'), &known));
             let public = 3 << 1;
             let is_var = if keyword == "var" { 0x100 } else { 0 };
             member.extend(number(if is_function { 9 } else { 11 }, if is_private { 2 } else { public | is_var }));
@@ -413,6 +416,21 @@ impl Metadata {
                 member.extend(field(100, &signature));
             }
             message.extend(field(if is_function { functions } else { properties }, &member));
+        }
+        message
+    }
+
+    /// `Type, Type =, vararg Type`
+    fn arguments(&mut self, at: u64, arguments: &str, known: &[&str]) -> Vec<u8> {
+        let mut message = Vec::new();
+        for argument in split(arguments) {
+            let type_ = argument.trim_start_matches("vararg ").trim_end_matches(" =");
+            let mut value = [number(1, if argument.ends_with(" =") { 2 } else { 0 }), number(2, self.text("a"))].concat();
+            value.extend(field(3, &self.type_(type_, known)));
+            if argument.starts_with("vararg ") {
+                value.extend(field(4, &self.type_(type_, known)));
+            }
+            message.extend(field(at, &value));
         }
         message
     }

@@ -71,6 +71,12 @@ pub(crate) fn imported_paths(root: Node, source: &str, language_id: &str) -> Vec
         .collect()
 }
 
+/// What the file imports under another name, each path with that name.
+pub(crate) fn import_aliases(root: Node, source: &str, language_id: &str) -> Vec<(String, String)> {
+    let paths = imported_paths(root, source, language_id).into_iter();
+    paths.filter_map(|path| path.split_once(" as ").map(|(path, name)| (path.trim().to_string(), name.trim().to_string()))).collect()
+}
+
 /// Strips `import`/`import static`'s own keyword(s) and any trailing
 /// `;`/whitespace from a raw statement's text, leaving just the dotted path.
 fn import_path_text(text: &str) -> &str {

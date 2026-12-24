@@ -31,7 +31,7 @@ use fg_extension::{
     ArchiveKind, CompanionFile, Extension, ExtensionManifest, FileIcon, LatestVersionSource, ServerInstall, GrammarContribution, GrammarSource, DocStub, HttpRoute, ImportCandidate, ImportEdit, Snippet, InstalledRuntime, LanguageContribution,
     DebugAdapterContribution, DebugAttach, DebugTarget, HostRuntime, LanguageId, LanguageServerContribution, MemberStep, MemberView, NodeKinds, ProjectRelease, ReceiverType, ResolvedServerStart,
     RunSpec, RunTarget, ScaffoldSpec, ServerStartContext, TestCase, TestFailureLocation, TypeDeclaration, TypeFields, TypeLibrary,
-    FreeMember, ProjectFix, TypeMember, VirtualDocuments, CURRENT_SCHEMA_VERSION, ProfileRequest,
+    FreeMember, ProjectFix, TakenLambda, TypeMember, VirtualDocuments, CURRENT_SCHEMA_VERSION, ProfileRequest,
 };
 
 use crate::jvm_library::JvmLibrary;
@@ -89,6 +89,8 @@ mod methods;
 mod snippets;
 mod static_members;
 mod temp_path;
+#[cfg(test)]
+mod told_this_test;
 #[cfg(test)]
 mod test_classes;
 mod type_names;
@@ -541,12 +543,36 @@ impl Extension for SpringExtension {
         name_site::name_site(language_id, tree, source, byte)
     }
 
+    fn described_function(&self, language_id: &str, described: &str) -> Option<TypeMember> {
+        (language_id == KOTLIN).then(|| kotlin_members::described_function(described))?
+    }
+
+    fn hands_down_statics(&self, language_id: &str) -> bool {
+        language_id == JAVA
+    }
+
+    fn import_aliases(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str) -> Vec<(String, String)> {
+        imports::import_aliases(tree.root_node(), source, language_id)
+    }
+
+    fn declared_lambda(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, member: &TypeMember) -> Option<TakenLambda> {
+        code_model::declared_lambda(language_id, tree, source, member)
+    }
+
+    fn this_in_function(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, at: usize) -> Option<ReceiverType> {
+        code_model::this_in_function(language_id, tree, source, at)
+    }
+
     fn declared_names(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, byte: usize) -> Option<Vec<String>> {
         declared_names::declared_names(language_id, tree, source, byte)
     }
 
     fn extended_type(&self, language_id: &str, member: &FreeMember, types: &[String]) -> Option<usize> {
         (language_id == KOTLIN).then(|| free_members::extended_type(member, types))?
+    }
+
+    fn extending_member(&self, language_id: &str, member: &FreeMember, types: &[String]) -> Option<TypeMember> {
+        (language_id == KOTLIN).then(|| free_members::extending_member(member, types))?
     }
 
     fn free_member_type(
@@ -586,11 +612,19 @@ impl Extension for SpringExtension {
         implicit_receivers::implicit_receivers(language_id, tree, source, byte)
     }
 
+    fn receivers_around(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, byte: usize) -> Vec<ReceiverType> {
+        implicit_receivers::receivers_around(language_id, tree, source, byte)
+    }
+
+    fn member_extensions(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, type_name: &str) -> Vec<FreeMember> {
+        free_members::member_extensions(language_id, tree, source, type_name)
+    }
+
     fn call_targets(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, start: usize) -> Vec<CallTarget> {
         call_targets::call_targets(language_id, tree, source, start)
     }
 
-    fn extension_targets(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, byte: usize) -> Vec<CallTarget> {
+    fn extension_targets(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, byte: usize) -> Vec<Vec<CallTarget>> {
         extension_targets::extension_targets(language_id, tree, source, byte)
     }
 
