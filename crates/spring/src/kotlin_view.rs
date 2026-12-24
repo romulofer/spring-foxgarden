@@ -15,7 +15,7 @@ use crate::jvm_library::{Found, JvmLibrary, Listed, MAX_SUPERTYPES, Type, create
 use crate::kotlin_library::{Extension, KotlinLibrary};
 use crate::kotlin_metadata::{ANY, Callable, Class};
 use crate::kotlin_names::{in_kotlin, java_name, shown_in_kotlin};
-use crate::library_types::{UNKNOWN, name_and_arguments, without_wildcard};
+use crate::library_types::{THIS, UNKNOWN, name_and_arguments, without_wildcard};
 use crate::type_signature::{MethodType, OBJECT, TypeArguments, dotted};
 
 const KOTLIN_ANY: &str = "kotlin.Any";
@@ -439,9 +439,14 @@ impl Types for KotlinView<'_> {
         if is_kotlins_function(written) {
             let (_, mut arguments) = name_and_arguments(written)?;
             arguments.pop();
-            return Some(arguments.into_iter().map(str::to_string).collect());
+            return Some(arguments.into_iter().filter(|value| !value.starts_with(THIS)).map(str::to_string).collect());
         }
         Some(self.jvm.values_of_function(written)?.iter().map(|value| in_kotlin(value)).collect())
+    }
+
+    fn receiver_of_function(&self, written: &str) -> Option<String> {
+        let (_, arguments) = name_and_arguments(written).filter(|_| is_kotlins_function(written))?;
+        arguments.first()?.strip_prefix(THIS).map(str::to_string)
     }
 }
 

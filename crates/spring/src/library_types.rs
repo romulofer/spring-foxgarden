@@ -180,10 +180,15 @@ pub(crate) fn name_and_arguments(written: &str) -> Option<(&str, Vec<&str>)> {
     Some((name.trim_end(), arguments))
 }
 
+/// What comes before the type that is `this` in one of Kotlin's functions, the
+/// first argument of its class: `kotlin.Function1<this T, kotlin.Unit>` for
+/// `T.() -> Unit`.
+pub(crate) const THIS: &str = "this ";
+
 /// `Order` of `? extends Order` and `out Order`.
 pub(crate) fn without_wildcard(written: &str) -> &str {
     let written = written.trim();
-    let wildcards = ["? extends ", "? super ", "out ", "in "];
+    let wildcards = ["? extends ", "? super ", "out ", "in ", THIS];
     wildcards.iter().find_map(|wildcard| written.strip_prefix(wildcard)).unwrap_or(written).trim()
 }
 

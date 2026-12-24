@@ -132,7 +132,7 @@ fn a_members_type_has_the_types_arguments_in_it() {
                 in_this_file: false,
                 library_names: Vec::new(),
                 steps: Vec::new(),
-                is_the_receivers: false,
+                is_the_receivers: false, otherwise: None,
             })
         });
         let step = MemberStep { arguments, returns, ..call(name) };
@@ -179,7 +179,7 @@ fn given(name: &str, given: &[&str]) -> MemberStep {
             in_this_file: false,
             library_names: Vec::new(),
             steps: Vec::new(),
-            is_the_receivers: false,
+            is_the_receivers: false, otherwise: None,
         }),
     });
     MemberStep { arguments: Some(given.len()), given: given.collect(), ..call(name) }

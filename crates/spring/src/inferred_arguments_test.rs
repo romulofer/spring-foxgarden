@@ -26,7 +26,7 @@ fn value(written: &str) -> GivenValue {
         in_this_file: false,
         library_names: Vec::new(),
         steps: Vec::new(),
-        is_the_receivers: false,
+        is_the_receivers: false, otherwise: None,
     };
     GivenValue { range: 0..0, is_function, name, type_: (type_name != "_").then_some(type_) }
 }

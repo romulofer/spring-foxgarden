@@ -27,6 +27,9 @@ pub(crate) trait Types {
 
     /// The types of the values that function takes: `T` of it.
     fn values_of_function(&self, written: &str) -> Option<Vec<String>>;
+
+    /// What `this` is in it: `T` of Kotlin's `T.() -> Unit`, nothing for most.
+    fn receiver_of_function(&self, written: &str) -> Option<String>;
 }
 
 /// The type of the call `step`, which may be of any of `callees`: `None` when
@@ -53,6 +56,24 @@ pub(crate) fn taken(callees: &[Callee], step: &MemberStep, parameter: &LambdaPar
     alike(nearest.map(|(_, callee, value)| callee.known(value, step, types)))?
 }
 
+/// What `this` is in the `at`th value given to the call `step`, which is of one
+/// of `callees`. `None` when it is what it is around the call.
+pub(crate) fn receiver(callees: &[Callee], step: &MemberStep, at: usize, types: &dyn Types) -> Option<String> {
+    let fitting = callees.iter().filter_map(|callee| {
+        let receiver = types.receiver_of_function(callee.parameter_of(at, step.given.len(), true)?)?;
+        callee.distance(step, types)?;
+        Some(callee.known(&receiver, step, types))
+    });
+    alike(fitting)?
+}
+
+/// Whether any of `callees` can be given a function with a `this` of its own as
+/// the `at`th value.
+pub(crate) fn has_receiver(callees: &[Callee], step: &MemberStep, at: usize, types: &dyn Types) -> bool {
+    let function = |callee: &Callee| types.receiver_of_function(callee.parameter_of(at, step.given.len(), true)?);
+    callees.iter().any(|callee| function(callee).is_some())
+}
+
 /// Whether any of `callees` can be given the function that `parameter` is of.
 /// `Map` has two `forEach`, each declared by another type.
 pub(crate) fn takes_function(callees: &[Callee], step: &MemberStep, parameter: &LambdaParameter, types: &dyn Types) -> bool {
@@ -62,7 +83,7 @@ pub(crate) fn takes_function(callees: &[Callee], step: &MemberStep, parameter: &
     })
 }
 
-/// Whether `taken` may tell more for `step` once the types of the values it is
+/// Whether `taken` or `receiver` may tell more for `step` once the types of the values it is
 /// given are known.
 pub(crate) fn taken_depends_on_arguments(callees: &[Callee], step: &MemberStep) -> bool {
     let is_told = |callee: &Callee| callee.type_.parameters.is_empty() || callee.written_arguments(step).is_some();

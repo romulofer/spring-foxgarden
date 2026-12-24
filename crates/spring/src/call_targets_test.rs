@@ -50,6 +50,7 @@ fn a_call_on_nothing_is_of_a_type_around() {
     assert_eq!(kotlin("add(|)"), ["Shop.add"]);
     // Of what `this` is there first.
     assert_eq!(kotlin("order.apply { add(|) }"), ["Order.add", "Shop.add"]);
+    assert_eq!(kotlin("order.edit { add(|) }"), ["Order.edit.add", "Shop.add"]);
 }
 
 #[test]

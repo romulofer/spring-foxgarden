@@ -63,7 +63,8 @@ fn targets(language_id: &str, tree: &Tree, source: &str, start: usize) -> Option
         return Some(targets);
     }
     let called = Link { arguments: Some(0), ..callee.clone() };
-    targets.extend(model.owner_of(&called, open, MAX_VALUES).map(method));
+    let owners = model.owner_of(&called, open, MAX_VALUES).map(ReceiverType::each).unwrap_or_default();
+    targets.extend(owners.into_iter().map(method));
     for type_name in around {
         if !targets.iter().any(|target| target.owner.type_name == type_name && target.owner.view == MemberView::Inside) {
             targets.push(method(model.receiver(type_name, MemberView::Inside)));

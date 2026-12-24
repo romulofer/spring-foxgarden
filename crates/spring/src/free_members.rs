@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use fg_extension::{FreeMember, GivenValue, MemberKind, MemberStep, MemberView, ReceiverType, StepKind, TypeMember, Visibility};
+use fg_extension::{FreeMember, GivenValue, LambdaParameter, MemberKind, MemberStep, MemberView, ReceiverType, StepKind, TypeMember, Visibility};
 use tree_sitter::{Node, Tree};
 
 use crate::KOTLIN;
@@ -77,6 +77,12 @@ pub fn free_member_type(
         let StepKind::LambdaParameter(of_called) = &called.kind else { return None };
         return model.taken("", &Vec::new(), inferred_arguments::taken(&[signature], &called, of_called)?, parameter);
     }
+    if step.kind.is_of_function_given() {
+        let called = called();
+        let StepKind::LambdaReceiver { function } = called.kind else { return None };
+        let written = inferred_arguments::receiver(&[signature], &called, function)?;
+        return Some(model.receiver(model.type_named("", &written), MemberView::Outside));
+    }
     let value = match declared.free.member.kind {
         MemberKind::Method => child_by_kind(declared.node, "function_body").and_then(expression_after_equals),
         _ => property_value(declared.node, source),
@@ -97,9 +103,9 @@ pub fn free_member_type(
 /// `Extension::free_member_depends_on_arguments`
 pub fn free_member_depends_on_arguments(language_id: &str, tree: &Tree, source: &str, member: &FreeMember, step: &MemberStep) -> bool {
     let signature = declaration_of(language_id, tree, source, member).map(|declared| [declared.signature(source)]);
-    signature.is_some_and(|signature| match step.kind {
-        StepKind::LambdaParameter(_) => inferred_arguments::taken_depends_on_arguments(&signature, step),
-        _ => inferred_arguments::depends_on_arguments(&signature, step),
+    signature.is_some_and(|signature| match step.kind.is_of_function_given() {
+        true => inferred_arguments::taken_depends_on_arguments(&signature, step),
+        false => inferred_arguments::depends_on_arguments(&signature, step),
     })
 }
 
@@ -148,11 +154,13 @@ impl Declared<'_> {
             library_names: Vec::new(),
             steps: Vec::new(),
             is_the_receivers: false,
+            otherwise: None,
         });
         step.given.insert(0, GivenValue { range: 0..0, is_function: false, name: None, type_ });
         step.arguments = Some(step.arguments.unwrap_or_default() + 1);
-        if let StepKind::LambdaParameter(parameter) = &mut step.kind {
-            parameter.function += 1;
+        match &mut step.kind {
+            StepKind::LambdaParameter(LambdaParameter { function, .. }) | StepKind::LambdaReceiver { function } => *function += 1,
+            _ => {}
         }
         step
     }

@@ -1,4 +1,4 @@
-use super::{result_of_function, values_of_function};
+use super::{receiver_of_function, result_of_function, values_of_function};
 
 #[test]
 fn a_functions_type_tells_what_it_takes_and_gives() {
@@ -26,5 +26,21 @@ fn a_functions_type_tells_what_it_takes_and_gives() {
         let taken = values_of_function(written);
         assert_eq!(taken, takes.map(|takes| takes.iter().map(|name| name.to_string()).collect()), "{written}");
         assert_eq!(result_of_function(written), gives, "{written}");
+    }
+}
+
+#[test]
+fn a_function_may_have_a_this_of_its_own() {
+    for (written, expected) in [
+        ("Order.() -> Unit", Some("Order")),
+        ("suspend Order.(Line, Int) -> Unit", Some("Order")),
+        ("(Order<Line>.((Int) -> Int) -> Unit)?", Some("Order<Line>")),
+        ("(Order?).() -> Unit", Some("Order?")),
+        ("shop.Order.() -> Unit", Some("shop.Order")),
+        ("(Order) -> Unit", None),
+        ("() -> Order.() -> Unit", None),
+        ("Function<Order, Line>", None),
+    ] {
+        assert_eq!(receiver_of_function(written), expected, "{written}");
     }
 }

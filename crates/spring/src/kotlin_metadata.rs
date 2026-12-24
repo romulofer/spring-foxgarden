@@ -4,9 +4,11 @@
 //! the same messages, in Protocol Buffers' format.
 //!
 //! A type is written here as in Kotlin's source with every name in full, a
-//! function type by its class: `kotlin.Function1<T, kotlin.Boolean>`.
+//! function type by its class: `kotlin.Function1<T, kotlin.Boolean>`, with
+//! `library_types::THIS` before the first argument when that one is `this`.
 
 use crate::kotlin_names::java_name;
+use crate::library_types::THIS;
 use crate::type_signature::TypeArguments;
 
 /// The bound of a type parameter that is declared without one.
@@ -258,7 +260,12 @@ impl<'a> Scope<'a> {
                 (_, Some(written)) => written,
             }
         });
-        let arguments: Vec<String> = if depth < MAX_DEPTH { arguments.collect() } else { Vec::new() };
+        let mut arguments: Vec<String> = if depth < MAX_DEPTH { arguments.collect() } else { Vec::new() };
+        // What the compiler marks `T.() -> R` with, which is a `(T) -> R` else.
+        let mut marks = type_.messages(100).filter_map(|mark| mark.number(1));
+        if let Some(first) = arguments.first_mut().filter(|_| marks.any(|mark| self.names.class(mark) == "kotlin.ExtensionFunctionType")) {
+            *first = THIS.to_string() + first;
+        }
         if !arguments.is_empty() {
             written += &format!("<{}>", arguments.join(", "));
         }

@@ -9,7 +9,7 @@
 use fg_extension::{GivenValue, LambdaParameter, MemberStep};
 
 use crate::call_types::{boxed, element};
-use crate::function_types::{result_of_function, values_of_function};
+use crate::function_types::{receiver_of_function, result_of_function, values_of_function};
 use crate::kotlin_view::with_arguments;
 use crate::library_types::{UNKNOWN, holds_others, name_and_arguments, name_in_full, without_wildcard};
 use crate::type_signature::TypeArguments;
@@ -70,10 +70,7 @@ pub(crate) enum Taken {
 /// What `parameter`, of a function given to the call `step`, is, the call being
 /// of one of `signatures`. `None` when it is not told, or may be one of several.
 pub(crate) fn taken(signatures: &[Signature], step: &MemberStep, parameter: &LambdaParameter) -> Option<Taken> {
-    let given = step.given.get(parameter.function)?;
-    let fitting = fitting(signatures, step).into_iter().filter(|signature| signature.fits(step).is_some());
-    let told = fitting.filter_map(|signature| {
-        let function = signature.parameter_of(given, parameter.function, step.given.len())?;
+    let told = with_function(signatures, step, parameter.function).filter_map(|(signature, function)| {
         if matches!(simple_name(function), "Object" | "Any") {
             return None;
         }
@@ -86,7 +83,28 @@ pub(crate) fn taken(signatures: &[Signature], step: &MemberStep, parameter: &Lam
     told.reduce(|first, other| if first == other { first } else { None })?
 }
 
-/// Whether `taken` may tell more for `step` once the types of the values it is
+/// What `this` is in the `function`th value given to the call `step`, which is
+/// of one of `signatures`. `None` when it is what it is around the call.
+pub(crate) fn receiver(signatures: &[Signature], step: &MemberStep, function: usize) -> Option<String> {
+    let told = with_function(signatures, step, function)
+        .filter_map(|(signature, function)| Some(signature.known(receiver_of_function(function)?, step)));
+    told.reduce(|first, other| if first == other { first } else { None })?
+}
+
+/// Those of `signatures` that the call `step` may be of, each with the type of
+/// the parameter that takes the `function`th value.
+fn with_function<'a>(
+    signatures: &'a [Signature],
+    step: &'a MemberStep,
+    function: usize,
+) -> impl Iterator<Item = (&'a Signature, &'a str)> {
+    let fitting = fitting(signatures, step).into_iter().filter(|signature| signature.fits(step).is_some());
+    fitting.filter_map(move |signature| {
+        Some((signature, signature.parameter_of(step.given.get(function)?, function, step.given.len())?))
+    })
+}
+
+/// Whether `taken` or `receiver` may tell more for `step` once the types of the values it is
 /// given are known.
 pub(crate) fn taken_depends_on_arguments(signatures: &[Signature], step: &MemberStep) -> bool {
     let fitting = fitting(signatures, step);

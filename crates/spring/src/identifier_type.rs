@@ -324,34 +324,34 @@ pub(crate) enum This<'a> {
     Extended(Node<'a>),
     /// A lambda's, as in `order.apply { }` and `with(order) { }`: the value.
     Value(Node<'a>),
+    /// A lambda's, if the function it is given to makes it one.
+    Given(LambdaCall<'a, 'a>),
 }
 
-/// What gives `this` its type at `node`, unless a type is nearer.
-pub(crate) fn this_kotlin<'a>(node: Node<'a>, source: &str) -> Option<This<'a>> {
+/// What gives `this` a type at `node`, the nearest first, up to the type
+/// around.
+pub(crate) fn this_kotlin<'a>(node: Node<'a>, source: &'a str) -> Vec<This<'a>> {
     let this_type = KOTLIN_TYPES.around(node);
-    let mut node = node;
-    while this_type != Some(node) {
-        if let Some(receiver) = receiver_type_node(node) {
-            return Some(This::Extended(receiver));
-        }
-        if let Some(value) = this_of_lambda(node, source) {
-            return Some(This::Value(value));
-        }
-        node = node.parent()?;
-    }
-    None
+    let around = std::iter::successors(Some(node), |node| node.parent()).take_while(|node| this_type != Some(*node));
+    let this = |node: Node<'a>| match receiver_type_node(node) {
+        Some(receiver) => Some(This::Extended(receiver)),
+        None => this_of_lambda(node, source),
+    };
+    around.filter_map(this).collect()
 }
 
-/// The value that is `this` in `lambda`.
-fn this_of_lambda<'a>(lambda: Node<'a>, source: &str) -> Option<Node<'a>> {
+/// What `this` may be in `lambda` that it is not around it.
+fn this_of_lambda<'a>(lambda: Node<'a>, source: &'a str) -> Option<This<'a>> {
     if lambda.kind() != "lambda_literal" {
         return None;
     }
     let call = LambdaCall::of(lambda, source)?;
     match call.function {
-        "apply" | "run" => call.value,
-        "with" => last_child(child_by_kind(call.arguments?, "value_argument")?),
-        _ => None,
+        "apply" | "run" if call.value.is_some() => call.value.map(This::Value),
+        "with" => last_child(child_by_kind(call.arguments?, "value_argument")?).map(This::Value),
+        // Those whose lambda is known to be given a value, and no `this`.
+        "also" | "let" | "takeIf" | "takeUnless" | "use" | "map" | "filter" | "forEach" if call.value.is_some() => None,
+        _ => Some(This::Given(call)),
     }
 }
 
@@ -606,17 +606,17 @@ fn local_property<'a>(root: Node<'a>, source: &str, name: &str, cursor_byte: usi
 }
 
 /// The call a Kotlin lambda is given to.
-struct LambdaCall<'t, 's> {
+pub(crate) struct LambdaCall<'t, 's> {
     /// What the function is called on.
-    value: Option<Node<'t>>,
-    function: &'s str,
+    pub value: Option<Node<'t>>,
+    pub function: &'s str,
     /// Its name.
-    name: Node<'t>,
+    pub name: Node<'t>,
     /// The ones in parentheses, before a lambda after them.
     arguments: Option<Node<'t>>,
     /// Where each value it is given is, and which of them the lambda is.
-    given: Vec<Range<usize>>,
-    at: usize,
+    pub given: Vec<Range<usize>>,
+    pub at: usize,
 }
 
 impl<'t, 's> LambdaCall<'t, 's> {

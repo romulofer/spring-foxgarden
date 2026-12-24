@@ -398,7 +398,15 @@ fn qualified(language_id: &str, source: &str, written: &str) -> Option<(String, 
 }
 
 /// `found` with its members followed.
-fn follow_all(language_id: &str, tree: &Tree, source: &str, mut found: ReceiverType) -> Option<ReceiverType> {
+fn follow_all(language_id: &str, tree: &Tree, source: &str, found: ReceiverType) -> Option<ReceiverType> {
+    let mut all = found.each();
+    let last = all.pop()?;
+    // One that is not in this file is not known to have the members.
+    let first = all.into_iter().filter_map(|found| follow_one(language_id, tree, source, found)).find(|found| found.in_this_file);
+    first.or_else(|| follow_one(language_id, tree, source, last))
+}
+
+fn follow_one(language_id: &str, tree: &Tree, source: &str, mut found: ReceiverType) -> Option<ReceiverType> {
     while !found.steps.is_empty() {
         let mut step = found.steps.remove(0);
         step.returns = step.returns.and_then(|returns| follow_all(language_id, tree, source, *returns)).map(Box::new);
@@ -819,6 +827,58 @@ fn this_in_a_kotlin_lambda_is_what_its_function_makes_it() {
     }
 }
 
+/// What the function that a lambda is given to makes of `this`, and what a name
+/// written alone is a member of there.
+#[test]
+fn this_in_a_kotlin_lambda_is_what_the_projects_function_gives_it() {
+    let shop = "class Shop(val color: Color, val box: Box<Color>) {\n    class Color(val shade: Shade)\n    class Shade {\n        val dark = Shop()\n        fun tone(by: Color.() -> Unit) { }\n    }\n    class Box<T> {\n        fun open(by: T.(Int) -> Unit) { }\n        fun <R> make(first: R, by: (R.() -> Unit)?) { }\n        suspend fun wait(by: suspend T.() -> Unit) { }\n    }\n    fun paint(by: Shade.() -> Unit) { }\n    fun plain(by: (Shade) -> Unit) { }\n    fun paint(name: String, by: Color.() -> Unit) { }\n    fun find(): Shop = this\n    fun go() {\n        BODY\n    }\n}\n";
+    for (body, expected) in [
+        ("paint { this.y }", Some("Shop.Shade")),
+        ("paint { this.dark.y }", Some("Shop")),
+        ("paint { dark.y }", Some("Shop")),
+        ("paint(\"a\") { this.y }", Some("Shop.Color")),
+        ("paint(\"a\") { shade.y }", Some("Shop.Shade")),
+        ("paint({ this.y })", Some("Shop.Shade")),
+        ("paint { find().y }", Some("Shop")),
+        ("plain { this.y }", Some("Shop")),
+        ("plain { find().y }", Some("Shop")),
+        ("unknown { this.y }", Some("Shop")),
+        ("unknown { color.y }", Some("Shop.Color")),
+        ("box.open { this.y }", Some("Shop.Color")),
+        ("box.open { n -> shade.y }", Some("Shop.Shade")),
+        ("box.wait { this.y }", Some("Shop.Color")),
+        ("box.make<Shade>(any) { this.y }", Some("Shop.Shade")),
+        // One in another.
+        ("paint { tone { this.y } }", Some("Shop.Color")),
+        ("paint { tone { shade.y } }", Some("Shop.Shade")),
+        ("paint { tone { dark.y } }", Some("Shop")),
+        ("paint { plain { this.y } }", Some("Shop.Shade")),
+        ("paint { listOf(1).forEach { dark.y } }", Some("Shop")),
+        ("paint { color.apply { this.y } }", Some("Shop.Color")),
+        ("paint { this@Shop.y }", Some("Shop")),
+        ("val x = object : Any() {\n fun a() { paint { find().y } }\n }", None),
+    ] {
+        let found = followed_in(KOTLIN, shop, body);
+        assert_eq!(found.as_deref(), expected, "{body}");
+    }
+}
+
+/// Each may be given to a function of any of those around it.
+#[test]
+fn many_lambdas_in_each_other_are_given_up() {
+    for (open, name) in [("a { ", "color"), ("a.b { ", "color"), ("a(1) { ", "this")] {
+        let source = format!("class Shop(val color: Color) {{\n    fun run() {{ {}{name}.y{} }}\n}}\nclass Color\n", open.repeat(40), " }".repeat(40));
+        let started = std::time::Instant::now();
+        let tree = kotlin(&source);
+        let found = receiver_type(KOTLIN, &tree, &source, source.rfind(".y").unwrap(), name).expect("the type around is one of them");
+        let count = found.clone().each().len();
+        assert!(count <= 64, "{open} {count}");
+        assert!(started.elapsed().as_millis() < 500, "{open} {:?}", started.elapsed());
+        let expected = if name == "this" { "Shop" } else { "Color" };
+        assert_eq!(follow_all(KOTLIN, &tree, &source, found).map(|found| found.type_name).as_deref(), Some(expected), "{open}");
+    }
+}
+
 /// A lambda's value is read again for each one after it.
 #[test]
 fn a_long_chain_of_lambdas_is_given_up() {
@@ -952,6 +1012,8 @@ fn a_call_is_of_what_the_file_names_or_imports() {
     let found = |language_id: &str, body: &str, end: &str| {
         let source = if language_id == JAVA { java } else { kotlin }.replace("BODY", body);
         let found = receiver_type(language_id, &parsed(language_id, &source), &source, source.find(end).unwrap(), "").unwrap();
+        // The last of those it may be a member of.
+        let found = found.each().pop().unwrap();
         (found.type_name, found.library_names, found.steps.into_iter().map(|step| step.name).collect::<Vec<_>>().join(" "))
     };
     let expected = |type_name: &str, library_names: &[&str], steps: &str| {

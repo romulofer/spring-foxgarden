@@ -85,7 +85,7 @@ fn what_a_function_returns_is_what_a_member_makes() {
             in_this_file: false,
             library_names: Vec::new(),
             steps: Vec::new(),
-            is_the_receivers: false,
+            is_the_receivers: false, otherwise: None,
         };
         let step = MemberStep { arguments: Some(arguments), returns: Some(Box::new(returns)), ..call(name) };
         assert_eq!(member_of_holder(holder, &step).as_deref(), Some(expected), "{holder}.{name}");

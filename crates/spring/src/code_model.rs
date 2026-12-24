@@ -22,7 +22,7 @@ use crate::inferred_arguments::{self, Signature, Taken};
 use crate::fields::{FieldInfo, body_members, fields_in_type, java_classes_with_fields, type_body_java};
 use crate::identifier_type::{
     Declared, This, child_by_kind, declared_java, declared_kotlin, enclosing_class_kotlin, expression_type_kotlin, is_open_creation, is_told_by_creation, last_child, receiver_type_node,
-    this_kotlin, type_body_kotlin,
+    LambdaCall, this_kotlin, type_body_kotlin,
 };
 use crate::kotlin_members::{
     all_kotlin_functions_in_type, kotlin_component_type, kotlin_function_signature, kotlin_enclosing_class, kotlin_functions_in_type, kotlin_member_value, kotlin_nested_types,
@@ -40,7 +40,7 @@ use crate::constructors::constructors;
 use crate::library_types::{
     self,
     UNKNOWN,
-    call, created_by, holds_others, names_in_library, is_holder, is_its_receiver, is_made_of_what_is_returned, is_what_is_returned, member_of_holder,
+    call, holds_others, names_in_library, is_holder, is_its_receiver, is_made_of_what_is_returned, is_what_is_returned, member_of_holder,
     name_and_arguments, without_wildcard,
 };
 use crate::lombok_members::{delegates, extended_builder, field_name_constants, generated_type, returns_its_builder};
@@ -237,6 +237,11 @@ const MAX_ARGUMENTS: usize = 1000;
 /// last lambda's value is read through the first's twice, and so on.
 const MAX_CHAINS: usize = 256;
 
+/// How many lambdas around a place are looked at for what `this` is there. Each
+/// may be given to a function of any of those around it, so one more doubles
+/// the types to look in.
+const MAX_LAMBDAS: usize = 5;
+
 /// The type of the member `step` declared in `type_name`'s own body. Between
 /// overloads the number of arguments decides, and `None` if that leaves types
 /// that differ. A Kotlin member without a written type has its value's, which
@@ -261,6 +266,10 @@ pub fn member_type(language_id: &str, tree: &Tree, source: &str, type_name: &str
     if let StepKind::LambdaParameter(parameter) = &step.kind {
         let signatures = model.signatures(type_name, &arguments, &members_named(language_id, tree, source, type_name, step));
         return model.taken(type_name, &arguments, inferred_arguments::taken(&signatures, step, parameter)?, parameter);
+    }
+    if let StepKind::LambdaReceiver { function } = step.kind {
+        let signatures = model.signatures(type_name, &arguments, &members_named(language_id, tree, source, type_name, step));
+        return Some(model.seen_in(type_name, &arguments, &inferred_arguments::receiver(&signatures, step, function)?));
     }
     if step.kind == StepKind::Creation {
         let created = inferred_arguments::returned(&model.constructors(type_name), step)?;
@@ -334,9 +343,9 @@ pub fn member_depends_on_arguments(language_id: &str, tree: &Tree, source: &str,
     } else {
         model.signatures(type_name, &arguments, &members_named(language_id, tree, source, type_name, step))
     };
-    match step.kind {
-        StepKind::LambdaParameter(_) => inferred_arguments::taken_depends_on_arguments(&signatures, step),
-        _ => inferred_arguments::depends_on_arguments(&signatures, step),
+    match step.kind.is_of_function_given() {
+        true => inferred_arguments::taken_depends_on_arguments(&signatures, step),
+        false => inferred_arguments::depends_on_arguments(&signatures, step),
     }
 }
 
@@ -346,8 +355,7 @@ fn members_named(language_id: &str, tree: &Tree, source: &str, type_name: &str, 
         // Those written with that name are found without reading all the others,
         // and Lombok adds none that takes as many values, or a function.
         let written: Vec<MethodSignature> = model.methods_named(type_name, &step.name).into_iter().map(|(_, method)| method).collect();
-        let is_of_lambda = matches!(step.kind, StepKind::LambdaParameter(_));
-        if is_of_lambda || written.iter().any(|method| Some(method.params.len()) == step.arguments) {
+        if step.kind.is_of_function_given() || written.iter().any(|method| Some(method.params.len()) == step.arguments) {
             return written.into_iter().map(method_member).collect();
         }
     }
@@ -371,6 +379,7 @@ fn given(mut value: ReceiverType, type_name: &str, arguments: &TypeArguments) ->
         value.type_name = with_arguments(&value.type_name, arguments);
     }
     value.library_names.iter_mut().for_each(|name| *name = with_arguments(name, arguments));
+    value.otherwise = value.otherwise.map(|otherwise| Box::new(given(*otherwise, type_name, arguments)));
     value
 }
 
@@ -397,6 +406,8 @@ pub(crate) struct Model<'a> {
     tree: &'a Tree,
     source: &'a str,
     chains_left: Cell<usize>,
+    /// How many of the lambdas around may still be asked for their `this`.
+    lambdas_left: Cell<usize>,
 }
 
 impl<'a> Model<'a> {
@@ -406,7 +417,7 @@ impl<'a> Model<'a> {
             KOTLIN => &KOTLIN_TYPES,
             _ => return None,
         };
-        Some(Self { language_id, types, tree, source, chains_left: Cell::new(MAX_CHAINS) })
+        Some(Self { language_id, types, tree, source, chains_left: Cell::new(MAX_CHAINS), lambdas_left: Cell::new(MAX_LAMBDAS) })
     }
 
     /// The type and the members to follow that `links`, read at `byte`, stand
@@ -414,7 +425,8 @@ impl<'a> Model<'a> {
     pub fn follow(&self, links: &[Link], byte: usize, values_left: usize) -> Option<ReceiverType> {
         self.chains_left.set(self.chains_left.get().checked_sub(1)?);
         let then = |mut found: ReceiverType, links: &[Link]| {
-            found.steps.extend(links.iter().flat_map(|link| self.steps(link, values_left)));
+            let steps: Vec<MemberStep> = links.iter().flat_map(|link| self.steps(link, values_left)).collect();
+            found.follow_with(&steps);
             Some(found)
         };
         let returning = links.iter().enumerate().rev().find_map(|(at, link)| {
@@ -460,16 +472,13 @@ impl<'a> Model<'a> {
                 }
                 Some(Declared::Value(value, steps)) => {
                     let mut found = self.value_type(value, values_left)?;
-                    found.steps.extend(steps.into_iter().map(|step| self.with_given(step)));
+                    let steps: Vec<MemberStep> = steps.into_iter().map(|step| self.with_given(step)).collect();
+                    found.follow_with(&steps);
                     return then(found, &links[1..]);
                 }
                 Some(Declared::OfFunction(name, steps)) => {
-                    let called = Link { name: &self.source[name.byte_range()], start: name.start_byte(), arguments: Some(0), given: Vec::new() };
-                    let mut found = self.owner_of(&called, name.start_byte(), values_left.checked_sub(1)?)?;
-                    let steps_before = found.steps.len();
-                    found.steps.extend(steps.into_iter().map(|step| self.with_given(step)));
-                    found.steps[steps_before].is_unqualified = true;
-                    return then(found, &links[1..]);
+                    let steps = steps.into_iter().map(|step| self.with_given(step)).collect();
+                    return then(self.of_function(name, steps, values_left)?, &links[1..]);
                 }
                 Some(Declared::Unknown) => return None,
                 None => {}
@@ -498,19 +507,21 @@ impl<'a> Model<'a> {
         if is_type(&links[0]) && links[0].arguments.is_none() {
             return then(self.receiver(in_package(links[0].name), MemberView::Static), &links[1..]);
         }
-        let owner = self.owner_of(&links[0], byte, values_left)?;
-        let steps_before = owner.steps.len();
-        let mut found = then(owner, links)?;
-        if let Some(step) = found.steps.get_mut(steps_before) {
-            step.is_unqualified = true;
-        }
-        Some(found)
+        let steps = links.iter().flat_map(|link| self.steps(link, values_left)).collect();
+        Some(unqualified(self.owner_of(&links[0], byte, values_left)?, steps))
     }
 
-    /// What the member `link`, written alone at `byte`, is a member of. In
-    /// `order.apply { }` that is `order`, unless the type around is seen to
-    /// declare it. A function that nothing here declares is one the file
-    /// imports, by its own name or with others.
+    /// What `steps` lead to from what the function named `name`, called on
+    /// nothing, is a member of.
+    fn of_function(&self, name: Node, steps: Vec<MemberStep>, values_left: usize) -> Option<ReceiverType> {
+        let called = Link { name: &self.source[name.byte_range()], start: name.start_byte(), arguments: Some(0), given: Vec::new() };
+        Some(unqualified(self.owner_of(&called, name.start_byte(), values_left.checked_sub(1)?)?, steps))
+    }
+
+    /// What the member `link`, written alone at `byte`, is a member of: what
+    /// `this` is there, `order` in `order.apply { }`, else what it is around
+    /// that, and last the type around. A function that nothing here declares is
+    /// one the file imports, by its own name or with others.
     pub fn owner_of(&self, link: &Link, byte: usize, values_left: usize) -> Option<ReceiverType> {
         let around = || Some(self.receiver(self.type_around(byte)?, MemberView::Inside));
         let is_declared_around = || self.type_around(byte).is_some_and(|type_name| {
@@ -523,22 +534,62 @@ impl<'a> Model<'a> {
         {
             return Some(self.receiver(type_name.to_string(), MemberView::Static));
         }
-        let is_value = matches!(self.this_in_kotlin(byte), Some(This::Value(_)));
-        let this = match is_value && is_declared_around() {
-            true => around(),
-            false => self.this(byte, values_left).or_else(|| around().filter(|_| is_value)),
-        };
+        let around = around();
         let functions = type_of_imported_functions(&imports, self.language_id);
-        let Some(functions) = functions.filter(|_| link.arguments.is_some() || (this.is_none() && self.language_id == KOTLIN)) else {
-            return this;
+        let functions = functions.filter(|_| link.arguments.is_some() || (around.is_none() && self.language_id == KOTLIN));
+        let last = match (around, functions) {
+            (Some(around), Some(functions)) => Some(ReceiverType { library_names: vec![functions], ..around }),
+            (around, functions) => around.or_else(|| functions.map(only)),
         };
-        match this {
-            Some(this) if !(this.in_this_file && this.library_names.is_empty() && this.steps.is_empty()) => {
-                // One type can be told to have more, not a value's.
-                if created_by(link.name).is_none() { Some(this) } else { Some(only(functions)) }
+        ReceiverType::first_of(self.receivers(byte, values_left).into_iter().map(|(this, _)| this).chain(last).collect())
+    }
+
+    /// What `this` may be at `byte` before it is the type around, the nearest
+    /// first, and whether each is one for certain.
+    fn receivers(&self, byte: usize, values_left: usize) -> Vec<(ReceiverType, bool)> {
+        let node = self.tree.root_node().named_descendant_for_byte_range(byte, byte).filter(|_| self.language_id == KOTLIN);
+        let left = self.lambdas_left.get();
+        let mut asked = 0;
+        let mut receivers = Vec::new();
+        for this in node.map(|node| this_kotlin(node, self.source)).unwrap_or_default() {
+            let is_certain = !matches!(this, This::Given(_));
+            let found = match this {
+                This::Extended(extended) => {
+                    let extended = self.type_named("", &self.source[extended.byte_range()]);
+                    Some(self.receiver(extended, MemberView::Outside))
+                }
+                This::Value(value) => self.value_type(value, values_left),
+                This::Given(call) => {
+                    asked += 1;
+                    let Some(left) = left.checked_sub(asked) else { continue };
+                    self.lambdas_left.set(left);
+                    self.this_given_by(&call, values_left)
+                }
+            };
+            receivers.extend(found.map(|found| (found, is_certain)));
+        }
+        self.lambdas_left.set(left);
+        receivers
+    }
+
+    /// What `call` makes `this` in the lambda it is given.
+    fn this_given_by(&self, call: &LambdaCall<'a, 'a>, values_left: usize) -> Option<ReceiverType> {
+        let link = Link { name: call.function, start: call.name.start_byte(), arguments: Some(call.given.len()), given: Vec::new() };
+        let step = MemberStep {
+            arguments: link.arguments,
+            given: call.given.iter().map(|range| self.given(range.clone())).collect(),
+            type_arguments: self.written_type_arguments(&link),
+            kind: StepKind::LambdaReceiver { function: call.at },
+            ..library_types::call(call.function)
+        };
+        match call.value {
+            Some(value) => {
+                let mut found = self.value_type(value, values_left)?;
+                found.follow_with(&[step]);
+                Some(found)
             }
-            Some(this) => Some(ReceiverType { library_names: vec![functions], ..this }),
-            None => Some(only(functions)),
+            None if call.name.kind() == "identifier" => self.of_function(call.name, vec![step], values_left),
+            None => None,
         }
     }
 
@@ -636,10 +687,7 @@ impl<'a> Model<'a> {
     /// The type of `parameter`, of a function given to a member of `type_name`,
     /// from what the member's declaration tells of it.
     pub fn taken(&self, type_name: &str, arguments: &TypeArguments, taken: Taken, parameter: &LambdaParameter) -> Option<ReceiverType> {
-        let of = |written: &str| {
-            let written = self.standing_for(type_name, arguments, written);
-            self.receiver(self.type_named(type_name, &written), MemberView::Outside)
-        };
+        let of = |written: &str| self.seen_in(type_name, arguments, written);
         Some(match taken {
             Taken::Value(written) => of(&written),
             Taken::By(function) => {
@@ -649,6 +697,12 @@ impl<'a> Model<'a> {
                 function
             }
         })
+    }
+
+    /// The type `written` in the body of `type_name`, given `arguments`.
+    fn seen_in(&self, type_name: &str, arguments: &TypeArguments, written: &str) -> ReceiverType {
+        let written = self.standing_for(type_name, arguments, written);
+        self.receiver(self.type_named(type_name, &written), MemberView::Outside)
     }
 
     /// The `index`th of the `count` values that a function takes which stands
@@ -949,7 +1003,7 @@ impl<'a> Model<'a> {
         let is_to = function == "to";
         let mut found = if is_to { only(type_of_imported_functions(&[], KOTLIN)?) } else { self.value_type(left, values_left)? };
         let given: Vec<GivenValue> = [left, right][usize::from(!is_to)..].iter().map(|value| self.given(value.byte_range())).collect();
-        found.steps.push(MemberStep { arguments: Some(given.len()), given, ..call(function) });
+        found.follow_with(&[MemberStep { arguments: Some(given.len()), given, ..call(function) }]);
         Some(found)
     }
 
@@ -979,22 +1033,15 @@ impl<'a> Model<'a> {
 
     /// What `this` is at `byte`.
     fn this(&self, byte: usize, values_left: usize) -> Option<ReceiverType> {
-        match self.this_in_kotlin(byte) {
-            Some(This::Extended(extended)) => {
-                let extended = self.type_named("", &self.source[extended.byte_range()]);
-                Some(self.receiver(extended, MemberView::Outside))
+        let mut all = Vec::new();
+        for (this, is_certain) in self.receivers(byte, values_left) {
+            all.push(this);
+            if is_certain {
+                return ReceiverType::first_of(all);
             }
-            Some(This::Value(value)) => self.value_type(value, values_left),
-            None => Some(self.receiver(self.type_around(byte)?, MemberView::Inside)),
         }
-    }
-
-    /// What `this` is at `byte` when it is not the type around: never in Java.
-    fn this_in_kotlin(&self, byte: usize) -> Option<This<'a>> {
-        if self.language_id != KOTLIN {
-            return None;
-        }
-        this_kotlin(self.tree.root_node().named_descendant_for_byte_range(byte, byte)?, self.source)
+        all.extend(self.type_around(byte).map(|around| self.receiver(around, MemberView::Inside)));
+        ReceiverType::first_of(all)
     }
 
     /// The type of `((Foo) bar)`, of any other expression in parentheses or of
@@ -1168,6 +1215,7 @@ impl<'a> Model<'a> {
                 library_names,
                 steps: Vec::new(),
                 is_the_receivers: false,
+                otherwise: None,
             };
         }
         let in_this_file = declared.is_some();
@@ -1197,6 +1245,7 @@ impl<'a> Model<'a> {
             library_names,
             steps,
             is_the_receivers: false,
+            otherwise: None,
         }
     }
 
@@ -1216,6 +1265,22 @@ impl<'a> Model<'a> {
     }
 }
 
+/// What `steps` lead to from `owner`, the first of them written alone. Only
+/// the last type `owner` may be is asked for one that is no type's member, or
+/// it would hide a member of those after the first.
+fn unqualified(owner: ReceiverType, steps: Vec<MemberStep>) -> ReceiverType {
+    let mut all = owner.each();
+    let last = all.len() - 1;
+    for (at, type_) in all.iter_mut().enumerate() {
+        let first = type_.steps.len();
+        type_.steps.extend_from_slice(&steps);
+        if let Some(step) = type_.steps.get_mut(first) {
+            step.is_unqualified = at == last;
+        }
+    }
+    ReceiverType::first_of(all).expect("a type is one of those it may be")
+}
+
 /// The type that has the functions `functions` stands for, and nothing else
 /// (`imported_functions`).
 fn only(functions: String) -> ReceiverType {
@@ -1227,6 +1292,7 @@ fn only(functions: String) -> ReceiverType {
         library_names: vec![functions],
         steps: Vec::new(),
         is_the_receivers: false,
+        otherwise: None,
     }
 }
 

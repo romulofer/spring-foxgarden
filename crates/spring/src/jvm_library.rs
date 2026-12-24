@@ -463,6 +463,11 @@ impl Types for JvmLibrary {
         self.method_to_implement(written).map(|method| method.returns)
     }
 
+    /// Java has none, and a class file does not say it of Kotlin's.
+    fn receiver_of_function(&self, _: &str) -> Option<String> {
+        None
+    }
+
     fn values_of_function(&self, written: &str) -> Option<Vec<String>> {
         self.method_to_implement(written).map(|method| method.arguments)
     }
@@ -694,6 +699,9 @@ impl Found {
             Self::Functions(callees) if let StepKind::LambdaParameter(parameter) = &step.kind => {
                 call_types::taken(&callees, step, parameter, types)
             }
+            Self::Functions(callees) if let StepKind::LambdaReceiver { function } = step.kind => {
+                call_types::receiver(&callees, step, function, types)
+            }
             Self::Functions(callees) => call_types::told(callees, step, types)?,
         }
     }
@@ -702,14 +710,15 @@ impl Found {
     pub fn can_be(&self, step: &MemberStep, types: &dyn Types) -> bool {
         match (self, &step.kind) {
             (Self::Functions(callees), StepKind::LambdaParameter(parameter)) => call_types::takes_function(callees, step, parameter, types),
+            (Self::Functions(callees), StepKind::LambdaReceiver { function }) => call_types::has_receiver(callees, step, *function, types),
             _ => true,
         }
     }
 
     pub fn depends_on_arguments(&self, step: &MemberStep) -> bool {
-        match (self, &step.kind) {
+        match (self, step.kind.is_of_function_given()) {
             (Self::Value(_), _) => false,
-            (Self::Functions(callees), StepKind::LambdaParameter(_)) => call_types::taken_depends_on_arguments(callees, step),
+            (Self::Functions(callees), true) => call_types::taken_depends_on_arguments(callees, step),
             (Self::Functions(callees), _) => call_types::depends_on_arguments(callees, step),
         }
     }

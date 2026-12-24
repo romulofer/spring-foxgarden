@@ -159,6 +159,8 @@ val <T> List<T>.middle: T get() = this[size / 2]
 fun Order.each(by: (Line) -> Unit) { }
 fun <T, R> T.turned(by: (T) -> R): R = by(this)
 fun inside(by: Rule<Order>) { }
+fun <T> T.change(by: T.() -> Unit): T = this
+fun <T> edit(first: T, by: Reply<T>.(Line) -> Unit) { }
 fun plain(data: Order): Order = data
 ";
     let tree = kotlin(source);
@@ -174,7 +176,7 @@ fun plain(data: Order): Order = data
             in_this_file: false,
             library_names: Vec::new(),
             steps: Vec::new(),
-            is_the_receivers: false,
+            is_the_receivers: false, otherwise: None,
         }),
     };
     let told = |name: &str, step: MemberStep, types: &[&str]| {
@@ -207,6 +209,13 @@ fun plain(data: Order): Order = data
     };
     assert_eq!(of_lambda("each", &["Order"]).unwrap().type_name, "Line");
     assert_eq!(of_lambda("turned", &["Line"]).unwrap().type_name, "Line");
+    let of_receiver = |name: &str, given: &[&str], types: &[&str]| {
+        let kind = StepKind::LambdaReceiver { function: given.len() - 1 };
+        told(name, MemberStep { kind, ..called(name, given) }, types).map(|found| found.type_name)
+    };
+    assert_eq!(of_receiver("change", &["->"], &["Order"]).as_deref(), Some("Order"));
+    assert_eq!(of_receiver("edit", &["Order", "->"], &[]).as_deref(), Some("Reply<Order>"));
+    assert_eq!(of_receiver("each", &["->"], &["Order"]), None);
     let by_rule = of_lambda("inside", &[]).unwrap();
     assert_eq!((by_rule.type_name.as_str(), &by_rule.steps[0].kind), ("Rule<Order>", &StepKind::ValueTaken { index: 0, count: 1 }));
 

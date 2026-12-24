@@ -32,6 +32,15 @@ pub(crate) fn values_of_function(written: &str) -> Option<Vec<String>> {
     taken.iter().map(|at| arguments.get(*at).map(|value| value.to_string())).collect()
 }
 
+/// What `this` is in a function of the type `written`: `Order` of
+/// `Order.(Line) -> Unit`.
+pub(crate) fn receiver_of_function(written: &str) -> Option<&str> {
+    let (before, _) = around_arrow(written)?;
+    let receiver = before[..opening_of_last(before)?].trim_end().strip_suffix('.')?.trim();
+    let receiver = receiver.strip_prefix("suspend ").unwrap_or(receiver).trim();
+    Some(receiver.trim_matches(['(', ')'])).filter(|receiver| !receiver.is_empty())
+}
+
 /// What a function returns that `written`, the type of a parameter, stands for:
 /// `R` of `Function<T, R>` and of `(T) -> R`.
 pub(crate) fn result_of_function(written: &str) -> Option<&str> {

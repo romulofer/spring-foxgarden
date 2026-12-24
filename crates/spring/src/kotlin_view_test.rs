@@ -152,7 +152,7 @@ fn a_chain_goes_through_kotlins_types_and_functions() {
                 in_this_file: false,
                 library_names: Vec::new(),
                 steps: Vec::new(),
-                is_the_receivers: false,
+                is_the_receivers: false, otherwise: None,
             })
         });
         let step = MemberStep { arguments, returns, ..call(name) };
@@ -207,7 +207,7 @@ fn a_call_gives_what_the_values_it_is_given_tell() {
                 in_this_file: false,
                 library_names: Vec::new(),
                 steps: Vec::new(),
-                is_the_receivers: false,
+                is_the_receivers: false, otherwise: None,
             }),
         });
         MemberStep { arguments: Some(given.len()), given: given.collect(), ..call(name) }
@@ -310,7 +310,7 @@ fn the_real_standard_library_tells_its_types_members() {
             in_this_file: false,
             library_names: Vec::new(),
             steps: Vec::new(),
-            is_the_receivers: false,
+            is_the_receivers: false, otherwise: None,
         }),
     };
     let given = vec![value("shop.Order"), value("kotlin.Int")];
@@ -349,6 +349,26 @@ fn the_real_standard_library_tells_its_types_members() {
         let told = library.member_type(KOTLIN, type_name, &step).map(|(written, _)| written).unwrap_or_default();
         assert_eq!(told, expected, "{type_name} {}", step.name);
     }
+    let of_receiver = |name: &str, before: &[&str], type_arguments: &[&str]| MemberStep {
+        kind: StepKind::LambdaReceiver { function: before.len() },
+        type_arguments: type_arguments.iter().map(|name| name.to_string()).collect(),
+        ..of_lambda(name, before, 0, 1)
+    };
+    for (type_name, step, expected) in [
+        ("static ", of_receiver("buildString", &[], &[]), "java.lang.StringBuilder"),
+        ("static ", of_receiver("buildString", &["kotlin.Int"], &[]), "java.lang.StringBuilder"),
+        ("static ", of_receiver("buildList", &[], &["Order"]), "kotlin.collections.MutableList<Order>"),
+        ("static ", of_receiver("with", &["Order"], &[]), "Order"),
+        (LIST, of_receiver("apply", &[], &[]), LIST),
+        (LIST, of_receiver("map", &[], &[]), ""),
+        (LIST, of_receiver("also", &[], &[]), ""),
+        ("static ", of_receiver("lazy", &[], &[]), ""),
+    ] {
+        let told = library.member_type(KOTLIN, type_name, &step).map(|(written, _)| written).unwrap_or_default();
+        assert_eq!(told, expected, "{type_name} {}", step.name);
+    }
+    // Of what is not `this`, none is given to it.
+    assert_eq!(library.member_type(KOTLIN, "static ", &of_lambda("buildString", &[], 0, 1)), None);
 }
 
 #[test]

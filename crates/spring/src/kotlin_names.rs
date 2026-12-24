@@ -2,7 +2,7 @@
 //! type: `kotlin.collections.MutableList<kotlin.Int>` for Java's
 //! `java.util.List<java.lang.Integer>`.
 
-use crate::library_types::{UNKNOWN, name_and_arguments};
+use crate::library_types::{THIS, UNKNOWN, name_and_arguments};
 use crate::type_signature::without_packages;
 
 /// Each of the JDK's with Kotlin's. Of a collection Kotlin has two, and one
@@ -118,7 +118,7 @@ fn translated(written: &str, translate: &dyn Fn(&str) -> Option<&'static str>) -
     if written == UNKNOWN {
         return written.to_string();
     }
-    for (wildcard, kotlin) in [("? extends ", "out "), ("? super ", "in "), ("out ", "out "), ("in ", "in ")] {
+    for (wildcard, kotlin) in [("? extends ", "out "), ("? super ", "in "), ("out ", "out "), ("in ", "in "), (THIS, THIS)] {
         if let Some(bound) = written.strip_prefix(wildcard) {
             return kotlin.to_string() + &translated(bound, translate);
         }
@@ -142,16 +142,16 @@ fn translated(written: &str, translate: &dyn Fn(&str) -> Option<&'static str>) -
     }
 }
 
-/// `written` with `(T) -> R` for `Function1<T, R>`, and `*` for an argument
-/// that is not known.
+/// `written` with `(T) -> R` for `Function1<T, R>`, `T.() -> R` for
+/// `Function1<this T, R>`, and `*` for an argument that is not known.
 fn arrows(written: &str, depth: usize) -> String {
     if written == UNKNOWN && depth > 0 {
         return "*".to_string();
     }
-    for wildcard in ["out ", "in "] {
+    for wildcard in ["out ", "in ", THIS] {
         if let Some(bound) = written.strip_prefix(wildcard) {
             let bound = arrows(bound, depth + 1);
-            return if bound == "*" { bound } else { wildcard.to_string() + &bound };
+            return if bound == "*" && wildcard != THIS { bound } else { wildcard.to_string() + &bound };
         }
     }
     let Some((name, arguments)) = name_and_arguments(written) else {
@@ -164,8 +164,10 @@ fn arrows(written: &str, depth: usize) -> String {
         return format!("{name}<{}>{nullable}", arguments.join(", "));
     }
     let returns = arguments.pop().unwrap_or_default();
+    let receiver = arguments.first().and_then(|first| first.strip_prefix(THIS)).map(|receiver| receiver.to_string() + ".");
+    let receiver = receiver.inspect(|_| drop(arguments.remove(0))).unwrap_or_default();
     let taken: Vec<&str> = arguments.iter().map(|taken| taken.strip_prefix("in ").unwrap_or(taken)).collect();
-    let function = format!("({}) -> {}", taken.join(", "), returns.strip_prefix("out ").unwrap_or(&returns));
+    let function = format!("{receiver}({}) -> {}", taken.join(", "), returns.strip_prefix("out ").unwrap_or(&returns));
     if nullable.is_empty() { function } else { format!("({function})?") }
 }
 

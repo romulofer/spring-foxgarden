@@ -29,6 +29,10 @@ impl Types for Zoo {
     fn values_of_function(&self, written: &str) -> Option<Vec<String>> {
         crate::function_types::values_of_function(written)
     }
+
+    fn receiver_of_function(&self, written: &str) -> Option<String> {
+        crate::function_types::receiver_of_function(written).map(str::to_string)
+    }
 }
 
 /// What a call of one of `signatures` gives for values of the types `given`: a
@@ -59,7 +63,7 @@ fn step_given(given: &[&str]) -> MemberStep {
             in_this_file: false,
             library_names: Vec::new(),
             steps: Vec::new(),
-            is_the_receivers: false,
+            is_the_receivers: false, otherwise: None,
         };
         GivenValue { range: 0..0, name: None, is_function: written.starts_with("->"), type_: (!matches!(*written, "_" | "->")).then_some(type_) }
     });
