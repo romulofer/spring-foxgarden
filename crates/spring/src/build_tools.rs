@@ -111,6 +111,10 @@ pub(crate) fn gradle_program(project_root: &Path) -> PathBuf {
 /// a bare Maven plugin goal (see [`crate::coverage`]), which has no Gradle
 /// counterpart that works without editing the project's own build script.
 pub fn command(tool_id: &str, project_root: &Path, task: BuildTask) -> Option<CommandSpec> {
+    // The command is built to be run at once.
+    if task == BuildTask::Test {
+        crate::test_report::remove_reports(tool_id, project_root);
+    }
     let command = match (tool_id, task) {
         (MAVEN, BuildTask::Compile) => Some(
             CommandSpec::new(maven_program(project_root), project_root)
@@ -146,8 +150,9 @@ pub fn command(tool_id: &str, project_root: &Path, task: BuildTask) -> Option<Co
 }
 
 /// The process running only the tests `filter` names — `pkg.Class`, or
-/// `pkg.Class#method` for one — through the same wrapper the whole-project
-/// test task uses. `None` for a tool this extension does not own.
+/// `pkg.Class#method` for one, or several of those separated by commas —
+/// through the same wrapper the whole-project test task uses. `None` for a tool
+/// this extension does not own.
 ///
 /// Maven's `-Dtest` takes `Class#method`, and Surefire is told not to fail
 /// where a module has no match, since a multi-module run only matches in one of
@@ -156,6 +161,8 @@ pub fn command(tool_id: &str, project_root: &Path, task: BuildTask) -> Option<Co
 /// a dot, and a build with a Kotlin Multiplatform JVM target has `jvmTest`
 /// where others have `test`.
 pub fn test_command(tool_id: &str, project_root: &Path, filter: &str) -> Option<CommandSpec> {
+    // The command is built to be run at once.
+    crate::test_report::remove_reports(tool_id, project_root);
     let command = match tool_id {
         // Surefire's method patterns have no room for the spaces of a Kotlin
         // backtick name, and take `*` for any run of characters.
@@ -175,7 +182,11 @@ pub fn test_command(tool_id: &str, project_root: &Path, filter: &str) -> Option<
             if let Ok(script) = crate::gradle::test_run_script() {
                 command = command.arg("--init-script").arg(script.to_string_lossy());
             }
-            Some(command.arg(task).arg("--tests").arg(filter.replace('#', ".")))
+            command = command.arg(task);
+            for test in filter.split(',') {
+                command = command.arg("--tests").arg(test.replace('#', "."));
+            }
+            Some(command)
         }
         _ => None,
     };
@@ -279,11 +290,20 @@ pub fn classes_dir(tool_id: &str, project_root: &Path) -> Option<PathBuf> {
 ///   parsing the caret line, since landing on the right *line* is what
 ///   click-to-jump needs, not the exact column.
 ///
-/// Both shapes are tried for either tool. A wrapper script, a plugin, or a
+/// Kotlin's compiler has shapes of its own (checked against Kotlin 2.0.21 in
+/// Maven and 2.4.21 in Gradle):
+///
+/// - Maven: `[ERROR] /abs/path/Foo.kt: (12, 34) message text` as the compiler
+///   finds it, and `[ERROR] /abs/path/Foo.kt:[12,34] message text` in the list
+///   of errors at the end.
+/// - Gradle: `e: file:///abs/path/Foo.kt:12:34 message text` (`w:` for a
+///   warning).
+///
+/// Every shape is tried for either tool. A wrapper script, a plugin, or a
 /// `mvn` invocation that happens to print raw javac output is common enough
 /// that keying each parser to one tool id would just lose diagnostics.
 pub fn parse_output_line(line: &str) -> Option<BuildProblem> {
-    parse_maven_line(line).or_else(|| parse_javac_line(line))
+    parse_maven_line(line).or_else(|| parse_javac_line(line)).or_else(|| parse_kotlinc_line(line))
 }
 
 fn parse_maven_line(line: &str) -> Option<BuildProblem> {
@@ -294,14 +314,14 @@ fn parse_maven_line(line: &str) -> Option<BuildProblem> {
         (ProblemSeverity::Warning, rest)
     };
 
-    let marker = ".java:[";
-    let marker_at = rest.find(marker)?;
-    let path = &rest[..marker_at + ".java".len()];
-    if path.is_empty() {
-        return None;
-    }
-    let after = &rest[marker_at + marker.len()..]; // "12,34] message"
-    let close_at = after.find(']')?;
+    let (path, after, close) = [(".java:[", ']'), (".kt:[", ']'), (".kts:[", ']'), (".kt: (", ')'), (".kts: (", ')')]
+        .into_iter()
+        .find_map(|(marker, close)| {
+            let marker_at = rest.find(marker)?;
+            let extension = marker.find(':')?;
+            Some((&rest[..marker_at + extension], &rest[marker_at + marker.len()..], close))
+        })?;
+    let close_at = after.find(close)?; // "12,34] message"
     let (line_str, col_str) = after[..close_at].split_once(',')?;
     let line_no: usize = line_str.trim().parse().ok()?;
     let col_no: usize = col_str.trim().parse().ok()?;
@@ -316,6 +336,50 @@ fn parse_maven_line(line: &str) -> Option<BuildProblem> {
         severity,
         message: message.to_string(),
     })
+}
+
+fn parse_kotlinc_line(line: &str) -> Option<BuildProblem> {
+    let (severity, rest) = match line.split_once(": file://")? {
+        ("e", rest) => (ProblemSeverity::Error, rest),
+        ("w", rest) => (ProblemSeverity::Warning, rest),
+        _ => return None,
+    };
+    let (path, after) = [".kt:", ".kts:"].into_iter().find_map(|marker| {
+        let end = rest.find(marker)? + marker.len();
+        Some((&rest[..end - 1], &rest[end..]))
+    })?;
+    let (position, message) = after.split_once(' ')?;
+    let (line_no, column) = position.split_once(':')?;
+    // `file:///C:/a.kt` names `C:/a.kt`.
+    let path = path.strip_prefix('/').filter(|path| path.as_bytes().get(1) == Some(&b':')).unwrap_or(path);
+    Some(BuildProblem {
+        path: PathBuf::from(percent_decoded(path)),
+        line: line_no.parse().ok()?,
+        column: column.parse().ok()?,
+        severity,
+        message: message.trim().to_string(),
+    })
+}
+
+/// `text` with each `%20` of a URL as what it stands for.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let escaped = (bytes[at] == b'%').then(|| text.get(at + 1..at + 3)).flatten();
+        match escaped.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+            Some(byte) => {
+                out.push(byte);
+                at += 3;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn parse_javac_line(line: &str) -> Option<BuildProblem> {

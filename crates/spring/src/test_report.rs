@@ -94,11 +94,7 @@ pub fn scan_test_reports(tool_id: &str, project_root: &Path) -> Vec<TestCase> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let is_report = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("TEST-") && n.ends_with(".xml"));
-            if !is_report {
+            if !is_report(&path) {
                 continue;
             }
             if let Ok(xml) = std::fs::read_to_string(&path)
@@ -111,11 +107,73 @@ pub fn scan_test_reports(tool_id: &str, project_root: &Path) -> Vec<TestCase> {
     cases
 }
 
+/// The longest [`failed_filter`]: Windows takes a command line of 8,191.
+const MAX_FILTER_LENGTH: usize = 6000;
+
+/// The filter of `build_tools::test_command` that runs `failed` again.
+///
+/// A report has the name a test is shown by, which may not be its method's:
+/// `@DisplayName`'s in Gradle's, `[2] 2` for a parameterized one's second value.
+/// The trace says whether it is, as it goes through that method; where it does
+/// not (nor for a failing `@BeforeEach`), all of the class runs.
+pub fn failed_filter(failed: &[&TestCase]) -> Option<String> {
+    let mut classes: Vec<&str> = Vec::new();
+    let mut methods: Vec<(&str, &str)> = Vec::new();
+    for case in failed {
+        match method_of(case) {
+            Some(method) => methods.push((&case.classname, method)),
+            None => classes.push(&case.classname),
+        }
+    }
+    let every_class = failed.iter().map(|case| case.classname.as_str()).collect();
+    let within = |class: &str, outer: &str| class.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('$'));
+    let joined = |mut classes: Vec<&str>, methods: &[(&str, &str)]| {
+        classes.sort_unstable();
+        classes.dedup();
+        let whole = classes.iter().filter(|class| !classes.iter().any(|outer| outer != *class && within(class, outer)));
+        let mut tests: Vec<String> = whole.map(|class| class.to_string()).collect();
+        let single = methods.iter().filter(|(class, _)| !classes.iter().any(|outer| within(class, outer)));
+        tests.extend(single.map(|(class, method)| format!("{class}#{method}")));
+        tests.sort_unstable();
+        tests.dedup();
+        tests.join(",")
+    };
+    [joined(classes, &methods), joined(every_class, &[])]
+        .into_iter()
+        .find(|filter| !filter.is_empty() && filter.len() <= MAX_FILTER_LENGTH)
+}
+
+/// The method `case` is of, if its name tells it and a filter can.
+fn method_of(case: &TestCase) -> Option<&str> {
+    let method = case.name.split(['(', '[', '{']).next()?.trim_end();
+    let is_in_trace = || case.detail.as_ref().is_some_and(|trace| trace.contains(&format!(".{method}(")));
+    (!method.is_empty() && !method.contains([',', '+', '#', '%', '!', '*']) && is_in_trace()).then_some(method)
+}
+
+/// Forgets what earlier runs reported, so that one that does not get as far as
+/// testing, its code not compiling, shows no results. Gradle then runs tests
+/// again that it would otherwise take as done.
+pub fn remove_reports(tool_id: &str, project_root: &Path) {
+    for dir in module_dirs(project_root).iter().filter_map(|module| test_report_dir(tool_id, module)) {
+        for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| is_report(path)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn is_report(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("TEST-") && n.ends_with(".xml"))
+}
+
 /// Whether `case` is one a run narrowed to `filter` (`class` or
-/// `class#method`) covers: the class itself or a nested one, and for a method
-/// the test of that name, with the argument list or index a parameterized or
-/// repeated test appends.
+/// `class#method`, or several separated by commas) covers: the class itself or
+/// a nested one, and for a method the test of that name, with the argument list
+/// or index a parameterized or repeated test appends.
 pub fn matches_filter(case: &TestCase, filter: &str) -> bool {
+    filter.split(',').any(|test| matches_test(case, test))
+}
+
+fn matches_test(case: &TestCase, filter: &str) -> bool {
     let (class, method) = match filter.split_once('#') {
         Some((class, method)) => (class, Some(method)),
         None => (filter, None),

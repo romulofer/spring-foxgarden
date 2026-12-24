@@ -203,3 +203,51 @@ fn a_kotlin_backtick_name_keeps_its_spaces_in_the_filter() {
     assert!(matches_filter(&case("com.example.CalcTest", "subtracts two"), filter));
     assert!(matches_filter(&case("com.example.CalcTest", "subtracts two()"), filter));
 }
+
+fn failed(classname: &str, name: &str, method: &str) -> TestCase {
+    let detail = Some(format!("AssertionFailedError: no\n\tat org.junit.A.fail(A.java:1)\n\tat {classname}.{method}(CalcTest.java:14)"));
+    TestCase { outcome: TestOutcome::Failed, detail, ..case(classname, name) }
+}
+
+fn filter_of(cases: &[TestCase]) -> Option<String> {
+    failed_filter(&cases.iter().collect::<Vec<_>>())
+}
+
+#[test]
+fn failed_tests_run_again_by_their_methods() {
+    let cases = [
+        failed("a.CalcTest", "odd(int)[2]", "odd"),
+        failed("a.CalcTest", "odd(int)[4]", "odd"),
+        failed("a.CalcTest$Inner", "deep", "deep"),
+        failed("a.KtTest", "adds two numbers", "adds two numbers"),
+    ];
+    let filter = filter_of(&cases).unwrap();
+    assert_eq!(filter, "a.CalcTest#odd,a.CalcTest$Inner#deep,a.KtTest#adds two numbers");
+    assert!(cases.iter().all(|case| matches_filter(case, &filter)));
+    assert!(!matches_filter(&case("a.CalcTest", "deep"), &filter));
+}
+
+#[test]
+fn a_failed_test_without_a_known_method_runs_its_class() {
+    let shown_by_another_name = failed("a.CalcTest", "works", "named");
+    let of_a_value = failed("a.CalcTest", "[2] 2", "odd");
+    let before_it = failed("a.SetTest", "a", "up");
+    let nested = failed("a.CalcTest$Inner", "deep", "deep");
+    let other = failed("a.CalcTestMore", "b", "b");
+    let without_a_trace = TestCase { detail: None, ..failed("a.LateTest", "c", "c") };
+    assert_eq!(
+        filter_of(&[shown_by_another_name, of_a_value, before_it, nested, other, without_a_trace]).as_deref(),
+        Some("a.CalcTest,a.CalcTestMore#b,a.LateTest,a.SetTest")
+    );
+    let with_a_comma = failed("a.KtTest", "adds one, two", "adds one, two");
+    assert_eq!(filter_of(&[with_a_comma]).as_deref(), Some("a.KtTest"));
+}
+
+#[test]
+fn too_many_failed_tests_run_by_their_classes_and_far_too_many_not_at_all() {
+    let of_one_class: Vec<_> = (0..500).map(|n| failed("com.example.CalcTest", &format!("adds{n}"), &format!("adds{n}"))).collect();
+    assert_eq!(filter_of(&of_one_class).as_deref(), Some("com.example.CalcTest"));
+    let of_many: Vec<_> = (0..500).map(|n| failed(&format!("com.example.Calc{n}Test"), "adds", "adds")).collect();
+    assert_eq!(filter_of(&of_many), None);
+    assert_eq!(filter_of(&[]), None);
+}

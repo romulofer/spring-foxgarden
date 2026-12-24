@@ -330,3 +330,51 @@ fn a_debugged_test_run_is_the_filtered_one_with_the_jvms_dialing_the_debugger() 
     let script = std::fs::read_to_string(&gradle.args[2]).unwrap();
     assert!(script.contains("System.getProperty('foxgarden.test.jvm.option')"), "{script}");
 }
+
+#[test]
+fn kotlins_compiler_errors_are_read_as_both_tools_print_them() {
+    let problem = |line: &str| parse_output_line(line).map(|p| (p.path, p.line, p.column, p.severity, p.message));
+    let shop = |path: &str, column, severity, message: &str| Some((PathBuf::from(path), 4, column, severity, message.to_string()));
+    let (error, warning) = (ProblemSeverity::Error, ProblemSeverity::Warning);
+    assert_eq!(
+        problem("[ERROR] /p/src/main/kotlin/Shop.kt: (4, 18) Unresolved reference 'missing'."),
+        shop("/p/src/main/kotlin/Shop.kt", 18, error, "Unresolved reference 'missing'.")
+    );
+    assert_eq!(
+        problem("[ERROR] /p/Shop.kt:[4,18] Initializer type mismatch: expected 'Int' (or so)."),
+        shop("/p/Shop.kt", 18, error, "Initializer type mismatch: expected 'Int' (or so).")
+    );
+    assert_eq!(problem("[WARNING] /p/Shop.kt: (4, 2) 'fun g(): Int' is deprecated."), shop("/p/Shop.kt", 2, warning, "'fun g(): Int' is deprecated."));
+    assert_eq!(problem("e: file:///my%20p/Shop.kt:4:16 No."), shop("/my p/Shop.kt", 16, error, "No."));
+    assert_eq!(problem("e: file:///p/build.gradle.kts:4:16: No."), None, "a position ends in a space");
+    assert_eq!(problem("e: file:///p/build.gradle.kts:4:16 No."), shop("/p/build.gradle.kts", 16, error, "No."));
+    assert_eq!(problem("w: file:///C:/p/Shop.kt:4:2 Old."), shop("C:/p/Shop.kt", 2, warning, "Old."));
+    assert_eq!(problem("see: file:///p/Shop.kt:4:2 there"), None);
+}
+
+#[test]
+fn several_tests_run_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let filter = "a.CalcTest#adds two,a.SetTest";
+    let maven = test_command(MAVEN, dir.path(), filter).unwrap();
+    assert!(maven.args.iter().any(|arg| arg == "-Dtest=a.CalcTest#adds*two,a.SetTest"), "{:?}", maven.args);
+    let gradle = test_command(GRADLE, dir.path(), filter).unwrap();
+    assert!(gradle.args.ends_with(&["test", "--tests", "a.CalcTest.adds two", "--tests", "a.SetTest"].map(String::from)), "{:?}", gradle.args);
+}
+
+#[test]
+fn a_test_run_starts_without_the_reports_of_earlier_ones() {
+    for (tool, reports) in [(MAVEN, "module/target/surefire-reports"), (GRADLE, "module/build/test-results/test")] {
+        let dir = tempfile::tempdir().unwrap();
+        let reports = dir.path().join(reports);
+        std::fs::create_dir_all(&reports).unwrap();
+        for name in ["TEST-a.CalcTest.xml", "a.CalcTest.txt"] {
+            std::fs::write(reports.join(name), "<testsuite><testcase name='a' classname='b'/></testsuite>").unwrap();
+        }
+        command(tool, dir.path(), BuildTask::Compile);
+        assert_eq!(crate::test_report::scan_test_reports(tool, dir.path()).len(), 1);
+        command(tool, dir.path(), BuildTask::Test);
+        assert!(crate::test_report::scan_test_reports(tool, dir.path()).is_empty());
+        assert!(reports.join("a.CalcTest.txt").is_file());
+    }
+}
