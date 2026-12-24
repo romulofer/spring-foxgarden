@@ -102,3 +102,146 @@ fn an_edit_that_joins_the_lines_is_followed() {
     assert_eq!(edited.root_node().to_sexp(), parse(after).root_node().to_sexp());
     assert!(!edited.root_node().has_error());
 }
+
+#[test]
+fn the_name_of_a_modifier_may_name_something_else() {
+    for source in [
+        "fun a() {\n    open(\"Items\")\n}",
+        "fun a() {\n    b()\n    open(\"Items\")\n}",
+        "fun a() {\n    open = true\n    inner.go()\n    data[1] = 2\n}",
+        "fun a() = b.let { external -> external.c() }",
+        "fun a() = b.let { override ->\n    override.c()\n}",
+        "fun a() = b.map { value, inner -> value + inner }",
+        "fun a(open: Int, value: Int) = open + value",
+        "fun a() { if (open) close() else open() }",
+        "fun a() { open { b() } }",
+        "fun a() { while (b < out.size) { } }",
+        "fun a() { while (b + 1 < c && d < out) { } }",
+        "fun a() { open\n}",
+        "fun a(dynamic: Dynamic) = when (dynamic?.type) { else -> dynamic.type }",
+        "fun a() { val dynamic = pool.get() ?: b() }",
+        "val a: dynamic = 1",
+    ] {
+        let tree = parse(source);
+        assert!(!tree.root_node().has_error(), "{source}: {}", tree.root_node().to_sexp());
+    }
+}
+
+#[test]
+fn a_modifier_before_a_declaration_is_one() {
+    for source in [
+        "open class A",
+        "private\n\nfun a() = 1",
+        "internal /* one */ val a = 1",
+        "public // one\nval a = 1",
+        "open @Deprecated(\"\") fun a() = 1",
+        "inline fun <T> a(crossinline by: () -> T, noinline of: () -> T) = 1",
+        "class A private constructor(private val a: Int, vararg val b: Int)",
+        "value class `A B`(val a: Int)",
+        "data object A",
+        "class A : B<out C> { private val a: List<out (Int) -> Int>? = null }",
+        "class A { private var a: suspend () -> Unit = { } }",
+        "class A { override operator fun plus(a: Int) = 1 }",
+        "class A { protected abstract infix fun a(b: Int) }",
+    ] {
+        let tree = parse(source);
+        let mut has_modifiers = false;
+        fg_extension::walk_tree(tree.root_node(), |node, _| {
+            has_modifiers |= node.kind() == "modifiers";
+            fg_extension::Walk::Descend
+        });
+        assert!(has_modifiers && !tree.root_node().has_error(), "{source}: {}", tree.root_node().to_sexp());
+    }
+}
+
+#[test]
+fn an_accessor_may_follow_a_semicolon() {
+    for source in [
+        "class A { var a = 1; private set }",
+        "class A {\n    var a = 1; private set\n    val b = 2\n}",
+        "class A {\n    var a: Int = 1; internal set(value) { field = value }\n}",
+        "class A { val a: Int; get() = 1 }",
+        "class A {\n    var a: Int get() = b.a ; set(value) { b.a = value }\n    val c = 1\n}",
+        "class A {\n    var a: Int; get() = b.a; set(value) { b.a = value }\n}",
+        "class A { val a = 1; private val b = 2 }",
+        "class A { val a = 1; fun set() = 1 }",
+        "fun a() { val b = 1; set(2) }",
+        "fun a() { val b = 1; b.go() }",
+    ] {
+        let tree = parse(source);
+        assert!(!tree.root_node().has_error(), "{source}: {}", tree.root_node().to_sexp());
+    }
+    let tree = parse("fun a() { val b = 1; set(2) }").root_node().to_sexp();
+    assert!(tree.contains("call_expression"), "{tree}");
+}
+
+#[test]
+fn a_modifier_may_stand_between_an_annotation_and_the_constructor() {
+    for source in [
+        "class A\n@Inject\nprivate constructor(val a: Int)",
+        "class A\n@Inject\n@JvmOverloads\npublic constructor(val a: Int) : B()",
+        "class A\n@Named(\"b c\")\ninternal constructor(val a: Int)",
+        "class A\n@Inject private constructor(val a: Int)",
+        "class A\n@Inject\nconstructor(val a: Int)",
+        "class A {\n    class B\n    internal constructor(val a: Int) {\n        val b = 1\n    }\n}",
+        "class A {\n    val a = 1\n    internal constructor(b: Int) : this()\n}",
+        "class A\n@Inject\nprivate class B",
+        "class A\n@Inject\nfun b() = 1",
+    ] {
+        let tree = parse(source);
+        assert!(!tree.root_node().has_error(), "{source}: {}", tree.root_node().to_sexp());
+    }
+}
+
+#[test]
+fn another_catch_may_stand_on_its_own_line() {
+    for source in [
+        "fun a() {\n    try { b() } catch (e: C) { d() }\n    catch (e: E) { d() }\n    catch (e: F) { d() }\n    finally { d() }\n    b()\n}",
+        "fun a() {\n    b()\n    b()\n    \n\n    catchAll(1)\n}",
+    ] {
+        let tree = parse(source);
+        assert!(!tree.root_node().has_error(), "{source}: {}", tree.root_node().to_sexp());
+    }
+}
+
+#[test]
+fn a_comma_may_follow_the_last_type_parameter() {
+    for source in [
+        "interface A<\n    B : C<out D>,\n    E : F,\n>",
+        "interface A<B : C,>",
+        "fun <A, B,> a(b: Int,) = c<A, B>(b,)",
+        "val a = \"\"\"one, > two\"\"\"",
+        "fun a() = b(1, 2 > 1)",
+    ] {
+        let tree = parse(source);
+        assert!(!tree.root_node().has_error(), "{source}: {}", tree.root_node().to_sexp());
+    }
+}
+
+/// `open` is a modifier until what comes after it is typed, and the token before
+/// the edit must not be used again.
+#[test]
+fn a_word_turns_into_a_name_as_what_follows_is_typed() {
+    let start = "fun a() {\n    open ";
+    let end = "\n    b()\n}\n";
+    let mut parser = parser();
+    let mut typed = String::new();
+    let mut tree = parser.parse(format!("{start}{end}"), None).unwrap();
+    for c in "= true".chars() {
+        let at = start.len() + typed.len();
+        typed.push(c);
+        let column = at - start.find("    open").unwrap();
+        tree.edit(&InputEdit {
+            start_byte: at,
+            old_end_byte: at,
+            new_end_byte: at + 1,
+            start_position: Point::new(1, column),
+            old_end_position: Point::new(1, column),
+            new_end_position: Point::new(1, column + 1),
+        });
+        let source = format!("{start}{typed}{end}");
+        tree = parser.parse(&source, Some(&tree)).unwrap();
+        assert_eq!(tree.root_node().to_sexp(), parse(&source).root_node().to_sexp(), "{source}");
+    }
+    assert!(!tree.root_node().has_error());
+}
