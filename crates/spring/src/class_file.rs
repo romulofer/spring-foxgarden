@@ -34,6 +34,7 @@ pub(crate) const FINAL: u16 = 0x0010;
 /// Of a method; a field's is `volatile`'s.
 pub(crate) const VARARGS: u16 = 0x0080;
 pub(crate) const INTERFACE: u16 = 0x0200;
+pub(crate) const ABSTRACT: u16 = 0x0400;
 pub(crate) const ANNOTATION: u16 = 0x2000;
 pub(crate) const ENUM: u16 = 0x4000;
 /// Made by the compiler, for no one to call.

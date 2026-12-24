@@ -10,12 +10,14 @@
 //! `TypeMember`.
 
 use std::cell::Cell;
+use std::ops::Range;
 
 use fg_extension::{
-    MemberKind, MemberStep, MemberView, ReceiverType, TypeDeclaration, TypeFields, TypeMember, Walk, walk_tree,
+    GivenValue, MemberKind, MemberStep, MemberView, ReceiverType, TypeDeclaration, TypeFields, TypeMember, Walk, walk_tree,
 };
 use tree_sitter::{Node, Tree};
 
+use crate::call_types::boxed;
 use crate::fields::{FieldInfo, fields_in_type, java_classes_with_fields};
 use crate::identifier_type::{
     Declared, This, child_by_kind, declared_java, declared_kotlin, enclosing_class_kotlin, expression_type_kotlin, last_child,
@@ -29,9 +31,11 @@ use crate::methods::{
     MethodSignature, all_methods_in_type, enclosing_class, inherited_methods, methods_in_type, methods_of_a_value,
     superclass_name,
 };
+use crate::imported_functions::{type_imported_for, type_of_imported_functions};
 use crate::imports::imported_paths;
 use crate::library_types::{
-    call, holds_others, names_in_library, is_holder, is_its_receiver, is_made_of_what_is_returned, is_what_is_returned, member_of_holder,
+    UNKNOWN,
+    call, created_by, holds_others, names_in_library, is_holder, is_its_receiver, is_made_of_what_is_returned, is_what_is_returned, member_of_holder,
     name_and_arguments, without_wildcard,
 };
 use crate::lombok_members::generated_type;
@@ -101,6 +105,19 @@ pub fn written_type(language_id: &str, tree: &Tree, source: &str, written: &str,
     let model = Model::of(language_id, tree, source)?;
     // Not `receiver` with `view`: a name in full has no constant to look for.
     Some(ReceiverType { view, ..model.receiver(model.type_named("", written), MemberView::Outside) })
+}
+
+/// The type of the value at `range`, given to a call, or of what it returns if
+/// it is a function. Not one that Kotlin gives to a parameter by its name.
+pub fn argument_type(language_id: &str, tree: &Tree, source: &str, range: Range<usize>) -> Option<ReceiverType> {
+    let model = Model::of(language_id, tree, source)?;
+    let value = model.value_at(&range)?;
+    let is_named = value.parent().is_some_and(|parent| parent.kind() == "value_argument" && parent.named_child_count() > 1);
+    match is_function(value, source) {
+        _ if is_named => None,
+        true => model.returned_by(value, MAX_VALUES),
+        false => model.value_type(value, MAX_VALUES),
+    }
 }
 
 /// `type_name`'s own members as `view` sees them. A Java array has two.
@@ -178,7 +195,7 @@ pub fn receiver_type(language_id: &str, tree: &Tree, source: &str, byte: usize, 
     let links = if source.get(..byte)?.ends_with(receiver) {
         chain_before(tree, source, byte)?
     } else {
-        vec![Link { name: receiver, start: byte, arguments: None, last_argument: None }]
+        vec![Link { name: receiver, start: byte, arguments: None, given: Vec::new() }]
     };
     model.follow(&links, byte, MAX_VALUES)
 }
@@ -305,12 +322,12 @@ impl<'a> Model<'a> {
             };
             return then(self.receiver(type_name, view), &links[at + 1..]);
         }
-        let first = links[0];
+        let first = &links[0];
         if self.language_id == KOTLIN && self.source[..first.start].ends_with("this@") {
             return then(self.receiver(first.name.to_string(), MemberView::Inside), &links[1..]);
         }
         if first.name.is_empty() {
-            return then(self.receiver(self.cast_type(first.start)?, MemberView::Outside), &links[1..]);
+            return then(self.group_type(first.start, values_left)?, &links[1..]);
         }
 
         if first.arguments.is_none() {
@@ -336,7 +353,8 @@ impl<'a> Model<'a> {
         let is_type = |link: &Link| starts_with_a_capital(link.name);
         // `com.example.` before a type.
         let package = links.iter().position(is_type).filter(|types| links[..*types].iter().all(|link| link.arguments.is_none()));
-        let links = &links[package.unwrap_or(0)..];
+        let (package, links) = links.split_at(package.unwrap_or(0));
+        let in_package = |name: &str| package.iter().map(|link| link.name).chain([name]).collect::<Vec<_>>().join(".");
         // What is created: `Foo()` of `new Outer.Foo().bar()`.
         let created = match self.language_id {
             JAVA => links.iter().position(|link| link.arguments.is_some()).filter(|_| is_after_new(self.source, first.start)),
@@ -344,27 +362,49 @@ impl<'a> Model<'a> {
         };
         if let Some(at) = created {
             let path: Vec<&str> = links[..=at].iter().map(|link| link.name).collect();
-            return then(self.receiver(path.join("."), MemberView::Outside), &links[at + 1..]);
+            let mut created = in_package(&path.join("."));
+            if let Some(arguments) = type_arguments_at(self.source, links[at].start + links[at].name.len()) {
+                created = self.type_named(&self.type_around(byte).unwrap_or_default(), &(created + arguments));
+            }
+            return then(self.receiver(created, MemberView::Outside), &links[at + 1..]);
         }
         if is_type(&links[0]) && links[0].arguments.is_none() {
-            return then(self.receiver(links[0].name.to_string(), MemberView::Static), &links[1..]);
+            return then(self.receiver(in_package(links[0].name), MemberView::Static), &links[1..]);
         }
-        then(self.owner_of(links[0].name, byte, values_left)?, links)
+        then(self.owner_of(&links[0], byte, values_left)?, links)
     }
 
-    /// What the member `name`, written alone at `byte`, is a member of. In
+    /// What the member `link`, written alone at `byte`, is a member of. In
     /// `order.apply { }` that is `order`, unless the type around is seen to
-    /// declare it.
-    fn owner_of(&self, name: &str, byte: usize, values_left: usize) -> Option<ReceiverType> {
+    /// declare it. A function that nothing here declares is one the file
+    /// imports, by its own name or with others.
+    fn owner_of(&self, link: &Link, byte: usize, values_left: usize) -> Option<ReceiverType> {
         let around = || Some(self.receiver(self.type_around(byte)?, MemberView::Inside));
-        if !matches!(self.this_in_kotlin(byte), Some(This::Value(_))) {
-            return self.this(byte, values_left);
-        }
-        let is_declared_around = self.type_around(byte).is_some_and(|type_name| {
+        let is_declared_around = || self.type_around(byte).is_some_and(|type_name| {
             let members = type_members(self.language_id, self.tree, self.source, &type_name, MemberView::Inside);
-            members.iter().any(|member| member.name == name)
+            members.iter().any(|member| member.name == link.name)
         });
-        if is_declared_around { around() } else { self.this(byte, values_left).or_else(around) }
+        let imports = imported_paths(self.tree.root_node(), self.source, self.language_id);
+        if let Some(type_name) = type_imported_for(link.name, &imports)
+            && !is_declared_around()
+        {
+            return Some(self.receiver(type_name.to_string(), MemberView::Static));
+        }
+        let is_value = matches!(self.this_in_kotlin(byte), Some(This::Value(_)));
+        let this = match is_value && is_declared_around() {
+            true => around(),
+            false => self.this(byte, values_left).or_else(|| around().filter(|_| is_value)),
+        };
+        let functions = type_of_imported_functions(&imports, self.language_id).filter(|_| link.arguments.is_some());
+        let Some(functions) = functions else { return this };
+        match this {
+            Some(this) if !(this.in_this_file && this.library_names.is_empty() && this.steps.is_empty()) => {
+                // One type can be told to have more, not a value's.
+                if created_by(link.name).is_none() { Some(this) } else { Some(only(functions)) }
+            }
+            Some(this) => Some(ReceiverType { library_names: vec![functions], ..this }),
+            None => Some(only(functions)),
+        }
     }
 
     /// The members `link` stands for: more than one for some collectors, none
@@ -386,7 +426,13 @@ impl<'a> Model<'a> {
             name: link.name.to_string(),
             arguments: link.arguments,
             returns: returns.map(Box::new),
+            given: link.given.iter().map(|range| self.given(range.clone())).collect(),
         }]
+    }
+
+    fn given(&self, range: Range<usize>) -> GivenValue {
+        let is_function = self.value_at(&range).is_some_and(|value| is_function(value, self.source));
+        GivenValue { range, is_function, type_: None }
     }
 
     /// The members that give what `collect(Collectors.toList())` and its like
@@ -420,9 +466,14 @@ impl<'a> Model<'a> {
     }
 
     fn last_argument(&self, link: &Link) -> Option<Node<'a>> {
-        let start = link.last_argument?;
+        self.value_at(link.given.last()?)
+    }
+
+    /// The value given to a call at `range`.
+    fn value_at(&self, range: &Range<usize>) -> Option<Node<'a>> {
+        let start = range.start;
         let mut node = self.tree.root_node().descendant_for_byte_range(start, start + 1)?;
-        while let Some(parent) = node.parent().filter(|parent| parent.start_byte() == start)
+        while let Some(parent) = node.parent().filter(|parent| parent.start_byte() == start && parent.end_byte() <= range.end)
             && !matches!(parent.kind(), "value_argument" | "annotated_lambda")
         {
             node = parent;
@@ -444,7 +495,12 @@ impl<'a> Model<'a> {
             "lambda_literal" => last_child(function).filter(|last| last.kind() != "lambda_parameters")?,
             _ => return self.returned_by_reference(function, values_left),
         };
-        self.value_type(value, values_left)
+        let returned = self.value_type(value, values_left)?;
+        // `Integer` for `x -> 1`: it is told as a type argument.
+        match boxed(&returned.type_name) {
+            class if class == returned.type_name || self.language_id == KOTLIN => Some(returned),
+            class => Some(self.receiver(class, MemberView::Outside)),
+        }
     }
 
     fn returned_by_reference(&self, reference: Node, values_left: usize) -> Option<ReceiverType> {
@@ -467,7 +523,7 @@ impl<'a> Model<'a> {
             KOTLIN if is_of_type => None,
             _ => Some(usize::from(!is_of_type)),
         };
-        links.push(Link { name, start: reference.end_byte() - name.len(), arguments, last_argument: None });
+        links.push(Link { name, start: reference.end_byte() - name.len(), arguments, given: Vec::new() });
         self.follow(&links, reference.start_byte(), values_left.checked_sub(1)?)
     }
 
@@ -483,18 +539,36 @@ impl<'a> Model<'a> {
         {
             return Some(self.receiver(self.type_named(&around(), &told), MemberView::Outside));
         }
+        if self.language_id == KOTLIN
+            && let Some((name, class)) = self.source[value.byte_range()].split_once("::class")
+            && value.kind() == "navigation_expression"
+            && matches!(class, "" | ".java" | ".javaObjectType")
+        {
+            let class = if class.is_empty() { "kotlin.reflect.KClass" } else { "java.lang.Class" };
+            return Some(self.receiver(self.type_named(&around(), &format!("{class}<{name}>")), MemberView::Outside));
+        }
         match value.kind() {
+            "in_expression" | "is_expression" => Some(self.receiver("Boolean".to_string(), MemberView::Outside)),
             "parenthesized_expression" => self.value_type(value.named_child(0)?, values_left),
             "cast_expression" => Some(self.receiver(written(value.child_by_field_name("type")?), MemberView::Outside)),
             "as_expression" => Some(self.receiver(written(value.child_by_field_name("right")?), MemberView::Outside)),
-            "binary_expression" | "unary_expression" => {
-                let operator = value.child_by_field_name("operator")?;
-                let operand = match &self.source[operator.byte_range()] {
-                    "?:" => value.child_by_field_name("left")?,
-                    "!!" => value.child_by_field_name("argument")?,
-                    _ => return None,
-                };
-                self.value_type(operand, values_left)
+            "binary_expression" | "unary_expression" | "range_expression" | "infix_expression" => self.operation_type(value, values_left),
+            // One of two values: known when they are the same.
+            "ternary_expression" => {
+                self.type_of_both(value.child_by_field_name("consequence")?, value.child_by_field_name("alternative")?, values_left)
+            }
+            "if_expression" => {
+                let condition = value.child_by_field_name("condition")?;
+                let mut cursor = value.walk();
+                let branches: Vec<Node> = value.named_children(&mut cursor).filter(|part| *part != condition && !part.is_extra()).collect();
+                let [then, otherwise] = branches[..] else { return None };
+                self.type_of_both(result_of(then)?, result_of(otherwise)?, values_left)
+            }
+            // `new Box<Foo>()`, but not `new Box<>()`.
+            "object_creation_expression"
+                if value.child_by_field_name("type").is_some_and(|type_| self.is_with_arguments(type_)) =>
+            {
+                Some(self.receiver(written(value.child_by_field_name("type")?), MemberView::Outside))
             }
             "identifier" | "this" | "this_expression" | "field_access" | "method_invocation"
             | "object_creation_expression" | "navigation_expression" | "call_expression" | "array_access"
@@ -502,8 +576,76 @@ impl<'a> Model<'a> {
                 // From its start: a lambda's scope may end where its value does.
                 self.follow(&chain_before(self.tree, self.source, value.end_byte())?, value.start_byte(), values_left)
             }
-            _ => None,
+            _ => {
+                let type_name = literal_type_java(value, self.source).filter(|_| self.language_id == JAVA)?;
+                Some(self.receiver(self.type_named(&around(), &type_name), MemberView::Outside))
+            }
         }
+    }
+
+    fn is_with_arguments(&self, type_: Node) -> bool {
+        name_and_arguments(&self.source[type_.byte_range()]).is_some_and(|(_, arguments)| arguments != [""])
+    }
+
+    /// The type of two values when it is the same, `null` being of any.
+    fn type_of_both(&self, one: Node, other: Node, values_left: usize) -> Option<ReceiverType> {
+        let is_null = |node: Node| &self.source[node.byte_range()] == "null";
+        match (is_null(one), is_null(other)) {
+            (true, _) => self.value_type(other, values_left),
+            (_, true) => self.value_type(one, values_left),
+            _ => self.value_type(one, values_left).filter(|type_| self.value_type(other, values_left).as_ref() == Some(type_)),
+        }
+    }
+
+    /// The type of `a + b`, `!a`, `a to b` and the like. In Kotlin most are
+    /// calls of a function of `a`'s type.
+    fn operation_type(&self, operation: Node, values_left: usize) -> Option<ReceiverType> {
+        let known = |type_name: &str| Some(self.receiver(type_name.to_string(), MemberView::Outside));
+        let is_kotlin = self.language_id == KOTLIN;
+        let mut cursor = operation.walk();
+        let parts: Vec<Node> = operation.children(&mut cursor).filter(|part| !part.is_extra()).collect();
+        let written = |part: Node| &self.source[part.byte_range()];
+        let (left, operator, right) = match parts[..] {
+            [left, operator, right] => (left, written(operator), right),
+            [value, operator] if written(operator) == "!!" => return self.value_type(value, values_left),
+            [operator, value] => {
+                return match written(operator) {
+                    "!" => known(if is_kotlin { "Boolean" } else { "boolean" }),
+                    "-" | "+" if !is_kotlin => self.value_type(value, values_left),
+                    _ => None,
+                };
+            }
+            _ => return None,
+        };
+        match operator {
+            "?:" => return self.value_type(left, values_left),
+            "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">=" | "&&" | "||" => {
+                return known(if is_kotlin { "Boolean" } else { "boolean" });
+            }
+            "+" if !is_kotlin => {
+                let is_text = |value: Node| self.value_type(value, values_left).is_some_and(|type_| type_.type_name == "String" && type_.steps.is_empty());
+                return if is_text(left) || is_text(right) { known("String") } else { None };
+            }
+            _ if !is_kotlin => return None,
+            _ => {}
+        }
+        let function = match operator {
+            "+" => "plus",
+            "-" => "minus",
+            "*" => "times",
+            "/" => "div",
+            "%" => "rem",
+            ".." => "rangeTo",
+            "..<" => "rangeUntil",
+            _ if operation.kind() == "infix_expression" => operator,
+            _ => return None,
+        };
+        // `to` extends every type, one that no library knows too.
+        let is_to = function == "to";
+        let mut found = if is_to { only(type_of_imported_functions(&[], KOTLIN)?) } else { self.value_type(left, values_left)? };
+        let given: Vec<GivenValue> = [left, right][usize::from(!is_to)..].iter().map(|value| self.given(value.byte_range())).collect();
+        found.steps.push(MemberStep { arguments: Some(given.len()), given, ..call(function) });
+        Some(found)
     }
 
     /// The type `byte` sits in.
@@ -537,23 +679,14 @@ impl<'a> Model<'a> {
         this_kotlin(self.tree.root_node().named_descendant_for_byte_range(byte, byte)?, self.source)
     }
 
-    /// The type of `((Foo) bar)`, `(bar as Foo)` or a string, which starts at
-    /// `start`.
-    fn cast_type(&self, start: usize) -> Option<String> {
+    /// The type of `((Foo) bar)`, of any other expression in parentheses or of
+    /// a string, which starts at `start`.
+    fn group_type(&self, start: usize, values_left: usize) -> Option<ReceiverType> {
         if self.source[start..].starts_with('"') {
-            return Some("String".to_string());
+            return Some(self.receiver("String".to_string(), MemberView::Outside));
         }
-        let mut node = self.tree.root_node().descendant_for_byte_range(start, start + 1)?.parent()?;
-        while node.kind() == "parenthesized_expression" {
-            node = node.named_child(0)?;
-        }
-        let written = match node.kind() {
-            "cast_expression" => node.child_by_field_name("type")?,
-            "as_expression" => node.child_by_field_name("right")?,
-            _ => return None,
-        };
-        let around = self.type_around(start).unwrap_or_default();
-        Some(self.type_named(&around, &self.source[written.byte_range()]))
+        let group = self.tree.root_node().descendant_for_byte_range(start, start + 1)?.parent()?;
+        self.value_type(Some(group).filter(|group| group.kind() == "parenthesized_expression")?, values_left)
     }
 
     /// The type `written` in the body of `type_name` stands for. One of a
@@ -562,6 +695,9 @@ impl<'a> Model<'a> {
     /// not declare. A package before it stays.
     fn type_named(&self, type_name: &str, written: &str) -> String {
         let written = without_wildcard(written);
+        if written == UNKNOWN {
+            return written.to_string();
+        }
         if let Some(element) = written.strip_suffix("[]") {
             return format!("Array<{}>", self.type_named(type_name, element));
         }
@@ -656,6 +792,64 @@ impl<'a> Model<'a> {
         let import = paths.iter().find(|path| path.rsplit('.').next() == Some(first));
         import.map_or_else(|| type_name.to_string(), |path| type_path(path) + rest)
     }
+}
+
+/// The type that has the functions `functions` stands for, and nothing else
+/// (`imported_functions`).
+fn only(functions: String) -> ReceiverType {
+    ReceiverType {
+        type_name: String::new(),
+        source_name: String::new(),
+        view: MemberView::Inside,
+        in_this_file: true,
+        library_names: vec![functions],
+        steps: Vec::new(),
+    }
+}
+
+/// `<Order>` of `ArrayList<Order>(1)`, when that is what comes at `start`. Of
+/// Java's `<>` there are none.
+fn type_arguments_at(source: &str, start: usize) -> Option<&str> {
+    let rest = source[start..].strip_prefix('<')?;
+    let mut depth = 1usize;
+    let end = rest.find(|c| {
+        depth = match c {
+            '<' => depth + 1,
+            '>' => depth - 1,
+            _ => depth,
+        };
+        depth == 0
+    })?;
+    (!rest[..end].trim().is_empty()).then(|| &source[start..start + end + 2])
+}
+
+/// The value of a branch of Kotlin's `if`, a block's last.
+fn result_of(branch: Node) -> Option<Node> {
+    if branch.kind() == "block" { last_child(branch) } else { Some(branch) }
+}
+
+/// The type Java's `value` has by its form alone.
+fn literal_type_java(value: Node, source: &str) -> Option<String> {
+    let text = &source[value.byte_range()];
+    Some(match value.kind() {
+        "string_literal" => "String".to_string(),
+        "character_literal" => "char".to_string(),
+        "true" | "false" | "instanceof_expression" => "boolean".to_string(),
+        "decimal_integer_literal" | "hex_integer_literal" | "octal_integer_literal" | "binary_integer_literal" => {
+            if text.ends_with(['l', 'L']) { "long" } else { "int" }.to_string()
+        }
+        "decimal_floating_point_literal" | "hex_floating_point_literal" => {
+            if text.ends_with(['f', 'F']) { "float" } else { "double" }.to_string()
+        }
+        "class_literal" => format!("Class<{}>", &source[value.named_child(0)?.byte_range()]),
+        "array_creation_expression" => {
+            let mut cursor = value.walk();
+            let dimensions = value.children_by_field_name("dimensions", &mut cursor);
+            let count: usize = dimensions.map(|dimensions| source[dimensions.byte_range()].matches("[").count()).sum();
+            source[value.child_by_field_name("type")?.byte_range()].to_string() + &"[]".repeat(count)
+        }
+        _ => return None,
+    })
 }
 
 /// Whether `node` is a lambda or a reference to a function. The grammar takes

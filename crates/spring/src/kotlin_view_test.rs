@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use fg_extension::{ReceiverType, TypeLibrary};
+use fg_extension::{GivenValue, ReceiverType, TypeLibrary};
 
 use super::*;
 use crate::library_types::call;
@@ -38,6 +38,10 @@ fn open(dir: &Path) -> JvmLibrary {
             class("shop/Order Ljava/lang/Object;Ljava/lang/Comparable<Lshop/Order;>;\n getTags ()Ljava/util/List<Ljava/lang/String;>;\n static NONE Lshop/Order;\n static Companion Lshop/Order$Companion;\n type Companion\n type Line"),
         ),
         ("shop/Order$Companion.class", class("shop/Order$Companion\n open ()Lshop/Order;")),
+        (
+            "shop/Orders.class",
+            class("shop/Orders\n static open (Ljava/lang/Object;)Lshop/Order;\n static firstOf <T:Ljava/lang/Object;>(Ljava/util/List<+TT;>;)TT;\n static firstOf (I)I"),
+        ),
     ];
     jar(&shop, &classes.each_ref().map(|(name, bytes)| (*name, &bytes[..])));
     JvmLibrary::open(dir, &[shop, kotlin_stdlib(dir)], || vec![dir.join("jdk")]).unwrap()
@@ -77,7 +81,7 @@ fn a_string_has_kotlins_members_and_the_functions_that_extend_it() {
     let common = library.members(KOTLIN, "kotlin.String", MemberView::Outside).unwrap().into_iter().filter(|member| member.is_common);
     assert_eq!(
         common.map(written).collect::<Vec<_>>(),
-        ["toString(): String", "equals(Any?): Boolean", "hash(): Int", "let((String) -> R): R"]
+        ["toString(): String", "equals(Any?): Boolean", "hash(): Int", "let((String) -> R): R", "to(B): Map.Entry<String, B>"]
     );
     assert_eq!(listed(&library, "kotlin.String", MemberView::Static), ["format(String, Any?...): String"]);
     assert_eq!(listed(&library, "kotlin.Int", MemberView::Static), ["MAX_VALUE: Int"]);
@@ -184,6 +188,52 @@ fn a_chain_goes_through_kotlins_types_and_functions() {
     }
 }
 
+#[test]
+fn a_call_gives_what_the_values_it_is_given_tell() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = open(dir.path());
+    let given = |name: &str, given: &[&str]| {
+        let given = given.iter().map(|written| GivenValue {
+            range: 0..0,
+            is_function: written.starts_with("->"),
+            type_: Some(ReceiverType {
+                type_name: written.trim_start_matches("->").to_string(),
+                source_name: String::new(),
+                view: MemberView::Outside,
+                in_this_file: false,
+                library_names: Vec::new(),
+                steps: Vec::new(),
+            }),
+        });
+        MemberStep { arguments: Some(given.len()), given: given.collect(), ..call(name) }
+    };
+
+    for (type_name, step, expected) in [
+        ("static ", given("listOf", &["Order"]), Some("kotlin.collections.List<Order>")),
+        ("static ", given("listOf", &["Order", "Order"]), Some("kotlin.collections.List<Order>")),
+        // Unlike Java's, an array is one value.
+        ("static ", given("listOf", &["kotlin.Array<Order>"]), Some("kotlin.collections.List<kotlin.Array<Order>>")),
+        ("static ", given("held", &["->Order"]), Some("Order")),
+        // `order to 1`, `Order` being the project's.
+        ("static ", given("to", &["Order", "kotlin.Int"]), Some("kotlin.collections.Map.Entry<Order, kotlin.Int>")),
+        ("static ", given("gone", &[]), None),
+        ("static ", given("printed", &["Order"]), None),
+        ("static ", given("trim", &["kotlin.String"]), None),
+        ("static shop.Orders", given("open", &["Order"]), Some("shop.Order")),
+        // Java's `List` is given one that cannot be changed.
+        ("shop.Orders", given("firstOf", &["kotlin.collections.List<Order>"]), Some("Order")),
+        ("shop.Orders", given("firstOf", &["java.util.ArrayList<Order>"]), Some("Order")),
+        ("kotlin.String", given("atLeast", &["kotlin.String"]), Some("kotlin.String")),
+    ] {
+        assert_eq!(library.member_type(KOTLIN, type_name, &step).map(|(written, _)| written).as_deref(), expected, "{type_name} {step:?}");
+    }
+    assert!(library.depends_on_arguments(KOTLIN, "static ", &given("listOf", &["Order"])));
+    assert!(library.depends_on_arguments(KOTLIN, "shop.Orders", &given("firstOf", &["Order"])));
+    assert!(!library.depends_on_arguments(KOTLIN, "static ", &given("gone", &["Order"])));
+    // To Java there are only the ones its file imports.
+    assert!(library.member_type(JAVA, "static ", &given("listOf", &["Order"])).is_none());
+}
+
 /// The project's types have those functions too, but only the project knows
 /// which type it is.
 #[test]
@@ -194,7 +244,7 @@ fn what_every_value_has_is_told_for_any_type() {
     let members = library.members(KOTLIN, "java.lang.Object", MemberView::Outside).unwrap();
     assert!(members.iter().all(|member| member.is_common));
     let members: Vec<String> = members.into_iter().map(written).collect();
-    assert_eq!(members, ["equals(Any?): Boolean", "toString(): String", "hash(): Int", "let((T) -> R): R"]);
+    assert_eq!(members, ["equals(Any?): Boolean", "toString(): String", "hash(): Int", "let((T) -> R): R", "to(B): Map.Entry<A, B>"]);
 }
 
 /// What a Kotlin source of the project calls `String` is Java's to a Java file.

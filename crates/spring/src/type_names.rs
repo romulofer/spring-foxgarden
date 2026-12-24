@@ -29,6 +29,9 @@ pub(crate) const KOTLIN_TYPES: TypeKinds = TypeKinds {
     unnamed: &["companion_object", "object_literal", "enum_entry"],
 };
 
+/// What comes before a type's name where it is declared, in either language.
+const DECLARING: &[&str] = &["class", "interface", "enum", "record", "object"];
+
 impl TypeKinds {
     fn is_named(&self, node: Node) -> bool {
         self.named.contains(&node.kind())
@@ -68,21 +71,40 @@ impl TypeKinds {
 
     /// The type `name` stands for. A path may leave out its outermost types.
     pub fn find<'a>(&self, tree: &'a Tree, source: &str, name: &str) -> Option<Node<'a>> {
-        let place = self.place(name);
+        let Some((kind, start)) = self.place(name) else {
+            return self.find_named(tree, source, name);
+        };
         let mut found = None;
         walk_tree(tree.root_node(), |node, _| {
-            let is_it = match place {
-                Some((_, start)) if node.start_byte() > start || node.end_byte() <= start => return Walk::Skip,
-                Some((kind, start)) => node.kind() == kind && node.start_byte() == start,
-                None => self.is_named(node) && self.is_at_path(node, source, name),
-            };
-            if is_it {
+            if node.start_byte() > start || node.end_byte() <= start {
+                return Walk::Skip;
+            }
+            if node.kind() == kind && node.start_byte() == start {
                 found = Some(node);
                 return Walk::Stop;
             }
             Walk::Descend
         });
         found
+    }
+
+    /// The type at the path `path`. Looked for where the text has its name: one
+    /// typed character asks for many, and a walk through the tree of a long
+    /// file takes milliseconds.
+    fn find_named<'a>(&self, tree: &'a Tree, source: &str, path: &str) -> Option<Node<'a>> {
+        let name = path.rsplit('.').next().filter(|name| !name.is_empty())?;
+        // A comment may come between them.
+        let is_declared = |before: &str| {
+            let before = before.trim_end();
+            before.ends_with("*/") || DECLARING.iter().any(|keyword| before.ends_with(keyword))
+        };
+        let mut places = source.match_indices(name).filter(|(start, _)| is_declared(&source[..*start]));
+        places.find_map(|(start, _)| {
+            let written = tree.root_node().descendant_for_byte_range(start, start + name.len())?;
+            let declaration = written.parent().filter(|parent| self.is_named(*parent))?;
+            let is_its_name = declaration.child_by_field_name("name") == Some(written);
+            Some(declaration).filter(|declaration| is_its_name && self.is_at_path(*declaration, source, path))
+        })
     }
 
     /// The node kind and start of a type named by its place.

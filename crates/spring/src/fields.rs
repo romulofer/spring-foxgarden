@@ -41,7 +41,7 @@ pub struct ClassFields {
 pub(crate) fn fields_in_class_body(body: Node, source: &str, include_static: bool, include_private: bool) -> Vec<FieldInfo> {
     let defaults = FieldDefaults::of(body, source);
     let mut fields = Vec::new();
-    for field_decl in body_members(body) {
+    for field_decl in body_members(body).into_iter().filter(|member| is_fields(*member)) {
         if has_modifier(field_decl, "static") && !include_static {
             continue;
         }
@@ -54,10 +54,14 @@ pub(crate) fn fields_in_class_body(body: Node, source: &str, include_static: boo
     fields
 }
 
+fn is_fields(declaration: Node) -> bool {
+    matches!(declaration.kind(), "field_declaration" | "constant_declaration")
+}
+
 /// The fields `declaration` declares, one per variable. Empty when it is not a
 /// field declaration.
 pub(crate) fn fields_of_declaration(declaration: Node, source: &str) -> Vec<FieldInfo> {
-    if !matches!(declaration.kind(), "field_declaration" | "constant_declaration") {
+    if !is_fields(declaration) {
         return Vec::new();
     }
     let Some(type_node) = declaration.child_by_field_name("type") else {

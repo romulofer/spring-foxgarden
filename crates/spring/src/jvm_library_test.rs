@@ -165,6 +165,67 @@ fn a_members_type_has_the_types_arguments_in_it() {
     }
 }
 
+/// The step `name`, given values of the types `given`: a function's after `->`.
+fn given(name: &str, given: &[&str]) -> MemberStep {
+    let given = given.iter().map(|written| fg_extension::GivenValue {
+        range: 0..0,
+        is_function: written.starts_with("->"),
+        type_: Some(fg_extension::ReceiverType {
+            type_name: written.trim_start_matches("->").to_string(),
+            source_name: String::new(),
+            view: MemberView::Outside,
+            in_this_file: false,
+            library_names: Vec::new(),
+            steps: Vec::new(),
+        }),
+    });
+    MemberStep { arguments: Some(given.len()), given: given.collect(), ..call(name) }
+}
+
+#[test]
+fn a_call_gives_what_the_values_it_is_given_tell() {
+    let project = Project::new().with_jar(&[
+        (
+            "org/data/Checks",
+            "org/data/Checks
+            static that <T:Ljava/lang/Object;>(TT;)Lorg/data/Check<*>;
+            static that <T:Ljava/lang/Object;>(Ljava/util/List<TT;>;)Lorg/data/ListCheck<TT;>;
+            static made <T:Ljava/lang/Object;>(Lorg/data/Maker<+TT;>;)TT;
+            static first <T:Ljava/lang/Object;>(Ljava/util/Collection<+TT;>;)TT;",
+        ),
+        ("org/data/Maker", "interface org/data/Maker <T:Ljava/lang/Object;>Ljava/lang/Object;\n name ()I\n abstract make ()TT;"),
+        ("org/data/Check", "org/data/Check <S:Lorg/data/Check<TS;>;>Ljava/lang/Object;\n isSet ()TS;"),
+        ("org/data/ListCheck", "org/data/ListCheck <T:Ljava/lang/Object;>Lorg/data/Check<Lorg/data/ListCheck<TT;>;>;"),
+    ]);
+    let library = project.library();
+    let of = |type_name: &str, step: &MemberStep| library.member_type(JAVA, type_name, step).map(|(written, _)| written);
+
+    for (type_name, step, expected) in [
+        ("java.util.List", given("of", &["Order"]), Some("java.util.List<Order>")),
+        ("java.util.List", given("of", &["Order", "Order"]), Some("java.util.List<Order>")),
+        ("java.util.List<Order>", given("remove", &["int"]), Some("Order")),
+        ("java.util.List<Order>", given("remove", &["Order"]), Some("boolean")),
+        ("org.data.Checks", given("that", &["java.util.List<Order>"]), Some("org.data.ListCheck<Order>")),
+        ("org.data.Checks", given("that", &["Order"]), Some("org.data.Check<?>")),
+        ("org.data.Checks", given("made", &["->Order"]), Some("Order")),
+        ("org.data.Checks", given("first", &["java.util.List<Order>"]), Some("Order")),
+        // What gives itself does so any number of times.
+        ("org.data.Check<?>", call("isSet"), Some("org.data.Check<?>")),
+        ("org.data.ListCheck<Order>", call("isSet"), Some("org.data.ListCheck<Order>")),
+        // The functions a file imports.
+        ("static org.data.Nowhere|org.data.Checks", given("made", &["->Order"]), Some("Order")),
+        ("static org.data.Checks", given("nothing", &["Order"]), None),
+    ] {
+        assert_eq!(of(type_name, &step).as_deref(), expected, "{type_name} {step:?}");
+    }
+
+    assert!(library.depends_on_arguments(JAVA, "java.util.List", &given("of", &["Order"])));
+    assert!(library.depends_on_arguments(JAVA, "static org.data.Checks", &given("that", &["Order"])));
+    assert!(!library.depends_on_arguments(JAVA, "java.util.List<Order>", &given("get", &["int"])));
+    assert!(!library.depends_on_arguments(JAVA, "java.util.List<Order>", &given("nothing", &["int"])));
+    assert!(library.has_type("static org.data.Checks"));
+}
+
 #[test]
 fn a_dependencys_types_come_from_its_jar() {
     let project = Project::new()

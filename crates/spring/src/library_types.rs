@@ -210,9 +210,8 @@ fn told_by_holder(holder: &str, step: &MemberStep) -> Option<String> {
                 "values" => Some(format!("Collection<{value}>")),
                 "keys" | "keySet" => Some(format!("Set<{first}>")),
                 "entries" | "entrySet" => Some(entries),
-                "filter" | "filterKeys" | "filterNot" | "filterValues" | "toMap" | "toMutableMap" => {
-                    Some(holder.to_string())
-                }
+                "filter" | "filterKeys" | "filterNot" | "filterValues" | "minus" | "onEach" | "plus" | "toMap"
+                | "toMutableMap" => Some(holder.to_string()),
                 _ => told_by_holder(&entries, step),
             }
         }
@@ -368,6 +367,7 @@ pub(crate) fn call(name: &str) -> MemberStep {
         name: name.to_string(),
         arguments: Some(0),
         returns: None,
+        given: Vec::new(),
     }
 }
 

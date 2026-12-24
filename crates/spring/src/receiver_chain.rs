@@ -5,10 +5,12 @@
 //! typed often leaves the tree around it broken. The tree only tells which
 //! characters are in a comment or a string.
 
+use std::ops::Range;
+
 use tree_sitter::{Node, Tree};
 
 /// One link of a chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Link<'a> {
     /// Empty for an expression in parentheses or a string.
     pub name: &'a str,
@@ -16,15 +18,14 @@ pub(crate) struct Link<'a> {
     pub start: usize,
     /// How many arguments follow the name; `None` when it is not called.
     pub arguments: Option<usize>,
-    /// Where the last of them starts.
-    pub last_argument: Option<usize>,
+    /// Where each of them is.
+    pub given: Vec<Range<usize>>,
 }
 
 /// Brackets and what is between them.
 struct Bracket {
     open: usize,
-    arguments: usize,
-    last_argument: usize,
+    given: Vec<Range<usize>>,
 }
 
 /// The links of the chain that ends at `end`, first to last. `None` when one
@@ -35,9 +36,9 @@ pub(crate) fn chain_before<'a>(tree: &Tree, source: &'a str, end: usize) -> Opti
     let mut end = Some(end);
     while let Some(link_end) = end {
         let link = text.link(link_end)?;
-        links.push(link);
         // `items` comes right before the `[` of `items[0]`.
         end = if source[link.start..].starts_with('[') { Some(link.start) } else { text.dot_before(link.start) };
+        links.push(link);
     }
     links.reverse();
     Some(links)
@@ -67,12 +68,8 @@ impl<'a> Text<'_, 'a> {
         let end = self.skip_blanks(end);
         let written = self.source[..end].trim_end_matches(['?', '!']);
         if let Some(index) = self.open_bracket(written.len(), '[', ']') {
-            return (index.arguments > 0).then_some(Link {
-                name: "get",
-                start: index.open,
-                arguments: Some(index.arguments),
-                last_argument: Some(index.last_argument),
-            });
+            let arguments = Some(index.given.len()).filter(|count| *count > 0)?;
+            return Some(Link { name: "get", start: index.open, arguments: Some(arguments), given: index.given });
         }
         if written.ends_with('"') {
             // The quote is a node of its own, in the string's.
@@ -81,25 +78,25 @@ impl<'a> Text<'_, 'a> {
                 node = parent;
             }
             let is_string = node.kind().contains("string") && node.end_byte() == written.len();
-            return is_string.then_some(Link { name: "", start: node.start_byte(), arguments: None, last_argument: None });
+            return is_string.then_some(Link { name: "", start: node.start_byte(), arguments: None, given: Vec::new() });
         }
         // Kotlin's lambda after the parentheses, or without them.
-        let lambda = self.open_bracket(written.len(), '{', '}').map(|lambda| lambda.open);
-        let call_end = lambda.map_or(written.len(), |open| self.skip_blanks(open));
-        let (name_end, arguments, last_argument) = match (self.open_bracket(call_end, '(', ')'), lambda) {
-            (Some(call), Some(_)) => (call.open, Some(call.arguments + 1), lambda),
-            (Some(call), None) => (call.open, Some(call.arguments), Some(call.last_argument)),
-            (None, Some(_)) => (call_end, Some(1), lambda),
-            (None, None) => (call_end, None, None),
+        let lambda = self.open_bracket(written.len(), '{', '}').map(|lambda| lambda.open..written.len());
+        let call_end = lambda.as_ref().map_or(written.len(), |lambda| self.skip_blanks(lambda.start));
+        let is_group_possible = lambda.is_none();
+        let (name_end, given) = match self.open_bracket(call_end, '(', ')') {
+            Some(call) => (call.open, Some(call.given.into_iter().chain(lambda).collect::<Vec<_>>())),
+            None => (call_end, lambda.map(|lambda| vec![lambda])),
         };
+        let arguments = given.as_ref().map(Vec::len);
         let name_end = if arguments.is_some() { before_type_arguments(&self.source[..name_end]) } else { name_end };
         let start = self.source[..name_end].trim_end_matches(is_identifier_char).len();
         let name = &self.source[start..name_end];
         let is_name = !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit());
         // The start of a string or a comment's last word is not a name.
         let is_code = self.text_node_at(start).is_none();
-        let is_group = name.is_empty() && arguments.is_some() && lambda.is_none();
-        ((is_name || is_group) && is_code).then_some(Link { name, start, arguments, last_argument })
+        let is_group = name.is_empty() && arguments.is_some() && is_group_possible;
+        ((is_name || is_group) && is_code).then(|| Link { name, start, arguments, given: given.unwrap_or_default() })
     }
 
     /// Where the `.` that joins the link at `start` to one before it is.
@@ -126,7 +123,9 @@ impl<'a> Text<'_, 'a> {
         if !self.source[..end].ends_with(close) || self.text_node_at(end - 1).is_some() {
             return None;
         }
-        let (mut depth, mut commas, mut last_argument, mut at) = (0usize, 0, None, end);
+        let (mut depth, mut at) = (0usize, end);
+        // The last one first.
+        let (mut given, mut given_end) = (Vec::new(), end - close.len_utf8());
         while let Some(c) = self.source[..at].chars().next_back() {
             let start = at - c.len_utf8();
             if matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',')
@@ -139,24 +138,29 @@ impl<'a> Text<'_, 'a> {
                 ')' | ']' | '}' => depth += 1,
                 '(' | '[' | '{' => depth -= 1,
                 ',' if depth == 1 => {
-                    commas += 1;
-                    last_argument.get_or_insert(at);
+                    given.push(self.trimmed(at..given_end));
+                    given_end = start;
                 }
                 _ => {}
             }
             if depth == 0 {
-                let is_empty = self.source[start + 1..end - 1].trim().is_empty();
-                let last_argument = last_argument.unwrap_or(start + 1);
-                let blanks = self.source[last_argument..].len() - self.source[last_argument..].trim_start().len();
-                return (c == open).then_some(Bracket {
-                    open: start,
-                    arguments: if is_empty { 0 } else { commas + 1 },
-                    last_argument: last_argument + blanks,
-                });
+                let first = self.trimmed(at..given_end);
+                if !(given.is_empty() && first.is_empty()) {
+                    given.push(first);
+                }
+                given.reverse();
+                return (c == open).then_some(Bracket { open: start, given });
             }
             at = start;
         }
         None
+    }
+
+    /// `range` without the blanks around it.
+    fn trimmed(&self, range: Range<usize>) -> Range<usize> {
+        let written = &self.source[range.clone()];
+        let start = range.start + written.len() - written.trim_start().len();
+        start..start + written.trim().len()
     }
 
     /// The whole string or comment the character at `byte` is in.

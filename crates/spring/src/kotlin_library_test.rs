@@ -16,7 +16,9 @@ fn the_standard_library_is_read_from_its_jar() {
     // package that has to be imported.
     assert_eq!(of("kotlin.String"), [("trim", false), ("trim", false), ("toUpperCase", true)]);
     assert_eq!(of("kotlin.Any"), [("hash", false)]);
-    assert_eq!(of(""), [("let", false), ("atLeast", false), ("each", false), ("onEach", false)]);
+    assert_eq!(library.functions("listOf").len(), 2);
+    assert!(library.functions("gone").is_empty() && library.functions("trim").is_empty());
+    assert_eq!(of(""), [("let", false), ("to", false), ("atLeast", false), ("each", false), ("onEach", false)]);
 }
 
 #[test]

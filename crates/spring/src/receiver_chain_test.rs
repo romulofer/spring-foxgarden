@@ -82,23 +82,25 @@ fn a_kotlin_lambda_after_a_call_is_an_argument() {
 }
 
 #[test]
-fn a_link_tells_where_its_last_argument_starts() {
-    for (expression, last) in [
-        ("foo.bar(1, x -> x)", Some("x -> x)")),
-        ("foo.bar( baz)", Some("baz)")),
-        ("foo.bar(\"a, b\")", Some("\"a, b\")")),
-        ("foo.bar(a, baz(1, 2))", Some("baz(1, 2))")),
-        ("foo.bar", None),
+fn a_link_tells_where_its_arguments_are() {
+    let given = |language: tree_sitter::Language, source: &str, end: usize| -> Vec<String> {
+        let links = chain_before(&parse(language, source), source, end).unwrap();
+        links.last().unwrap().given.iter().map(|range| source[range.clone()].to_string()).collect()
+    };
+    for (expression, expected) in [
+        ("foo.bar(1, x -> x)", &["1", "x -> x"][..]),
+        ("foo.bar( baz )", &["baz"]),
+        ("foo.bar(\"a, b\")", &["\"a, b\""]),
+        ("foo.bar(a, baz(1, 2))", &["a", "baz(1, 2)"]),
+        ("foo.bar( )", &[]),
+        ("foo.bar", &[]),
+        ("foo[1]", &["1"]),
     ] {
         let source = format!("class A {{ int a = {expression}; }}");
-        let tree = parse(tree_sitter_java::LANGUAGE.into(), &source);
-        let links = chain_before(&tree, &source, source.len() - 3).unwrap();
-        let last_argument = links.last().unwrap().last_argument;
-        assert_eq!(last_argument.map(|at| &source[at..source.len() - 3]), last, "{expression}");
+        assert_eq!(given(tree_sitter_java::LANGUAGE.into(), &source, source.len() - 3), expected, "{expression}");
     }
     let source = "val a = foo.fold(0) { it }";
-    let links = chain_before(&parse(tree_sitter_kotlin_ng::LANGUAGE.into(), source), source, source.len()).unwrap();
-    assert_eq!(links.last().unwrap().last_argument, source.find('{'));
+    assert_eq!(given(tree_sitter_kotlin_ng::LANGUAGE.into(), source, source.len()), ["0", "{ it }"]);
 }
 
 /// Named by nothing, as an expression in parentheses is.

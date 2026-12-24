@@ -8,6 +8,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::class_file::parse_kotlin_file;
+use crate::jvm_library::JvmLibrary;
+use crate::kotlin_view::KotlinView;
 use crate::kotlin_metadata::{Callable, Class, builtins, package};
 
 /// Whose declarations a file has without an import.
@@ -22,6 +24,8 @@ pub(crate) struct KotlinLibrary {
     /// By the type they extend, without its arguments. Those of any type are
     /// under "".
     extensions: HashMap<String, Vec<Extension>>,
+    /// Those that extend none, by their names.
+    functions: HashMap<String, Vec<Callable>>,
 }
 
 pub(crate) struct Extension {
@@ -32,11 +36,12 @@ pub(crate) struct Extension {
 impl KotlinLibrary {
     /// `None` when none of `jars` is the standard library.
     pub fn open(jars: &[PathBuf]) -> Option<Self> {
-        let mut library = Self { classes: HashMap::new(), extensions: HashMap::new() };
+        let mut library = Self { classes: HashMap::new(), extensions: HashMap::new(), functions: HashMap::new() };
         for jar in jars.iter().filter(|jar| is_standard_library(jar)) {
             library.read(jar);
         }
         library.extensions.values_mut().for_each(Vec::shrink_to_fit);
+        library.functions.values_mut().for_each(Vec::shrink_to_fit);
         (!library.classes.is_empty()).then_some(library)
     }
 
@@ -48,6 +53,16 @@ impl KotlinLibrary {
     /// without arguments, or any type for "".
     pub fn extensions(&self, receiver: &str) -> &[Extension] {
         self.extensions.get(receiver).map_or(&[], Vec::as_slice)
+    }
+
+    /// The functions called `name` that extend no type.
+    pub fn functions(&self, name: &str) -> &[Callable] {
+        self.functions.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// The types of `jvm` as a Kotlin file sees them.
+    pub fn view<'a>(&'a self, jvm: &'a JvmLibrary) -> KotlinView<'a> {
+        KotlinView::new(jvm, self)
     }
 
     /// Adds what `jar` declares, as far as it can be read.
@@ -65,7 +80,7 @@ impl KotlinLibrary {
                 continue;
             }
             if name.ends_with(".class") {
-                self.add_extensions(&content);
+                self.add_declarations(&content);
             } else {
                 let classes = builtins(&content).unwrap_or_default();
                 self.classes.extend(classes.into_iter().map(|class| (class.name.clone(), class)));
@@ -74,15 +89,20 @@ impl KotlinLibrary {
         Some(())
     }
 
-    fn add_extensions(&mut self, class: &[u8]) -> Option<()> {
+    fn add_declarations(&mut self, class: &[u8]) -> Option<()> {
         let file = parse_kotlin_file(class).filter(|file| PACKAGES.contains(&file.package.as_str()))?;
         for callable in package(&file.data, &file.strings)? {
-            let Some(receiver) = &callable.receiver else { continue };
             let (method, descriptor) = &callable.method;
             let deprecated = file.deprecated.iter().find(|(name, known, _)| name == method && known == descriptor);
             if deprecated.is_some_and(|(.., can_be_called)| !can_be_called) {
                 continue;
             }
+            let Some(receiver) = &callable.receiver else {
+                if callable.is_function {
+                    self.functions.entry(callable.name.clone()).or_default().push(callable);
+                }
+                continue;
+            };
             let receiver = receiver.trim_end_matches('?').split('<').next().unwrap_or_default();
             let is_any = callable.parameters.iter().any(|(name, _)| name == receiver);
             let receiver = if is_any { "" } else { receiver }.to_string();

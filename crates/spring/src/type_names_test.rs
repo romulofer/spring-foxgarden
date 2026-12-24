@@ -35,6 +35,17 @@ fn a_path_finds_the_nested_type_of_that_type() {
 }
 
 #[test]
+fn a_type_is_not_where_its_name_is_only_used() {
+    let source = "/** The class Order. */ class Orders { Order order; Object a = \"class Order\"; @interface /* of */ Order {} }\n";
+    let tree = java(source);
+    let found = |name: &str| JAVA_TYPES.find(&tree, source, name).map(|node| node.start_byte());
+    assert_eq!(found("Order"), source.find("@interface"));
+    assert_eq!(found("Orders"), source.find("class Orders"));
+    assert_eq!(found("Orde"), None);
+    assert_eq!(found(""), None);
+}
+
+#[test]
 fn a_name_given_to_a_type_finds_that_type() {
     let source = "class A { class In { Object o = new Base(argument) { void on() {} }; } }\nenum E { X { void only() {} } }\n";
     let tree = java(source);

@@ -15,6 +15,10 @@ fn kotlin(source: &str) -> Tree {
     parse(tree_sitter_kotlin_ng::LANGUAGE.into(), source)
 }
 
+fn parsed(language_id: &str, source: &str) -> Tree {
+    if language_id == JAVA { java(source) } else { kotlin(source) }
+}
+
 fn names(members: &[TypeMember]) -> Vec<&str> {
     members.iter().map(|m| m.name.as_str()).collect()
 }
@@ -501,7 +505,8 @@ fn a_java_receiver_is_followed_through_its_members() {
         ("new Shop().color.", Some("Shop.Color")),
         ("new com.example.Shop.Shade().owner().", Some("Shop")),
         ("((Shop) any).color.", Some("Shop.Color")),
-        ("(any).", None),
+        ("(any).", Some("Object")),
+        ("(shop.color).shade.", Some("Shop.Shade")),
     ] {
         let source = JAVA_CHAINS.replace("RUN", &format!("{written}x;"));
         assert_eq!(followed(JAVA, &source, written).as_deref(), expected, "{written}");
@@ -570,7 +575,16 @@ fn a_java_variable_without_a_type_has_its_values() {
         ("var next = next.color; next.y;", Some("Shop.Color")),
         ("var x = Color.RED; x.y;", Some("Shop.Color")),
         ("var x = 1 + find(1); x.y;", None),
-        ("var x = \"a\"; x.y;", None),
+        ("var x = \"a\"; x.y;", Some("String")),
+        ("var x = 1 + \"a\"; x.y;", Some("String")),
+        ("var x = 2L; x.y;", Some("long")),
+        ("var x = !any; x.y;", Some("boolean")),
+        ("var x = Shop.class; x.y;", Some("Class")),
+        ("var x = new Shop[3]; x.y;", Some("Array<Shop>")),
+        ("var x = new Shop[3][]; x.y;", Some("Array<Array<Shop>>")),
+        ("var x = any == null ? null : next; x.y;", Some("Shop")),
+        ("var x = any == null ? this.next : next; x.y;", None),
+        ("var x = any == null ? next : color; x.y;", None),
         ("var x = x.next; x.y;", None),
         ("for (var x : any) { x.y; }", Some("Object.iterator.next")),
     ] {
@@ -610,8 +624,15 @@ fn a_kotlin_variable_without_a_type_has_its_values() {
         ("this.first().own.y", Some("Shop.Color")),
         ("val own = own\n        own.y", Some("Shop.Color")),
         ("loop.y", None),
-        ("sum.y", None),
-        ("val x = 1 + 2\n        x.y", None),
+        ("sum.y", Some("Int.plus")),
+        ("val x = 1 + 2\n        x.y", Some("Int.plus")),
+        ("val x = any == 2\n        x.y", Some("Boolean")),
+        ("val x = any is Shop\n        x.y", Some("Boolean")),
+        ("val x = Shop::class.java\n        x.y", Some("Class")),
+        ("val x = Shop::class\n        x.y", Some("KClass")),
+        ("val x = if (any == 1) find(1) else null\n        x.y", Some("Shop")),
+        ("val x = if (any == 1) { run(2); color } else { color }\n        x.y", Some("Shop.Color")),
+        ("val x = if (any == 1) color else this\n        x.y", None),
     ] {
         let source = shop.replace("BODY", body);
         let end = body.find(".y").unwrap();
@@ -709,14 +730,15 @@ fn a_java_chain_goes_on_with_what_a_lambda_returns() {
         ("shops.stream().map(a->a.color).filter(x -> x.y);", Some("Shop.Color")),
         ("shops.stream().map(a->a.color).map(b->b.owner).findAny().get().y;", Some("Shop")),
         ("next().map(a->a.color).get().y;", Some("Shop.Color")),
-        ("next().map(a->\"a\").get().y;", None),
+        ("next().map(a->\"a\").get().y;", Some("String")),
+        ("next().map(a->1).y;", Some("Optional<java.lang.Integer>")),
         ("shops.stream().map(any).findFirst().get().y;", None),
         ("shops.stream().map(a->a.color).collect(Collectors.toList()).get(0).y;", Some("Shop.Color")),
         ("shops.stream().collect(Collectors.toSet()).y;", Some("Set<Shop>")),
         ("shops.stream().collect(Collectors.groupingBy(a->a.color)).y;", Some("Map<Shop.Color, List<Shop>>")),
         ("shops.stream().collect(Collectors.groupingBy(x -> x.color.y));", Some("Shop.Color")),
         ("shops.stream().collect(Collectors.toMap(a->a.color,Function.identity())).y;", Some("Map<Shop.Color, Shop>")),
-        ("shops.stream().collect(Collectors.toMap(a->1,a->a.color)).y;", Some("Map<?, Shop.Color>")),
+        ("shops.stream().collect(Collectors.toMap(a->1,a->a.color)).y;", Some("Map<java.lang.Integer, Shop.Color>")),
         ("shops.stream().collect(Collectors.joining()).y;", None),
         ("var x = shops.stream().map(a -> a.color).toList(); x.get(0).y;", Some("Shop.Color")),
     ] {
@@ -877,6 +899,65 @@ fn a_java_type_of_a_library_is_named_in_full() {
         let expected = (expected.iter().map(|name| name.to_string()).collect(), steps);
         assert_eq!(library_names(JAVA, &source, receiver), expected, "{body}");
     }
+}
+
+/// A package before a type says which one it is, and an import what a function
+/// that the file does not declare is a member of.
+#[test]
+fn a_call_is_of_what_the_file_names_or_imports() {
+    let java = "import static org.mockito.Mockito.mock;\nimport static shop.Samples.*;\nimport static org.junit.Assert.*;\nclass Shop {\n    Shop own() { return this; }\n    void run() { BODY.HERE; }\n}\n";
+    let kotlin = "import org.mockito.Mockito.mock\nimport java.util.*\nclass Shop {\n    val name = \"\"\n    fun run() { BODY.HERE }\n}\nfun open() { BODY.THERE }\n";
+    let found = |language_id: &str, body: &str, end: &str| {
+        let source = if language_id == JAVA { java } else { kotlin }.replace("BODY", body);
+        let found = receiver_type(language_id, &parsed(language_id, &source), &source, source.find(end).unwrap(), "").unwrap();
+        (found.type_name, found.library_names, found.steps.into_iter().map(|step| step.name).collect::<Vec<_>>().join(" "))
+    };
+    let expected = |type_name: &str, library_names: &[&str], steps: &str| {
+        (type_name.to_string(), library_names.iter().map(|name| name.to_string()).collect::<Vec<_>>(), steps.to_string())
+    };
+
+    let imported = "static shop.Samples|org.junit.Assert";
+    for (body, answer) in [
+        ("java.time.LocalDate.now()", expected("LocalDate", &["java.time.LocalDate"], "now")),
+        ("new java.io.File(\"a\")", expected("File", &["java.io.File"], "")),
+        ("mock(Shop.class)", expected("Mockito", &["org.mockito.Mockito"], "mock")),
+        ("sample(1)", expected("Shop", &[imported], "sample")),
+        // The file's own comes first, on the way.
+        ("own()", expected("Shop", &[imported], "own")),
+    ] {
+        assert_eq!(found(JAVA, body, ".HERE"), answer, "{body}");
+    }
+    for (body, answer) in [
+        ("java.io.File(\"a\")", expected("File", &["java.io.File"], "")),
+        ("mock(Shop::class.java)", expected("Mockito", &["org.mockito.Mockito"], "mock")),
+        ("listOf(1)", expected("Shop", &["static "], "listOf")),
+        ("name.apply { listOf(1).first()", expected("", &["static "], "listOf first")),
+        ("(1 to 2)", expected("", &["static "], "to")),
+    ] {
+        assert_eq!(found(KOTLIN, body, ".HERE"), answer, "{body}");
+    }
+    assert_eq!(found(KOTLIN, "listOf(1)", ".THERE"), expected("", &["static "], "listOf"));
+}
+
+#[test]
+fn the_values_given_to_a_call_have_types() {
+    let given = |language_id: &str, source: &str| -> Vec<String> {
+        let tree = parsed(language_id, source);
+        let found = receiver_type(language_id, &tree, source, source.find(".HERE").unwrap(), "").unwrap();
+        let given = found.steps.last().unwrap().given.iter().map(|given| {
+            let type_ = argument_type(language_id, &tree, source, given.range.clone());
+            let name = type_.map_or("?".to_string(), |type_| type_.library_names.into_iter().next().unwrap_or(type_.type_name));
+            if given.is_function { "->".to_string() + &name } else { name }
+        });
+        given.collect()
+    };
+
+    let java = "class Shop {\n    int count;\n    void run(Shop shop) { f(shop, shop.count, 1, 'a', 2.0, null, Shop.class, () -> shop, \"a\" + 1, new java.util.ArrayList<Shop>()).HERE; }\n}\n";
+    // `count` is a step from `Shop`.
+    let expected = ["Shop", "Shop", "int", "char", "double", "?", "java.lang.Class<Shop>", "->Shop", "java.lang.String", "java.util.ArrayList<Shop>"];
+    assert_eq!(given(JAVA, java), expected);
+    let kotlin = "class Shop {\n    fun run(shop: Shop, all: Array<Shop>) { f(shop, name = shop, *all, Shop::class.java, shop to 1) { shop }.HERE }\n}\n";
+    assert_eq!(given(KOTLIN, kotlin), ["Shop", "?", "?", "java.lang.Class<Shop>", "static ", "->Shop"]);
 }
 
 #[test]

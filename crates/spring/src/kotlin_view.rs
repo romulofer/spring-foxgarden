@@ -9,8 +9,9 @@ use std::rc::Rc;
 
 use fg_extension::{MemberKind, MemberStep, MemberView, TypeMember};
 
+use crate::call_types::{Callee, Types};
 use crate::class_file::{PUBLIC, STATIC};
-use crate::jvm_library::{JvmLibrary, Listed, MAX_SUPERTYPES, Type, kotlin_property, returned, told_by};
+use crate::jvm_library::{Found, JvmLibrary, Listed, MAX_SUPERTYPES, Type, found_in, kotlin_property};
 use crate::kotlin_library::{Extension, KotlinLibrary};
 use crate::kotlin_metadata::{ANY, Callable, Class};
 use crate::kotlin_names::{in_kotlin, java_name, shown_in_kotlin};
@@ -105,11 +106,43 @@ impl<'a> KotlinView<'a> {
                 return Some((nested, MemberView::Static));
             }
         }
-        let companion = self.companion(first);
-        let told = [Some(type_name), companion].into_iter().flatten().find_map(|type_name| self.told(&type_name, step))??;
-        let told = in_kotlin(&told);
-        let told = told.trim_end_matches('?');
-        (!matches!(told, "" | "void" | "kotlin.Unit")).then(|| (told.to_string(), MemberView::Outside))
+        seen_outside(self.found_with_companion(&type_name, step)?.told(step, self)?)
+    }
+
+    /// `TypeLibrary::depends_on_arguments`
+    pub fn depends_on_arguments(&self, type_name: &str, step: &MemberStep) -> bool {
+        self.found_with_companion(&in_kotlin(type_name), step).is_some_and(|found| found.depends_on_arguments(step))
+    }
+
+    /// The type of `step`, a call on nothing: `listOf(order)`.
+    pub fn function_type(&self, step: &MemberStep) -> Option<(String, MemberView)> {
+        seen_outside(self.function(step)?.told(step, self)?)
+    }
+
+    pub fn function_depends_on_arguments(&self, step: &MemberStep) -> bool {
+        self.function(step).is_some_and(|found| found.depends_on_arguments(step))
+    }
+
+    /// The functions `step` may be, among those that are called on nothing.
+    /// One that extends any type takes that value first: `a to b` is `to(a, b)`,
+    /// whatever `a` is.
+    fn function(&self, step: &MemberStep) -> Option<Found> {
+        let functions = self.kotlin.functions(&step.name).iter().filter(|function| is_called(function, step));
+        let mut callees: Vec<Callee> = functions.map(|function| callee(function, &Vec::new())).collect();
+        if callees.is_empty() {
+            let of_any = self.kotlin.extensions("").iter().map(|extension| &extension.callable);
+            callees.extend(of_any.filter(|callable| callable.name == step.name && callable.is_function).filter_map(|callable| {
+                let mut callee = callee(callable, &Vec::new());
+                callee.type_.arguments.insert(0, callable.receiver.clone()?);
+                (step.arguments == Some(callee.type_.arguments.len())).then_some(callee)
+            }));
+        }
+        (!callees.is_empty()).then_some(Found::Functions(callees))
+    }
+
+    /// The member `step` of `written`, or of its companion.
+    fn found_with_companion(&self, written: &str, step: &MemberStep) -> Option<Found> {
+        self.found(written, step).or_else(|| self.found(&self.companion(self.owners(written).first()?)?, step))
     }
 
     /// The type whose members come after `owner`'s name: its companion, or the
@@ -313,20 +346,23 @@ impl<'a> KotlinView<'a> {
         true
     }
 
-    /// The type of the member `step` of `written`: `None` when it has none,
-    /// `Some(None)` when it does not tell its type.
-    fn told(&self, written: &str, step: &MemberStep) -> Option<Option<String>> {
+    /// The member `step` of `written`, or the functions that extend it.
+    fn found(&self, written: &str, step: &MemberStep) -> Option<Found> {
+        // A property is told as a function without parameters is.
+        let found_among = |callees: &mut dyn Iterator<Item = Callee>| {
+            Some(callees.collect::<Vec<_>>()).filter(|callees| !callees.is_empty()).map(Found::Functions)
+        };
         let owners = self.owners(written);
         let of_owner = |owner: &Owner| match &owner.declared {
-            Declared::ClassFile(found) => told_by(found, step, true),
+            Declared::ClassFile(found) => found_in(found, step, true).map(as_kotlin),
             Declared::Kotlin(class, arguments) => {
                 let called = class.members.iter().filter(|member| is_called(member, step));
-                alike(called.map(|member| type_of(member, arguments, step))).or_else(|| {
+                found_among(&mut called.map(|member| callee(member, arguments))).or_else(|| {
                     let (_, seen) = SEEN_OF_JAVAS.iter().find(|(name, _)| *name == owner.name)?;
                     let java = self.of_java(owner)?;
                     let is_seen = |name: &str| seen.iter().any(|seen| kotlin_property(seen).as_deref() == Some(name));
                     let is_seen = seen.contains(&step.name.as_str()) || (step.arguments.is_none() && is_seen(&step.name));
-                    is_seen.then(|| told_by(&java, step, true))?
+                    is_seen.then(|| found_in(&java, step, true).map(as_kotlin))?
                 })
             }
         };
@@ -335,8 +371,23 @@ impl<'a> KotlinView<'a> {
             // Of overloads, those that extend the nearest type.
             let nearest = extended(found.first()?.0);
             let nearest = found.iter().take_while(|(extension, ..)| extended(extension) == nearest);
-            alike(nearest.map(|(extension, arguments, _)| type_of(&extension.callable, arguments, step)))
+            found_among(&mut nearest.map(|(extension, arguments, _)| callee(&extension.callable, arguments)))
         })
+    }
+}
+
+impl Types for KotlinView<'_> {
+    fn with_supertypes(&self, written: &str) -> Vec<String> {
+        self.owners(&in_kotlin(written)).iter().map(|owner| in_kotlin(&owner.written)).collect()
+    }
+
+    fn result_of_function(&self, written: &str) -> Option<String> {
+        let name = written.split('<').next().unwrap_or(written);
+        let is_kotlins = |prefix: &str| name.strip_prefix(prefix).is_some_and(|count| count.parse::<u8>().is_ok());
+        if is_kotlins("kotlin.Function") || is_kotlins("kotlin.coroutines.SuspendFunction") {
+            return name_and_arguments(written)?.1.last().map(|result| result.to_string());
+        }
+        self.jvm.result_of_function(written).map(|result| in_kotlin(&result))
     }
 }
 
@@ -373,9 +424,30 @@ fn is_component(name: &str) -> bool {
     name.strip_prefix("component").is_some_and(|number| number.parse::<u8>().is_ok())
 }
 
-/// The one all of `told` are, or `Some(None)` when they differ.
-fn alike(told: impl Iterator<Item = Option<String>>) -> Option<Option<String>> {
-    told.reduce(|first, other| if first == other { first } else { None })
+/// A member's type, as the member of a value. `None` for one that gives none.
+fn seen_outside(told: String) -> Option<(String, MemberView)> {
+    let told = in_kotlin(&told);
+    let told = told.trim_end_matches('?');
+    (!matches!(told, "" | "void" | "kotlin.Unit")).then(|| (told.to_string(), MemberView::Outside))
+}
+
+/// What a class file declares, in Kotlin's names.
+fn as_kotlin(found: Found) -> Found {
+    let Found::Functions(callees) = found else { return found };
+    let as_kotlin = |callee: Callee| {
+        let MethodType { parameters, arguments, returns } = callee.type_;
+        // What Java is given may be one that cannot be changed.
+        let of_given = |argument: &String| {
+            in_kotlin(argument).replace("kotlin.collections.Mutable", "kotlin.collections.").replace(".MutableEntry", ".Entry")
+        };
+        let type_ = MethodType {
+            parameters: parameters.into_iter().map(|(name, bound)| (name, in_kotlin(&bound))).collect(),
+            arguments: arguments.iter().map(of_given).collect(),
+            returns: in_kotlin(&returns),
+        };
+        Callee { type_, ..callee }
+    };
+    Found::Functions(callees.into_iter().map(as_kotlin).collect())
 }
 
 /// `written` with the type parameters in it that `arguments` has replaced.
@@ -424,8 +496,8 @@ fn is_called(callable: &Callable, step: &MemberStep) -> bool {
         && (takes_any || count <= callable.arguments.len())
 }
 
-/// What `callable` gives in `step`.
-fn type_of(callable: &Callable, arguments: &TypeArguments, step: &MemberStep) -> Option<String> {
+/// `callable`, with `arguments` for the type parameters they name.
+fn callee(callable: &Callable, arguments: &TypeArguments) -> Callee {
     let left = callable.parameters.iter().filter(|(name, _)| !arguments.iter().any(|(known, _)| known == name));
     let bound = |bound: &str| if bound == ANY { OBJECT.to_string() } else { with_arguments(bound, arguments) };
     let type_ = MethodType {
@@ -433,7 +505,7 @@ fn type_of(callable: &Callable, arguments: &TypeArguments, step: &MemberStep) ->
         arguments: callable.arguments.iter().map(|argument| with_arguments(&argument.type_, arguments)).collect(),
         returns: with_arguments(callable.returns.trim_end_matches('?'), arguments),
     };
-    returned(type_, step)
+    Callee { type_, variadic: callable.arguments.iter().position(|argument| argument.is_variadic) }
 }
 
 #[cfg(test)]

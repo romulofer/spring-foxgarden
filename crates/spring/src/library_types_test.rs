@@ -43,6 +43,7 @@ fn a_holder_gives_the_types_it_is_written_with() {
         ("Map<Long, Order>", "keySet", Some(0), Some("Set<Long>")),
         ("Map<Long, Order>", "iterator", Some(0), Some("Iterator<Map.Entry<Long, Order>>")),
         ("Map<Long, Order>", "maxByOrNull", Some(1), Some("Map.Entry<Long, Order>")),
+        ("Map<Long, Order>", "plus", Some(1), Some("Map<Long, Order>")),
         ("Map.Entry<Long, Order>", "getValue", Some(0), Some("Order")),
         ("Pair<Long, Order>", "first", None, Some("Long")),
         ("JpaRepository<Order, Long>", "findById", Some(1), Some("Optional<Order>")),

@@ -41,6 +41,7 @@ mod analyzers;
 mod annotations;
 mod boilerplate;
 pub mod build_tools;
+mod call_types;
 mod class_file;
 mod code_model;
 mod codegen;
@@ -51,6 +52,7 @@ mod fields;
 pub mod gradle;
 pub mod http_routes;
 mod identifier_type;
+mod imported_functions;
 mod imports;
 mod doc_stub;
 pub mod java_release;
@@ -492,6 +494,16 @@ impl Extension for SpringExtension {
 
     fn supertypes(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, type_name: &str) -> Vec<ReceiverType> {
         code_model::supertypes(language_id, tree, source, type_name)
+    }
+
+    fn argument_type(
+        &self,
+        language_id: &str,
+        tree: &tree_sitter::Tree,
+        source: &str,
+        range: std::ops::Range<usize>,
+    ) -> Option<ReceiverType> {
+        code_model::argument_type(language_id, tree, source, range)
     }
 
     fn written_type(

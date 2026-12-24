@@ -4,10 +4,10 @@
 use std::io::Write;
 use std::path::Path;
 
-use crate::class_file::{INTERFACE, PUBLIC, STATIC, SYNTHETIC, VARARGS};
+use crate::class_file::{ABSTRACT, INTERFACE, PUBLIC, STATIC, SYNTHETIC, VARARGS};
 
 /// The class of `java`, a line `[interface] <name> [signature]`, then one for
-/// each member: `[static] [private] [varargs] [synthetic] <name> <signature>`,
+/// each member: `[static] [abstract] [private] [varargs] [synthetic] <name> <signature>`,
 /// where the signature of a method starts with `(` or `<`, and `type <name>`
 /// for a type declared inside.
 pub(crate) fn class(java: &str) -> Vec<u8> {
@@ -29,6 +29,7 @@ pub(crate) fn class(java: &str) -> Vec<u8> {
         for word in words.split(' ') {
             match word {
                 "static" => access |= STATIC,
+                "abstract" => access |= ABSTRACT,
                 "private" => access &= !PUBLIC,
                 "varargs" => access |= VARARGS,
                 "synthetic" => access |= SYNTHETIC,
@@ -494,8 +495,13 @@ pub(crate) fn kotlin_stdlib(directory: &Path) -> std::path::PathBuf {
         "kotlin/StandardKt__StandardKt",
         "fun <T, R> T.let(kotlin.Function1<T, R>): R
         fun kotlin.Any?.hash(): kotlin.Int
-        fun printed(kotlin.Any?): kotlin.Unit",
-        &[],
+        fun <A, B> A.to(B): kotlin.collections.Map.Entry<A, B>
+        fun printed(kotlin.Any?): kotlin.Unit
+        fun <T> held(kotlin.Function0<T>): T
+        fun <T> listOf(T): kotlin.collections.List<T>
+        fun <T> listOf(vararg T): kotlin.collections.List<T>
+        fun gone(): kotlin.Int = gone()I",
+        &[("gone", "()I", true)],
     );
     let ranges = kotlin_file("kotlin/ranges/RangesKt", "fun <T : kotlin.Comparable<T>> T.atLeast(T): T", &[]);
     let texts = kotlin_file(
