@@ -30,6 +30,8 @@
 //! - A statement may start after a comment on its line, `/* one */ val a = 1`.
 //! - The constructor of a class may stand on the next line without its keyword.
 //! - What an annotation is given may have a `)` in a string.
+//! - A string on one line may have a name for a value, `"$total"`, which the
+//!   grammar takes for text.
 //!
 //! What ends a member or a statement is told by the scanner the grammar brings
 //! along, and what is a keyword by another function, both of which its table
@@ -47,6 +49,10 @@ pub const LANGUAGE: LanguageFn = unsafe { LanguageFn::from_raw(kotlin) };
 /// The one version of the table [`Table`] describes. Another one means that
 /// the grammar was generated anew, and is then left as it is.
 const ABI_VERSION: u32 = 14;
+
+/// What the lexer is given after a `$` in a string on one line, where a name
+/// goes before text. The grammar's own states are few.
+const AFTER_DOLLAR: u16 = 0xFF00;
 
 /// The scanner's tokens, by their places in the grammar's `externals`.
 const SEMI: usize = 0;
@@ -90,7 +96,8 @@ struct Table {
     version: u32,
     _counts: [u32; 8],
     _max_alias_sequence_length: u16,
-    _tables: [*const c_void; 13],
+    _tables: [*const c_void; 12],
+    lex_modes: *const LexMode,
     lex: Lex,
     lex_keyword: Lex,
     keyword_capture_token: u16,
@@ -101,6 +108,15 @@ struct Table {
     _serialize: *const c_void,
     _deserialize: *const c_void,
     _primary_state_ids: *const c_void,
+}
+
+/// `TSLexMode`: what the lexer and the scanner are given for one of the parser's
+/// states.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LexMode {
+    lex_state: u16,
+    _external_lex_state: u16,
 }
 
 /// `TSLexer`, the text as the parser gives it to the grammar.
@@ -207,6 +223,8 @@ struct Patched {
     if_: u16,
     comma: u16,
     comment: u16,
+    /// The grammar's own state for the lexer in place of `AFTER_DOLLAR`.
+    in_string: u16,
 }
 
 impl Patched {
@@ -258,11 +276,33 @@ fn patched() -> Option<&'static Patched> {
             });
             let comment = grammar.id_for_node_kind("block_comment", true);
             let [bracket, brace, if_, comma] = ["[", "{", "if", ","].map(|kind| grammar.id_for_node_kind(kind, false));
+            let (lex_modes, in_string) = lex_modes_with_names_in_strings(&grammar, &table);
             let (lex, own_lex_keyword) = (table.lex, table.lex_keyword);
-            let table = Table { scan: Some(scan_what_ends), lex: lex_with_what_follows, lex_keyword, ..table };
-            Some(Patched { table, lex, lex_keyword: own_lex_keyword, scan, words: words.collect(), bracket, brace, if_, comma, comment })
+            let table = Table { scan: Some(scan_what_ends), lex: lex_with_what_follows, lex_keyword, lex_modes: lex_modes.as_ptr(), ..table };
+            Some(Patched { table, lex, lex_keyword: own_lex_keyword, scan, words: words.collect(), bracket, brace, if_, comma, comment, in_string })
         })
         .as_ref()
+}
+
+/// The table's `lex_modes` with `AFTER_DOLLAR` where a `$` leads to and both a
+/// name and a string's text may come, and the state that was there.
+fn lex_modes_with_names_in_strings(grammar: &tree_sitter::Language, table: &Table) -> (&'static [LexMode], u16) {
+    // SAFETY: the table has one for each of the parser's states.
+    let mut modes = unsafe { std::slice::from_raw_parts(table.lex_modes, grammar.parse_state_count()) }.to_vec();
+    let mut in_string = AFTER_DOLLAR;
+    let dollar = grammar.id_for_node_kind("$", false);
+    // In the first state anything may come: the parser is recovering there.
+    let mut after_dollar: Vec<u16> = (1..modes.len()).map(|state| grammar.next_state(state as u16, dollar)).filter(|state| *state != 0).collect();
+    after_dollar.sort_unstable();
+    after_dollar.dedup();
+    for state in after_dollar {
+        let next: Vec<u16> = grammar.lookahead_iterator(state).into_iter().flatten().collect();
+        let is_text = |symbol: &u16| grammar.node_kind_for_id(*symbol) == Some("string_content");
+        if next.contains(&table.keyword_capture_token) && next.iter().any(is_text) {
+            in_string = std::mem::replace(&mut modes[usize::from(state)].lex_state, AFTER_DOLLAR);
+        }
+    }
+    (modes.leak(), in_string)
 }
 
 unsafe extern "C" fn kotlin() -> *const () {
@@ -528,7 +568,7 @@ unsafe fn read_until(lexer: *mut Lexer, is_end: fn(char, char) -> bool) {
 /// Whether a word is a keyword depends on what comes after it, so that has to
 /// be read here too: the parser reuses a token of the tree before an edit unless
 /// the edit is in what was read for it.
-unsafe extern "C" fn lex_with_what_follows(lexer: *mut Lexer, state: u16) -> bool {
+unsafe extern "C" fn lex_with_what_follows(lexer: *mut Lexer, mut state: u16) -> bool {
     let Some(patched) = patched() else { return false };
     // SAFETY: the parser's own lexer.
     unsafe { leave_out(lexer, LEFT_OUT_NEXT.take()) };
@@ -542,6 +582,21 @@ unsafe extern "C" fn lex_with_what_follows(lexer: *mut Lexer, state: u16) -> boo
         if NEXT_IS_IN_PARENTHESES.take() {
             read_until(lexer, |_, next| next == ')');
             (*lexer).result_symbol = patched.table.keyword_capture_token;
+            return true;
+        }
+    }
+    if state == AFTER_DOLLAR {
+        state = patched.in_string;
+        // The grammar's lexer would take the longest text there is.
+        let next = || character(unsafe { (*lexer).lookahead });
+        if next().is_alphabetic() || next() == '_' {
+            while next().is_alphanumeric() || next() == '_' {
+                unsafe { ((*lexer).advance)(lexer, false) };
+            }
+            unsafe {
+                ((*lexer).mark_end)(lexer);
+                (*lexer).result_symbol = patched.table.keyword_capture_token;
+            }
             return true;
         }
     }

@@ -361,3 +361,42 @@ fn a_word_turns_into_a_name_as_what_follows_is_typed() {
     }
     assert!(!tree.root_node().has_error());
 }
+
+#[test]
+fn a_name_after_a_dollar_in_a_string_is_a_value() {
+    let names = |source: &str| {
+        let tree = parse(source);
+        assert!(!tree.root_node().has_error(), "{source}");
+        let mut names = Vec::new();
+        fg_extension::walk_tree(tree.root_node(), |node, _| {
+            if node.kind() == "interpolation" {
+                names.push(source[node.byte_range()].to_string());
+            }
+            fg_extension::Walk::Descend
+        });
+        names.join(" ")
+    };
+    assert_eq!(names("val a = \"$b\""), "$b");
+    assert_eq!(names("val a = \"in $b, $c.d $$e_1f: ${g.h}$i\""), "$b $c $e_1f ${g.h} $i");
+    assert_eq!(names("val a = \"$value $this $é\""), "$value $this $é", "a keyword's name too");
+    assert_eq!(names("val a = \"$ b $1 $\" + \"b\""), "");
+    assert_eq!(names("val a = \"\\$b\""), "", "escaped");
+    assert_eq!(names("val a = \"${\"$b\"}\""), "${\"$b\"} $b");
+    assert_eq!(names("val a = \"\"\"in $b\"\"\""), "$b");
+}
+
+/// The token before the one that is edited is not read again.
+#[test]
+fn a_name_in_a_string_is_still_one_after_an_edit() {
+    let mut parser = parser();
+    let (old, new) = ("val a = \"in $b, c\"", "val a = \"in $bcd, c\"");
+    let mut tree = parser.parse(old, None).unwrap();
+    let at = old.find(", c").unwrap();
+    let point = |column: usize| Point { row: 0, column };
+    tree.edit(&InputEdit {
+        start_byte: at, old_end_byte: at, new_end_byte: at + 2, start_position: point(at), old_end_position: point(at), new_end_position: point(at + 2),
+    });
+    let edited = parser.parse(new, Some(&tree)).unwrap();
+    assert_eq!(edited.root_node().to_sexp(), parser.parse(new, None).unwrap().root_node().to_sexp());
+    assert!(edited.root_node().to_sexp().contains("(interpolation (identifier))"));
+}
