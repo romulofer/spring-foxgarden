@@ -402,7 +402,15 @@ fn follow_all(language_id: &str, tree: &Tree, source: &str, mut found: ReceiverT
     while !found.steps.is_empty() {
         let mut step = found.steps.remove(0);
         step.returns = step.returns.and_then(|returns| follow_all(language_id, tree, source, *returns)).map(Box::new);
-        if found.in_this_file {
+        if let StepKind::LambdaParameter(parameter) = &step.kind {
+            let told = member_type(language_id, tree, source, &found.type_name, &step).filter(|_| found.in_this_file);
+            let rest = std::mem::take(&mut found.steps);
+            match told.and_then(|told| follow_all(language_id, tree, source, told)) {
+                Some(told) => found = told,
+                None => found.steps = parameter.otherwise.clone()?,
+            }
+            found.steps.extend(rest);
+        } else if found.in_this_file {
             let rest = found.steps;
             found = member_type(language_id, tree, source, &found.type_name, &step)?;
             found.steps.extend(rest);
@@ -962,7 +970,8 @@ fn a_call_is_of_what_the_file_names_or_imports() {
         assert_eq!(found(JAVA, body, ".HERE"), answer, "{body}");
     }
     for (body, answer) in [
-        ("java.io.File(\"a\")", expected("File", &["java.io.File"], "")),
+        // What it is given may tell its type arguments.
+        ("java.io.File(\"a\")", expected("File", &["java.io.File"], "File")),
         ("mock(Shop::class.java)", expected("Mockito", &["org.mockito.Mockito"], "mock")),
         ("listOf(1)", expected("Shop", &["static "], "listOf")),
         ("name.apply { listOf(1).first()", expected("", &["static "], "listOf first")),
@@ -991,7 +1000,7 @@ fn the_values_given_to_a_call_have_types() {
     let expected = ["Shop", "Shop", "int", "char", "double", "?", "java.lang.Class<Shop>", "->Shop", "java.lang.String", "java.util.ArrayList<Shop>"];
     assert_eq!(given(JAVA, java), expected);
     let kotlin = "class Shop {\n    fun run(shop: Shop, all: Array<Shop>) { f(shop, name = shop, *all, Shop::class.java, shop to 1) { shop }.HERE }\n}\n";
-    assert_eq!(given(KOTLIN, kotlin), ["Shop", "?", "?", "java.lang.Class<Shop>", "static ", "->Shop"]);
+    assert_eq!(given(KOTLIN, kotlin), ["Shop", "Shop", "?", "java.lang.Class<Shop>", "static ", "->Shop"]);
 }
 
 #[test]

@@ -170,6 +170,7 @@ fn a_members_type_has_the_types_arguments_in_it() {
 fn given(name: &str, given: &[&str]) -> MemberStep {
     let given = given.iter().map(|written| fg_extension::GivenValue {
         range: 0..0,
+        name: None,
         is_function: written.starts_with("->"),
         type_: Some(fg_extension::ReceiverType {
             type_name: written.trim_start_matches("->").to_string(),
@@ -226,6 +227,46 @@ fn a_call_gives_what_the_values_it_is_given_tell() {
     assert!(!library.depends_on_arguments(JAVA, "java.util.List<Order>", &given("get", &["int"])));
     assert!(!library.depends_on_arguments(JAVA, "java.util.List<Order>", &given("nothing", &["int"])));
     assert!(library.has_type("static org.data.Checks"));
+}
+
+/// `new ArrayList<>(orders)`, and a call written with its type arguments.
+#[test]
+fn what_is_created_has_the_type_arguments_of_what_it_is_given() {
+    let project = Project::new().with_jar(&[
+        (
+            "org/data/Held",
+            "org/data/Held <T:Ljava/lang/Object;>Ljava/lang/Object;
+            <init> (TT;)V
+            <init> (I)V
+            <init> (Ljava/util/Collection<+TT;>;)V
+            varargs <init> (TT;Ljava/lang/String;[TT;)V
+            static empty <E:Ljava/lang/Object;>()Lorg/data/Held<TE;>;",
+        ),
+        ("org/data/Plain", "org/data/Plain\n <init> (I)V"),
+    ]);
+    let library = project.library();
+    let created = |language_id: &str, type_name: &str, values: &[&str]| {
+        let step = MemberStep { kind: StepKind::Creation, ..given("Held", values) };
+        assert_eq!(library.depends_on_arguments(language_id, type_name, &step), type_name == "org.data.Held");
+        library.member_type(language_id, type_name, &step)
+    };
+    for (values, expected) in [
+        (&["Order"][..], "org.data.Held<Order>"),
+        (&["java.util.List<Order>"], "org.data.Held<Order>"),
+        (&["int"], "org.data.Held<?>"),
+        (&["Order", "java.lang.String", "Order", "Order"], "org.data.Held<Order>"),
+    ] {
+        assert_eq!(created(JAVA, "org.data.Held", values), Some((expected.to_string(), MemberView::Outside)), "{values:?}");
+    }
+    assert_eq!(created(JAVA, "org.data.Plain", &["int"]), None);
+
+    let step = |type_arguments: &[&str]| MemberStep {
+        type_arguments: type_arguments.iter().map(|argument| argument.to_string()).collect(),
+        ..call("empty")
+    };
+    let told = |step: &MemberStep| library.member_type(JAVA, "org.data.Held", step).map(|(written, _)| written);
+    assert_eq!(told(&step(&["shop.Order"])).as_deref(), Some("org.data.Held<shop.Order>"));
+    assert_eq!(told(&step(&[])).as_deref(), Some("org.data.Held<?>"));
 }
 
 #[test]
@@ -339,6 +380,17 @@ fn a_real_jdk_tells_its_types_members() {
     let of_date = listed(&library, JAVA, "java.time.LocalDate", MemberView::Static);
     assert!(of_date.iter().any(|listed| listed == "now(ZoneId): LocalDate"), "{of_date:#?}");
     assert!(library.has_type("java.util.Map.Entry") && library.has_type("java.sql.Connection"));
+    for (type_name, values, expected) in [
+        ("java.util.ArrayList", &["java.util.List<Order>"][..], "java.util.ArrayList<Order>"),
+        ("java.util.ArrayList", &["int"], "java.util.ArrayList<?>"),
+        ("java.util.HashMap", &["java.util.Map<Order, java.lang.Long>"], "java.util.HashMap<Order, java.lang.Long>"),
+        ("java.util.concurrent.atomic.AtomicReference", &["Order"], "java.util.concurrent.atomic.AtomicReference<Order>"),
+        ("java.lang.ThreadLocal", &["Order"], ""),
+    ] {
+        let created = MemberStep { kind: StepKind::Creation, ..given("created", values) };
+        let told = library.member_type(JAVA, type_name, &created).map(|(written, _)| written).unwrap_or_default();
+        assert_eq!(told, expected, "{type_name} {values:?}");
+    }
 }
 
 #[test]
@@ -412,4 +464,106 @@ fn every_overload_of_a_method_is_told() {
     assert_eq!(told(JAVA, "shop.Base<Long>", MemberView::Constructors, "Base"), ["Base(Long)"]);
     assert_eq!(told(JAVA, "static java.lang.String|shop.Base", MemberView::Inside, "format"), ["format(String, Object...)"]);
     assert_eq!(told(JAVA, "shop.Nowhere", MemberView::Outside, "add"), [""; 0]);
+}
+
+/// The step to the parameter `index` of the `count` of a function given to
+/// `name` after values of the types `before`.
+fn of_lambda(name: &str, before: &[&str], index: usize, count: usize) -> MemberStep {
+    let all: Vec<&str> = before.iter().copied().chain(["->?"]).collect();
+    let mut step = given(name, &all);
+    step.given.last_mut().unwrap().type_ = None;
+    let parameter = fg_extension::LambdaParameter { function: before.len(), index, count, otherwise: None };
+    MemberStep { kind: StepKind::LambdaParameter(parameter), ..step }
+}
+
+#[test]
+fn a_lambdas_parameter_is_what_the_method_gives_it() {
+    let project = Project::new().with_jar(&[
+        ("org/data/Customizer", "interface org/data/Customizer <T:Ljava/lang/Object;>Ljava/lang/Object;\n static none ()V\n abstract customize (TT;)V\n abstract equals (Ljava/lang/Object;)Z"),
+        ("org/data/Named", "interface org/data/Named <N:Ljava/lang/Object;>Lorg/data/Customizer<TN;>;"),
+        ("org/data/Row", "interface org/data/Row Ljava/lang/Object;\n abstract map (Lorg/data/Csrf;I)Ljava/lang/Object;"),
+        ("org/data/Csrf", "org/data/Csrf <B:Ljava/lang/Object;>Ljava/lang/Object;"),
+        (
+            "org/data/Http",
+            "org/data/Http Lorg/data/Base<Lorg/data/Http;>;
+            csrf (Lorg/data/Customizer<Lorg/data/Csrf<Lorg/data/Http;>;>;)Lorg/data/Http;
+            named (Lorg/data/Named<Lorg/data/Csrf<*>;>;)V
+            query (Ljava/lang/String;Lorg/data/Row;)V
+            query (Ljava/lang/String;Lorg/data/Customizer<Lorg/data/Http;>;)V
+            plain (Lorg/data/Csrf<*>;)V",
+        ),
+        ("org/data/Base", "org/data/Base <S:Ljava/lang/Object;>Ljava/lang/Object;\n with (Lorg/data/Customizer<-TS;>;)V"),
+    ]);
+    let library = project.library();
+    for language_id in [JAVA, KOTLIN] {
+        let of = |type_name: &str, step: MemberStep| library.member_type(language_id, type_name, &step).map(|(written, _)| written);
+        for (step, expected) in [
+            (of_lambda("csrf", &[], 0, 1), Some("org.data.Csrf<org.data.Http>")),
+            (of_lambda("csrf", &[], 0, 2), None),
+            (of_lambda("named", &[], 0, 1), Some("org.data.Csrf<?>")),
+            (of_lambda("query", &["java.lang.String"], 0, 1), Some("org.data.Http")),
+            (of_lambda("query", &["java.lang.String"], 0, 2), Some("org.data.Csrf")),
+            (of_lambda("with", &[], 0, 1), Some("org.data.Http")),
+            (of_lambda("plain", &[], 0, 1), None),
+            (of_lambda("missing", &[], 0, 1), None),
+        ] {
+            assert_eq!(of("org.data.Http", step.clone()).as_deref(), expected, "{language_id} {step:?}");
+        }
+        // A method of the project's takes one of the library's.
+        let taken = |type_name: &str, index: usize, count: usize| {
+            of(type_name, MemberStep { arguments: None, kind: StepKind::ValueTaken { index, count }, ..call("") })
+        };
+        assert_eq!(taken("org.data.Customizer<Order>", 0, 1).as_deref(), Some("Order"));
+        assert_eq!(taken("org.data.Named<Order>", 0, 1).as_deref(), Some("Order"));
+        assert_eq!(taken("org.data.Customizer<Order>", 0, 2), None);
+        assert_eq!(taken("org.data.Customizer", 0, 1), None);
+        assert_eq!(taken("org.data.Http", 0, 1), None);
+    }
+    let types: &[(&str, bool)] = &[("csrf", false), ("query", true)];
+    for (name, depends) in types {
+        assert_eq!(library.depends_on_arguments(JAVA, "org.data.Http", &of_lambda(name, &["java.lang.String"], 0, 1)), *depends, "{name}");
+    }
+}
+
+/// With `FOXGARDEN_JDK` a JDK's home and `FOXGARDEN_JARS` jars joined by `:`,
+/// Spring Security's `spring-security-config` and `spring-security-web` and
+/// `spring-tx` among them.
+#[test]
+#[ignore = "needs real libraries"]
+fn a_lambdas_parameter_is_told_by_real_libraries() {
+    let home = PathBuf::from(std::env::var("FOXGARDEN_JDK").expect("FOXGARDEN_JDK"));
+    let jars: Vec<PathBuf> = std::env::var("FOXGARDEN_JARS").expect("FOXGARDEN_JARS").split(':').map(PathBuf::from).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let library = JvmLibrary::open(dir.path(), &jars, || vec![home.clone()]).unwrap();
+    const HTTP: &str = "org.springframework.security.config.annotation.web.builders.HttpSecurity";
+    let shown = |language_id: &str, type_name: &str, step: MemberStep| {
+        library.member_type(language_id, type_name, &step).map(|(written, _)| without_packages(&written)).unwrap_or_default()
+    };
+    for (type_name, step, expected) in [
+        (HTTP, of_lambda("csrf", &[], 0, 1), "CsrfConfigurer<HttpSecurity>"),
+        (HTTP, of_lambda("authorizeHttpRequests", &[], 0, 1), "AuthorizeHttpRequestsConfigurer.AuthorizationManagerRequestMatcherRegistry"),
+        (HTTP, of_lambda("sessionManagement", &[], 0, 1), "SessionManagementConfigurer<HttpSecurity>"),
+        (HTTP, of_lambda("oauth2ResourceServer", &[], 0, 1), "OAuth2ResourceServerConfigurer<HttpSecurity>"),
+        ("org.springframework.transaction.support.TransactionTemplate", of_lambda("executeWithoutResult", &[], 0, 1), "TransactionStatus"),
+        ("org.springframework.transaction.support.TransactionTemplate", of_lambda("execute", &[], 0, 1), "TransactionStatus"),
+        ("java.util.List<Order>", of_lambda("forEach", &[], 0, 1), "Order"),
+        ("java.util.List<Order>", of_lambda("sort", &[], 1, 2), "Order"),
+        ("java.util.List<Order>", of_lambda("removeIf", &[], 0, 1), "Order"),
+        ("java.util.Map<Long, Order>", of_lambda("forEach", &[], 1, 2), "Order"),
+        ("java.util.Map<Long, Order>", of_lambda("computeIfAbsent", &["Long"], 0, 1), "Long"),
+        ("java.util.Map<Long, Order>", of_lambda("computeIfPresent", &["Long"], 1, 2), "Order"),
+        ("java.util.Map<Long, Order>", of_lambda("merge", &["Long", "Order"], 1, 2), "Order"),
+        ("java.util.Optional<Order>", of_lambda("ifPresentOrElse", &[], 0, 1), ""),
+        ("java.util.Optional<Order>", of_lambda("map", &[], 0, 1), "Order"),
+        ("java.util.stream.Stream<Order>", of_lambda("filter", &[], 0, 1), "Order"),
+        ("java.util.stream.Stream<Order>", of_lambda("reduce", &["Order"], 0, 2), "Order"),
+        ("java.util.concurrent.CompletableFuture<Order>", of_lambda("thenAccept", &[], 0, 1), "Order"),
+        ("java.util.concurrent.CompletableFuture<Order>", of_lambda("whenComplete", &[], 0, 2), "Order"),
+        ("java.util.concurrent.CompletableFuture<Order>", of_lambda("whenComplete", &[], 1, 2), "Throwable"),
+        ("java.util.concurrent.CompletableFuture<Order>", of_lambda("exceptionally", &[], 0, 1), "Throwable"),
+        ("java.util.stream.IntStream", of_lambda("mapToObj", &[], 0, 1), "Integer"),
+        ("java.util.stream.Stream", of_lambda("iterate", &["Order"], 0, 1), "Order"),
+    ] {
+        assert_eq!(shown(JAVA, type_name, step.clone()), expected, "{type_name} {}", step.name);
+    }
 }

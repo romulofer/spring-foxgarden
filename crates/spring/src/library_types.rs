@@ -4,7 +4,7 @@
 //! the names of its members. Only those are known: a member that gives
 //! anything else is not answered.
 
-use fg_extension::{MemberStep, ReceiverType};
+use fg_extension::{MemberStep, ReceiverType, StepKind};
 
 use crate::KOTLIN;
 use crate::kotlin_names::{in_java_words, in_kotlin};
@@ -190,7 +190,8 @@ pub(crate) fn without_wildcard(written: &str) -> &str {
 /// The type of the member `step` of the library type `holder`, written with
 /// its arguments: `Order` for `get(0)` of `List<Order>`.
 pub(crate) fn member_of_holder(holder: &str, step: &MemberStep) -> Option<String> {
-    told_by_holder(holder, step).filter(|told| told != UNKNOWN)
+    let is_member = step.kind == StepKind::Member;
+    told_by_holder(holder, step).filter(|told| is_member && told != UNKNOWN)
 }
 
 fn told_by_holder(holder: &str, step: &MemberStep) -> Option<String> {
@@ -375,6 +376,8 @@ pub(crate) fn call(name: &str) -> MemberStep {
         returns: None,
         given: Vec::new(),
         is_unqualified: false,
+        type_arguments: Vec::new(),
+        kind: StepKind::Member,
     }
 }
 

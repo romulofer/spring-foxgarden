@@ -1,5 +1,6 @@
 use super::*;
 use crate::JAVA;
+use crate::library_types::call;
 
 fn kotlin(source: &str) -> Tree {
     let mut parser = tree_sitter::Parser::new();
@@ -110,8 +111,9 @@ fn a_member_extends_the_nearest_type_it_can() {
 fn the_type_of_a_member_is_the_one_written_or_its_values() {
     let tree = kotlin(MAPPERS);
     let told = |name: &str| {
-        let found = free_member_type(KOTLIN, &tree, MAPPERS, &member(name))?;
-        let steps: Vec<String> = found.steps.into_iter().map(|step| step.name).collect();
+        let found = free_member_type(KOTLIN, &tree, MAPPERS, &member(name), &call(name), &[])?;
+        // What is created may be told its type arguments by a step of its own.
+        let steps: Vec<String> = found.steps.into_iter().filter(|step| step.kind != StepKind::Creation).map(|step| step.name).collect();
         Some((found.type_name, steps.join(".")))
     };
     for (name, type_name, steps) in [
@@ -142,4 +144,72 @@ fn a_file_without_any_is_told_by_its_text() {
     ] {
         assert!(!may_have_any(source), "{source}");
     }
+}
+
+/// `fun <T> ok(data: T): Reply<T>`, which only a call of it can tell.
+#[test]
+fn a_generic_functions_type_is_told_by_what_it_is_given() {
+    let source = "package shop
+fun <T> ok(data: T): Reply<T> = Reply(data)
+fun <T> List<T>.second(): T = this[1]
+fun <T> T.logged(): T = this
+fun <T : Entity> T.saved(): Reply<T> = Reply(this)
+fun <K, V> Map<K, V>.other(key: K, value: V): Pair<V, K> = TODO()
+val <T> List<T>.middle: T get() = this[size / 2]
+fun Order.each(by: (Line) -> Unit) { }
+fun <T, R> T.turned(by: (T) -> R): R = by(this)
+fun inside(by: Rule<Order>) { }
+fun plain(data: Order): Order = data
+";
+    let tree = kotlin(source);
+    let free = |name: &str| members(source).into_iter().find(|free| free.member.name == name).expect("declared");
+    let value = |written: &str| GivenValue {
+        range: 0..0,
+        is_function: written == "->",
+        name: None,
+        type_: (written != "->").then(|| ReceiverType {
+            type_name: written.to_string(),
+            source_name: String::new(),
+            view: MemberView::Outside,
+            in_this_file: false,
+            library_names: Vec::new(),
+            steps: Vec::new(),
+            is_the_receivers: false,
+        }),
+    };
+    let told = |name: &str, step: MemberStep, types: &[&str]| {
+        let types: Vec<String> = types.iter().map(|name| name.to_string()).collect();
+        free_member_type(KOTLIN, &tree, source, &free(name), &step, &types)
+    };
+    let called = |name: &str, given: &[&str]| MemberStep {
+        arguments: Some(given.len()),
+        given: given.iter().map(|written| value(written)).collect(),
+        ..call(name)
+    };
+    let list = &["List<shop.Order>", "kotlin.collections.List<shop.Order>", "kotlin.Any"];
+    for (name, given, types, expected) in [
+        ("ok", &["shop.Order"][..], &[][..], "Reply<shop.Order>"),
+        ("second", &[], list, "shop.Order"),
+        ("second", &[], &["kotlin.collections.MutableList<shop.Order>", "kotlin.collections.List<shop.Order>"], "shop.Order"),
+        ("logged", &[], &["Order", "Entity", "java.lang.Object"], "Order"),
+        ("logged", &[], &["LocalDate", "java.time.LocalDate", "kotlin.Any"], "java.time.LocalDate"),
+        ("saved", &[], &["Order", "Entity"], "Reply<Order>"),
+        ("other", &["kotlin.Int", "Order"], &["Map<kotlin.Int, Order>"], "Pair<Order, kotlin.Int>"),
+    ] {
+        let found = told(name, called(name, given), types).map(|found| found.library_names.first().filter(|name| name.contains('.')).cloned().unwrap_or(found.type_name));
+        assert!(found.as_deref().is_some_and(|found| found.ends_with(expected)), "{name}: {found:?}, not {expected}");
+    }
+    assert_eq!(told("middle", MemberStep { arguments: None, ..call("middle") }, list).unwrap().type_name, "Order");
+
+    let of_lambda = |name: &str, types: &[&str]| {
+        let kind = StepKind::LambdaParameter(fg_extension::LambdaParameter { function: 0, index: 0, count: 1, otherwise: None });
+        told(name, MemberStep { kind, ..called(name, &["->"]) }, types)
+    };
+    assert_eq!(of_lambda("each", &["Order"]).unwrap().type_name, "Line");
+    assert_eq!(of_lambda("turned", &["Line"]).unwrap().type_name, "Line");
+    let by_rule = of_lambda("inside", &[]).unwrap();
+    assert_eq!((by_rule.type_name.as_str(), &by_rule.steps[0].kind), ("Rule<Order>", &StepKind::ValueTaken { index: 0, count: 1 }));
+
+    let depends = |name: &str, given: &[&str]| free_member_depends_on_arguments(KOTLIN, &tree, source, &free(name), &called(name, given));
+    assert!(depends("ok", &["_"]) && !depends("plain", &["_"]) && !depends("second", &[]));
 }

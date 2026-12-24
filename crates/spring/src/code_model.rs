@@ -13,22 +13,23 @@ use std::cell::Cell;
 use std::ops::Range;
 
 use fg_extension::{
-    GivenValue, MemberKind, MemberStep, MemberView, ReceiverType, TypeDeclaration, TypeFields, TypeMember, Walk, walk_tree,
+    GivenValue, LambdaParameter, MemberKind, MemberStep, MemberView, ReceiverType, StepKind, TypeDeclaration, TypeFields, TypeMember, Walk, walk_tree,
 };
 use tree_sitter::{Node, Tree};
 
 use crate::call_types::boxed;
-use crate::fields::{FieldInfo, fields_in_type, java_classes_with_fields};
+use crate::inferred_arguments::{self, Signature, Taken};
+use crate::fields::{FieldInfo, body_members, fields_in_type, java_classes_with_fields, type_body_java};
 use crate::identifier_type::{
-    Declared, This, child_by_kind, declared_java, declared_kotlin, enclosing_class_kotlin, expression_type_kotlin, last_child,
+    Declared, This, child_by_kind, declared_java, declared_kotlin, enclosing_class_kotlin, expression_type_kotlin, is_open_creation, is_told_by_creation, last_child, receiver_type_node,
     this_kotlin, type_body_kotlin,
 };
 use crate::kotlin_members::{
-    all_kotlin_functions_in_type, kotlin_component_type, kotlin_enclosing_class, kotlin_functions_in_type, kotlin_member_value, kotlin_nested_types,
+    all_kotlin_functions_in_type, kotlin_component_type, kotlin_function_signature, kotlin_enclosing_class, kotlin_functions_in_type, kotlin_member_value, kotlin_nested_types,
     kotlin_properties_in_type, kotlin_static_members, kotlin_superclass_name,
 };
 use crate::methods::{
-    MethodSignature, all_methods_in_type, enclosing_class, inherited_methods, methods_in_type, methods_of_a_value,
+    MethodSignature, all_methods_in_type, enclosing_class, inherited_methods, method_signature, methods_in_type, methods_of_a_value,
     superclass_name,
 };
 use crate::imported_functions::{type_imported_for, type_of_imported_functions};
@@ -43,7 +44,7 @@ use crate::library_types::{
     name_and_arguments, without_wildcard,
 };
 use crate::lombok_members::{delegates, extended_builder, field_name_constants, generated_type, returns_its_builder};
-use crate::receiver_chain::{Link, chain_before, is_after_new};
+use crate::receiver_chain::{Link, before_type_arguments, chain_before, is_after_new};
 use crate::static_members::{nested_types, static_members};
 use crate::type_names::{JAVA_TYPES, KOTLIN_TYPES, TypeKinds, declared_name, starts_with_a_capital, type_path};
 use crate::type_parameters::{bound_around, in_words_of, type_parameters};
@@ -132,13 +133,11 @@ pub fn written_type(language_id: &str, tree: &Tree, source: &str, written: &str,
 }
 
 /// The type of the value at `range`, given to a call, or of what it returns if
-/// it is a function. Not one that Kotlin gives to a parameter by its name.
+/// it is a function.
 pub fn argument_type(language_id: &str, tree: &Tree, source: &str, range: Range<usize>) -> Option<ReceiverType> {
     let model = Model::of(language_id, tree, source)?;
     let value = model.value_at(&range)?;
-    let is_named = value.parent().is_some_and(|parent| parent.kind() == "value_argument" && parent.named_child_count() > 1);
     match is_function(value, source) {
-        _ if is_named => None,
         true => model.returned_by(value, MAX_VALUES),
         false => model.value_type(value, MAX_VALUES),
     }
@@ -256,27 +255,44 @@ pub fn member_type(language_id: &str, tree: &Tree, source: &str, type_name: &str
         let is_holder = holds_others(&told);
         return Some(model.receiver_among(told, MemberView::Outside, is_holder));
     }
+    if let StepKind::ValueTaken { index, count } = step.kind {
+        return model.value_taken(type_name, &arguments, index, count);
+    }
+    if let StepKind::LambdaParameter(parameter) = &step.kind {
+        let signatures = model.signatures(type_name, &arguments, &members_named(language_id, tree, source, type_name, step));
+        return model.taken(type_name, &arguments, inferred_arguments::taken(&signatures, step, parameter)?, parameter);
+    }
+    if step.kind == StepKind::Creation {
+        let created = inferred_arguments::returned(&model.constructors(type_name), step)?;
+        let (_, inferred) = name_and_arguments(&created)?;
+        // Else it is the type itself, without any.
+        let is_told = inferred.iter().any(|argument| *argument != UNKNOWN);
+        return is_told.then(|| model.receiver(created, MemberView::Outside));
+    }
     let kind = if step.arguments.is_some() { MemberKind::Method } else { MemberKind::Field };
-    let mut members: Vec<TypeMember> = [MemberView::Static, MemberView::Inside]
-        .into_iter()
-        .flat_map(|view| type_members(language_id, tree, source, type_name, view))
-        .filter(|member| member.kind == kind && member.name == step.name)
-        .collect();
+    let mut members = members_named(language_id, tree, source, type_name, step);
+    let signatures = if kind == MemberKind::Method { model.signatures(type_name, &arguments, &members) } else { Vec::new() };
     if members.iter().any(|member| Some(member.params.len()) == step.arguments) {
         members.retain(|member| Some(member.params.len()) == step.arguments);
     }
     if let Some(member) = members.first() {
-        if member.type_text.is_empty() {
-            let value = model.value_type(kotlin_member_value(tree, source, type_name, step)?, MAX_VALUES)?;
+        // Listed as the `Box` that `val box = Box(order)` is.
+        let value = || kotlin_member_value(tree, source, type_name, step).filter(|_| language_id == KOTLIN);
+        if member.type_text.is_empty() || value().is_some_and(|value| is_told_by_creation(value, source, &member.type_text)) {
+            let value = model.value_type(value()?, MAX_VALUES)?;
             return Some(given(value, type_name, &arguments));
         }
         let is_told = members.iter().all(|other| other.type_text == member.type_text);
+        if !is_told || signatures.iter().any(|signature| !signature.parameters.is_empty()) {
+            let returned = inferred_arguments::returned(&signatures, step)?;
+            return Some(model.receiver(model.type_named(type_name, &returned), MemberView::Outside));
+        }
         if is_told && kind == MemberKind::Method && model.returns_its_receiver(type_name, member) {
             let itself = model.receiver(type_name.to_string(), MemberView::Outside);
             return Some(ReceiverType { is_the_receivers: true, ..itself });
         }
-        let written = || model.standing_for(type_name, &arguments, &member.type_text);
-        return is_told.then(|| model.receiver(model.type_named(type_name, &written()), MemberView::Outside));
+        let written = model.standing_for(type_name, &arguments, &member.type_text);
+        return Some(model.receiver(model.type_named(type_name, &written), MemberView::Outside));
     }
     let nested = format!("{type_name}.{}", step.name);
     // Kotlin calls a type to create one.
@@ -305,6 +321,40 @@ pub fn member_type(language_id: &str, tree: &Tree, source: &str, type_name: &str
         }
     };
     Some(model.receiver(inherited, MemberView::Outside))
+}
+
+/// `Extension::member_depends_on_arguments`
+pub fn member_depends_on_arguments(language_id: &str, tree: &Tree, source: &str, type_name: &str, step: &MemberStep) -> bool {
+    let Some(model) = Model::of(language_id, tree, source).filter(|_| step.arguments.is_some() && !step.given.is_empty()) else {
+        return false;
+    };
+    let (type_name, arguments) = model.with_its_arguments(type_name);
+    let signatures = if step.kind == StepKind::Creation {
+        model.constructors(type_name)
+    } else {
+        model.signatures(type_name, &arguments, &members_named(language_id, tree, source, type_name, step))
+    };
+    match step.kind {
+        StepKind::LambdaParameter(_) => inferred_arguments::taken_depends_on_arguments(&signatures, step),
+        _ => inferred_arguments::depends_on_arguments(&signatures, step),
+    }
+}
+
+/// The members of `type_name` that `step` may be, whatever they take.
+fn members_named(language_id: &str, tree: &Tree, source: &str, type_name: &str, step: &MemberStep) -> Vec<TypeMember> {
+    if let Some(model) = Model::of(language_id, tree, source).filter(|_| step.arguments.is_some()) {
+        // Those written with that name are found without reading all the others,
+        // and Lombok adds none that takes as many values, or a function.
+        let written: Vec<MethodSignature> = model.methods_named(type_name, &step.name).into_iter().map(|(_, method)| method).collect();
+        let is_of_lambda = matches!(step.kind, StepKind::LambdaParameter(_));
+        if is_of_lambda || written.iter().any(|method| Some(method.params.len()) == step.arguments) {
+            return written.into_iter().map(method_member).collect();
+        }
+    }
+    let kind = if step.arguments.is_some() { MemberKind::Method } else { MemberKind::Field };
+    let seen = [MemberView::Static, MemberView::Inside].into_iter();
+    let members = seen.flat_map(|view| type_members(language_id, tree, source, type_name, view));
+    members.filter(|member| member.kind == kind && member.name == step.name).collect()
 }
 
 /// `value`, told inside the type `type_name`, for one that is given
@@ -410,7 +460,15 @@ impl<'a> Model<'a> {
                 }
                 Some(Declared::Value(value, steps)) => {
                     let mut found = self.value_type(value, values_left)?;
-                    found.steps.extend(steps);
+                    found.steps.extend(steps.into_iter().map(|step| self.with_given(step)));
+                    return then(found, &links[1..]);
+                }
+                Some(Declared::OfFunction(name, steps)) => {
+                    let called = Link { name: &self.source[name.byte_range()], start: name.start_byte(), arguments: Some(0), given: Vec::new() };
+                    let mut found = self.owner_of(&called, name.start_byte(), values_left.checked_sub(1)?)?;
+                    let steps_before = found.steps.len();
+                    found.steps.extend(steps.into_iter().map(|step| self.with_given(step)));
+                    found.steps[steps_before].is_unqualified = true;
                     return then(found, &links[1..]);
                 }
                 Some(Declared::Unknown) => return None,
@@ -433,7 +491,9 @@ impl<'a> Model<'a> {
             if let Some(arguments) = type_arguments_at(self.source, links[at].start + links[at].name.len()) {
                 created = self.type_named(&self.type_around(byte).unwrap_or_default(), &(created + arguments));
             }
-            return then(self.receiver(created, MemberView::Outside), &links[at + 1..]);
+            let mut created = self.receiver(created, MemberView::Outside);
+            created.steps.extend(self.creation(&links[at], &created));
+            return then(created, &links[at + 1..]);
         }
         if is_type(&links[0]) && links[0].arguments.is_none() {
             return then(self.receiver(in_package(links[0].name), MemberView::Static), &links[1..]);
@@ -502,13 +562,166 @@ impl<'a> Model<'a> {
             arguments: link.arguments,
             returns: returns.map(Box::new),
             given: link.given.iter().map(|range| self.given(range.clone())).collect(),
-            is_unqualified: false,
+            type_arguments: self.written_type_arguments(link),
+            ..call(link.name)
         }]
     }
 
+    /// `step`, which may only tell where the values are that it is given.
+    fn with_given(&self, mut step: MemberStep) -> MemberStep {
+        step.given = step.given.into_iter().map(|given| self.given(given.range)).collect();
+        step
+    }
+
     fn given(&self, range: Range<usize>) -> GivenValue {
-        let is_function = self.value_at(&range).is_some_and(|value| is_function(value, self.source));
-        GivenValue { range, is_function, type_: None }
+        let value = self.value_at(&range);
+        let is_function = value.is_some_and(|value| is_function(value, self.source));
+        let before = value.and_then(|value| self.source.get(range.start..value.start_byte())).unwrap_or_default();
+        let name = before.trim_end().strip_suffix('=').map(|name| name.trim_end().to_string());
+        GivenValue { range, is_function, name, type_: None }
+    }
+
+    /// The step that tells the type arguments of `created`, which `link`
+    /// creates, by the values it is given. `None` where they are written, or the
+    /// type has none; Java's `new Foo(1)` without `<>` does without them.
+    fn creation(&self, link: &Link, created: &ReceiverType) -> Option<MemberStep> {
+        let after = &self.source[link.start + link.name.len()..];
+        let is_open = match self.language_id {
+            JAVA => after.trim_start().strip_prefix('<').is_some_and(|after| after.trim_start().starts_with('>')),
+            _ => !after.trim_start().starts_with('<'),
+        };
+        let is_generic = || !created.in_this_file || !self.constructors(&created.type_name).is_empty();
+        (is_open && !link.given.is_empty() && is_generic()).then(|| MemberStep {
+            arguments: link.arguments,
+            given: link.given.iter().map(|range| self.given(range.clone())).collect(),
+            kind: StepKind::Creation,
+            ..call(link.name)
+        })
+    }
+
+    /// The type arguments that the call `link` is written with, by their names
+    /// in full: after its name in Kotlin, before it in Java.
+    fn written_type_arguments(&self, link: &Link) -> Vec<String> {
+        let is_name = self.source.get(link.start..).is_some_and(|rest| !link.name.is_empty() && rest.starts_with(link.name));
+        if link.arguments.is_none() || !is_name {
+            return Vec::new();
+        }
+        let written = match self.language_id {
+            JAVA => {
+                let before = self.source[..link.start].trim_end();
+                &before[before_type_arguments(before)..]
+            }
+            _ => self.type_arguments_after(link),
+        };
+        let around = self.type_around(link.start).unwrap_or_default();
+        let imports = imported_paths(self.tree.root_node(), self.source, self.language_id);
+        let arguments = name_and_arguments(written).map(|(_, arguments)| arguments).unwrap_or_default();
+        arguments.into_iter().map(|argument| self.in_full(&self.type_named(&around, argument), &imports)).collect()
+    }
+
+    /// What creates a value of the type `type_name` of this source, none when
+    /// it takes no type arguments.
+    fn constructors(&self, type_name: &str) -> Vec<Signature> {
+        let declaration = self.types.find(self.tree, self.source, type_name);
+        let parameters = declaration.map(|declaration| type_parameters(declaration, self.source)).unwrap_or_default();
+        if parameters.is_empty() {
+            return Vec::new();
+        }
+        let names: Vec<&str> = parameters.iter().map(|(name, _)| name.as_str()).collect();
+        let returns = format!("{type_name}<{}>", names.join(", "));
+        let all = constructors(self.language_id, self.tree, self.source, type_name).into_iter();
+        all.map(|created| Signature { parameters: parameters.clone(), takes: created.params, returns: returns.clone() }).collect()
+    }
+
+    /// The type of `parameter`, of a function given to a member of `type_name`,
+    /// from what the member's declaration tells of it.
+    pub fn taken(&self, type_name: &str, arguments: &TypeArguments, taken: Taken, parameter: &LambdaParameter) -> Option<ReceiverType> {
+        let of = |written: &str| {
+            let written = self.standing_for(type_name, arguments, written);
+            self.receiver(self.type_named(type_name, &written), MemberView::Outside)
+        };
+        Some(match taken {
+            Taken::Value(written) => of(&written),
+            Taken::By(function) => {
+                let kind = StepKind::ValueTaken { index: parameter.index, count: parameter.count };
+                let mut function = of(&function);
+                function.steps.push(MemberStep { arguments: None, kind, ..call("") });
+                function
+            }
+        })
+    }
+
+    /// The `index`th of the `count` values that a function takes which stands
+    /// for a value of `type_name`: those of the one method it has to implement.
+    fn value_taken(&self, type_name: &str, arguments: &TypeArguments, index: usize, count: usize) -> Option<ReceiverType> {
+        let declaration = self.types.find(self.tree, self.source, type_name)?;
+        let method = if self.language_id == JAVA {
+            let body = type_body_java(declaration).filter(|_| declaration.kind() == "interface_declaration")?;
+            let is_open = |member: &Node| member.child_by_field_name("body").is_none();
+            body_members(body).into_iter().filter(is_open).find_map(|member| method_signature(member, self.source))?
+        } else {
+            child_by_kind(declaration, "interface")?;
+            let body = type_body_kotlin(declaration)?;
+            let is_open = |member: &Node| child_by_kind(*member, "function_body").is_none();
+            let mut cursor = body.walk();
+            body.named_children(&mut cursor).filter(is_open).find_map(|member| kotlin_function_signature(member, self.source, true))?
+        };
+        let (written, _) = method.params.get(index).filter(|_| method.params.len() == count)?;
+        let written = self.standing_for(type_name, arguments, written);
+        Some(self.receiver(self.type_named(type_name, &written), MemberView::Outside))
+    }
+
+    /// `methods`, which `type_name` declares, for one that is given `arguments`.
+    fn signatures(&self, type_name: &str, arguments: &TypeArguments, methods: &[TypeMember]) -> Vec<Signature> {
+        let signature = |method: &TypeMember| {
+            let parameters = self.parameters_of(type_name, method);
+            let is_own = |name: &str| parameters.iter().any(|(own, _)| own == name);
+            // Its own hide the type's of the same name.
+            let arguments: TypeArguments = arguments.iter().filter(|(name, _)| !is_own(name)).cloned().collect();
+            let returns = if is_own(method.type_text.trim_end_matches('?')) {
+                method.type_text.clone()
+            } else {
+                self.standing_for(type_name, &arguments, &method.type_text)
+            };
+            let given = |type_: &String| match type_.strip_suffix("...") {
+                Some(repeated) => with_arguments(repeated, &arguments) + "...",
+                None => with_arguments(type_, &arguments),
+            };
+            let takes = method.params.iter().map(|(type_, name)| (given(type_), name.clone())).collect();
+            Signature { parameters, takes, returns }
+        };
+        methods.iter().map(signature).collect()
+    }
+
+    /// The type parameters that `method` of `type_name` has of its own.
+    fn parameters_of(&self, type_name: &str, method: &TypeMember) -> Vec<(String, Option<String>)> {
+        let is_it = |found: &MethodSignature| found.name == method.name && found.params == method.params;
+        if let Some((written, _)) = self.methods_named(type_name, &method.name).into_iter().find(|(_, found)| is_it(found)) {
+            return type_parameters(written, self.source);
+        }
+        // A static one that Lombok adds has the type's: `<T> Reply<T> of(T data)`.
+        let is_static = || self.language_id == JAVA && static_members(self.tree, self.source, type_name).1.iter().any(is_it);
+        let declaration = self.types.find(self.tree, self.source, type_name).filter(|_| is_static());
+        declaration.map(|declaration| type_parameters(declaration, self.source)).unwrap_or_default()
+    }
+
+    /// The methods `name` written in the body of `type_name`, or in that of its
+    /// companion.
+    fn methods_named(&self, type_name: &str, name: &str) -> Vec<(Node<'a>, MethodSignature)> {
+        let Some(declaration) = self.types.find(self.tree, self.source, type_name) else {
+            return Vec::new();
+        };
+        let is_named = |member: &Node| member.child_by_field_name("name").is_some_and(|found| &self.source[found.byte_range()] == name);
+        if self.language_id == JAVA {
+            let members = type_body_java(declaration).map(body_members).unwrap_or_default().into_iter().filter(is_named);
+            return members.filter_map(|member| Some((member, method_signature(member, self.source)?))).collect();
+        }
+        let children = |body: Node<'a>| body.named_children(&mut body.walk()).collect::<Vec<_>>();
+        let own = type_body_kotlin(declaration).map(children).unwrap_or_default();
+        let companions = own.iter().filter(|member| member.kind() == "companion_object").filter_map(|companion| type_body_kotlin(*companion));
+        let of_companions: Vec<Node> = companions.flat_map(children).collect();
+        let functions = own.into_iter().chain(of_companions).filter(|member| is_named(member) && receiver_type_node(*member).is_none());
+        functions.filter_map(|member| Some((member, kotlin_function_signature(member, self.source, true)?))).collect()
     }
 
     /// The members that give what `collect(Collectors.toList())` and its like
@@ -554,7 +767,12 @@ impl<'a> Model<'a> {
         {
             node = parent;
         }
-        Some(node)
+        // `order` of Kotlin's `find(id = order)`.
+        let argument = node.parent().filter(|parent| parent.kind() == "value_argument" && parent.named_child_count() > 1);
+        match argument.filter(|argument| argument.start_byte() == start && argument.end_byte() <= range.end) {
+            Some(argument) => last_child(argument),
+            None => Some(node),
+        }
     }
 
     /// The type `function`, a lambda or a reference (`Order::getCustomer`),
@@ -611,6 +829,7 @@ impl<'a> Model<'a> {
         let around = || self.type_around(value.start_byte()).unwrap_or_default();
         let written = |node: Node| self.type_named(&around(), &self.source[node.byte_range()]);
         if self.language_id == KOTLIN
+            && !is_open_creation(value)
             && let Some(told) = expression_type_kotlin(value, self.source)
         {
             return Some(self.receiver(self.type_named(&around(), &told), MemberView::Outside));
@@ -669,7 +888,17 @@ impl<'a> Model<'a> {
         match (is_null(one), is_null(other)) {
             (true, _) => self.value_type(other, values_left),
             (_, true) => self.value_type(one, values_left),
-            _ => self.value_type(one, values_left).filter(|type_| self.value_type(other, values_left).as_ref() == Some(type_)),
+            _ => {
+                let (mut one, mut other) = (self.value_type(one, values_left)?, self.value_type(other, values_left)?);
+                if one != other {
+                    // Two of a type that are given other values may have other
+                    // type arguments.
+                    for type_ in [&mut one, &mut other] {
+                        type_.steps.pop_if(|step| step.kind == StepKind::Creation);
+                    }
+                }
+                (one == other).then_some(one)
+            }
         }
     }
 

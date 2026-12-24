@@ -7,11 +7,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
-use fg_extension::{MemberKind, MemberStep, MemberView, TypeMember};
+use fg_extension::{MemberKind, MemberStep, MemberView, StepKind, TypeMember};
 
 use crate::call_types::{Callee, Types};
 use crate::class_file::{PUBLIC, STATIC};
-use crate::jvm_library::{Found, JvmLibrary, Listed, MAX_SUPERTYPES, Type, found_in, kotlin_property};
+use crate::jvm_library::{Found, JvmLibrary, Listed, MAX_SUPERTYPES, Type, created, found_in, kotlin_property};
 use crate::kotlin_library::{Extension, KotlinLibrary};
 use crate::kotlin_metadata::{ANY, Callable, Class};
 use crate::kotlin_names::{in_kotlin, java_name, shown_in_kotlin};
@@ -186,6 +186,9 @@ impl<'a> KotlinView<'a> {
 
     /// The member `step` of `written`, or of its companion.
     fn found_with_companion(&self, written: &str, step: &MemberStep) -> Option<Found> {
+        if step.kind == StepKind::Creation {
+            return created(&self.jvm.find(java_name(written).unwrap_or(written))?, step).map(as_kotlin);
+        }
         self.found(written, step).or_else(|| self.found(&self.companion(self.owners(written).first()?)?, step))
     }
 
@@ -410,7 +413,7 @@ impl<'a> KotlinView<'a> {
                 })
             }
         };
-        owners.iter().find_map(of_owner).or_else(|| {
+        owners.iter().find_map(|owner| of_owner(owner).filter(|found| found.can_be(step, self))).or_else(|| {
             let found = self.extensions(&owners, |extension| is_called(&extension.callable, step));
             // Of overloads, those that extend the nearest type.
             let nearest = extended(found.first()?.0);
@@ -426,12 +429,19 @@ impl Types for KotlinView<'_> {
     }
 
     fn result_of_function(&self, written: &str) -> Option<String> {
-        let name = written.split('<').next().unwrap_or(written);
-        let is_kotlins = |prefix: &str| name.strip_prefix(prefix).is_some_and(|count| count.parse::<u8>().is_ok());
-        if is_kotlins("kotlin.Function") || is_kotlins("kotlin.coroutines.SuspendFunction") {
+        if is_kotlins_function(written) {
             return name_and_arguments(written)?.1.last().map(|result| result.to_string());
         }
         self.jvm.result_of_function(written).map(|result| in_kotlin(&result))
+    }
+
+    fn values_of_function(&self, written: &str) -> Option<Vec<String>> {
+        if is_kotlins_function(written) {
+            let (_, mut arguments) = name_and_arguments(written)?;
+            arguments.pop();
+            return Some(arguments.into_iter().map(str::to_string).collect());
+        }
+        Some(self.jvm.values_of_function(written)?.iter().map(|value| in_kotlin(value)).collect())
     }
 }
 
@@ -448,6 +458,13 @@ impl Owner<'_> {
             Declared::ClassFile(found) => found.supertypes().iter().map(|supertype| in_kotlin(supertype)).collect(),
         }
     }
+}
+
+/// Whether `written` is the class of a Kotlin function's type.
+fn is_kotlins_function(written: &str) -> bool {
+    let name = written.split('<').next().unwrap_or(written);
+    let is_of = |prefix: &str| name.strip_prefix(prefix).is_some_and(|count| count.parse::<u8>().is_ok());
+    is_of("kotlin.Function") || is_of("kotlin.coroutines.SuspendFunction")
 }
 
 /// Of two functions that take as many values the nearest type's is listed.

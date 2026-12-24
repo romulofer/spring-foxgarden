@@ -6,10 +6,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use fg_extension::{FreeMember, MemberKind, MemberStep, MemberView, TypeLibrary, TypeMember, Visibility, match_name};
+use fg_extension::{FreeMember, MemberKind, MemberStep, MemberView, StepKind, TypeLibrary, TypeMember, Visibility, match_name};
 
 use crate::KOTLIN;
-use crate::call_types::{self, Callee, Types};
+use crate::call_types::{self, Callee, Types, boxed};
 use crate::class_file::{
     self, ABSTRACT, ANNOTATION, ClassFile, ENUM, FINAL, INTERFACE, Member, PROTECTED, PUBLIC, STATIC, SYNTHETIC, VARARGS,
 };
@@ -20,7 +20,7 @@ use crate::java_settings::{JavaSettings, jdk_major};
 use crate::jimage::JImage;
 use crate::kotlin_library::{self, KotlinLibrary};
 use crate::kotlin_metadata::Callable;
-use crate::kotlin_names::{in_java, shown_in_kotlin};
+use crate::kotlin_names::{in_java, in_kotlin, shown_in_kotlin};
 use crate::kotlin_view::member_of;
 use crate::imported_functions::imported_from;
 use crate::library_types::{UNKNOWN, is_kotlins_own, name_and_arguments, without_wildcard};
@@ -388,6 +388,12 @@ impl TypeLibrary for JvmLibrary {
 
     fn member_type(&self, language_id: &str, type_name: &str, step: &MemberStep) -> Option<(String, MemberView)> {
         let is_kotlin = language_id == KOTLIN;
+        if let StepKind::ValueTaken { index, count } = step.kind {
+            let values = self.values_of_function(&in_java(type_name)).filter(|values| values.len() == count)?;
+            let taken = without_wildcard(&values[index]).to_string();
+            let taken = if is_kotlin { in_kotlin(&taken) } else { boxed(&taken) };
+            return Some((taken, MemberView::Outside)).filter(|(taken, _)| !matches!(taken.as_str(), OBJECT | "kotlin.Any" | UNKNOWN));
+        }
         if let Some(mut types) = imported_from(type_name) {
             let of_kotlin = || self.kotlin.as_ref().filter(|_| is_kotlin)?.view(self).function_type(step);
             return types.find_map(|type_name| self.member_type(language_id, type_name, step)).or_else(of_kotlin);
@@ -454,20 +460,33 @@ impl Types for JvmLibrary {
     }
 
     fn result_of_function(&self, written: &str) -> Option<String> {
-        let found = self.find(written).filter(|found| found.is(INTERFACE))?;
-        self.with_supertypes(found).iter().filter(|owner| !is_object(owner)).find_map(|owner| {
-            let method = owner.methods_that(|method| method.access & ABSTRACT != 0).next()?;
-            Some(method.type_.returns)
-        })
+        self.method_to_implement(written).map(|method| method.returns)
+    }
+
+    fn values_of_function(&self, written: &str) -> Option<Vec<String>> {
+        self.method_to_implement(written).map(|method| method.arguments)
     }
 }
 
 impl JvmLibrary {
+    /// The one that a function which stands for a value of `written`
+    /// implements.
+    fn method_to_implement(&self, written: &str) -> Option<MethodType> {
+        let found = self.find(written).filter(|found| found.is(INTERFACE))?;
+        // `Comparator` declares `equals` again.
+        let is_open = |method: &Member| method.access & ABSTRACT != 0 && !matches!(method.name.as_str(), "equals" | "hashCode" | "toString");
+        let owners = self.with_supertypes(found);
+        owners.iter().filter(|owner| !is_object(owner)).find_map(|owner| Some(owner.methods_that(is_open).next()?.type_))
+    }
+
     /// The member `step` of `found`, declared there or inherited.
     fn found(&self, found: Type, step: &MemberStep, is_kotlin: bool) -> Option<Found> {
+        if step.kind == StepKind::Creation {
+            return created(&found, step);
+        }
         let object = if is_kotlin { self.kotlin_object(&found) } else { None };
         let types = [Some(found), object].into_iter().flatten().flat_map(|found| self.with_supertypes(found));
-        types.into_iter().find_map(|owner| found_in(&owner, step, is_kotlin))
+        types.into_iter().find_map(|owner| found_in(&owner, step, is_kotlin).filter(|found| found.can_be(step, self)))
     }
 
     /// The members of `found` and its supertypes as `view` shows them.
@@ -672,13 +691,44 @@ impl Found {
     pub fn told(self, step: &MemberStep, types: &dyn Types) -> Option<String> {
         match self {
             Self::Value(written) => written,
+            Self::Functions(callees) if let StepKind::LambdaParameter(parameter) = &step.kind => {
+                call_types::taken(&callees, step, parameter, types)
+            }
             Self::Functions(callees) => call_types::told(callees, step, types)?,
         }
     }
 
-    pub fn depends_on_arguments(&self, step: &MemberStep) -> bool {
-        matches!(self, Self::Functions(callees) if call_types::depends_on_arguments(callees, step))
+    /// Whether it can be `step`, by the function that is given.
+    pub fn can_be(&self, step: &MemberStep, types: &dyn Types) -> bool {
+        match (self, &step.kind) {
+            (Self::Functions(callees), StepKind::LambdaParameter(parameter)) => call_types::takes_function(callees, step, parameter, types),
+            _ => true,
+        }
     }
+
+    pub fn depends_on_arguments(&self, step: &MemberStep) -> bool {
+        match (self, &step.kind) {
+            (Self::Value(_), _) => false,
+            (Self::Functions(callees), StepKind::LambdaParameter(_)) => call_types::taken_depends_on_arguments(callees, step),
+            (Self::Functions(callees), _) => call_types::depends_on_arguments(callees, step),
+        }
+    }
+}
+
+/// The constructors of `owner` that `step` may be of, each as a function of the
+/// type's own parameters. `None` for a type that has none.
+pub(crate) fn created(owner: &Type, step: &MemberStep) -> Option<Found> {
+    let of_class = class_signature(owner.class.signature.as_deref()?, &Vec::new())?.parameters;
+    let names: Vec<&str> = of_class.iter().map(|(name, _)| name.as_str()).collect();
+    let returns = Some(names.join(", ")).filter(|names| !names.is_empty())?;
+    let returns = format!("{}<{returns}>", dotted(&owner.class.name));
+    let constructors = owner.class.methods.iter().filter(|method| method.name == "<init>" && method.access & SYNTHETIC == 0);
+    let callees = constructors.filter_map(|member| {
+        let MethodType { mut parameters, arguments, .. } = method_type(&member.signature, &Vec::new())?;
+        parameters.extend(of_class.iter().cloned());
+        called(member, MethodType { parameters, arguments, returns: returns.clone() }, step.arguments?)
+    });
+    Some(callees.collect::<Vec<_>>()).filter(|callees| !callees.is_empty()).map(Found::Functions)
 }
 
 /// The member `step` that `owner` itself declares.
@@ -692,20 +742,24 @@ pub(crate) fn found_in(owner: &Type, step: &MemberStep, is_kotlin: bool) -> Opti
         let getter = owner.methods_that(is_getter).find(|method| method.type_.arguments.is_empty());
         return getter.map(|getter| Found::Value(Some(getter.type_.returns)));
     };
-    let callees = owner.methods_that(|method| method.name == step.name).filter_map(|method| {
-        let mut type_ = method.type_;
+    let callees = owner.methods_that(|method| method.name == step.name).filter_map(|Method { member, mut type_ }| {
         if is_kotlin && let Some(result) = suspended(&type_.arguments) {
             type_.returns = result;
             type_.arguments.pop();
         }
-        let last = type_.arguments.last_mut().filter(|_| method.member.access & VARARGS != 0);
-        // Of the array, one value.
-        let is_variadic = last.is_some_and(|last| last.strip_suffix("[]").map(str::to_string).map(|value| *last = value).is_some());
-        let takes = type_.arguments.len();
-        let is_called = takes == count || (is_variadic && count + 1 >= takes);
-        is_called.then(|| Callee { type_, variadic: is_variadic.then(|| takes - 1) })
+        called(member, type_, count)
     });
     Some(callees.collect::<Vec<_>>()).filter(|callees| !callees.is_empty()).map(Found::Functions)
+}
+
+/// `member`, of the type `type_`, when it can be called with `count` values.
+fn called(member: &Member, mut type_: MethodType, count: usize) -> Option<Callee> {
+    let last = type_.arguments.last_mut().filter(|_| member.access & VARARGS != 0);
+    // Of the array, one value.
+    let is_variadic = last.is_some_and(|last| last.strip_suffix("[]").map(str::to_string).map(|value| *last = value).is_some());
+    let takes = type_.arguments.len();
+    let is_called = takes == count || (is_variadic && count + 1 >= takes);
+    is_called.then(|| Callee { type_, variadic: is_variadic.then(|| takes - 1) })
 }
 
 fn type_keyword(access: u16) -> &'static str {

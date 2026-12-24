@@ -60,6 +60,8 @@ mod gradle;
 pub mod http_routes;
 mod identifier_type;
 mod imported_functions;
+mod function_types;
+mod inferred_arguments;
 mod imports;
 mod doc_stub;
 pub mod java_release;
@@ -503,6 +505,17 @@ impl Extension for SpringExtension {
         across_languages::member_type(reader, language_id, tree, source, type_name, step)
     }
 
+    fn member_depends_on_arguments(
+        &self,
+        language_id: &str,
+        tree: &tree_sitter::Tree,
+        source: &str,
+        type_name: &str,
+        step: &MemberStep,
+    ) -> bool {
+        code_model::member_depends_on_arguments(language_id, tree, source, type_name, step)
+    }
+
     fn supertypes(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, type_name: &str) -> Vec<ReceiverType> {
         code_model::supertypes(language_id, tree, source, type_name)
     }
@@ -537,8 +550,21 @@ impl Extension for SpringExtension {
         tree: &tree_sitter::Tree,
         source: &str,
         member: &FreeMember,
+        step: &MemberStep,
+        types: &[String],
     ) -> Option<ReceiverType> {
-        free_members::free_member_type(language_id, tree, source, member)
+        free_members::free_member_type(language_id, tree, source, member, step, types)
+    }
+
+    fn free_member_depends_on_arguments(
+        &self,
+        language_id: &str,
+        tree: &tree_sitter::Tree,
+        source: &str,
+        member: &FreeMember,
+        step: &MemberStep,
+    ) -> bool {
+        free_members::free_member_depends_on_arguments(language_id, tree, source, member, step)
     }
 
     fn argument_type(

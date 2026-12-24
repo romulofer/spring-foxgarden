@@ -4,14 +4,16 @@
 
 use std::path::Path;
 
-use fg_extension::{FreeMember, MemberKind, MemberView, ReceiverType, TypeMember, Visibility};
+use fg_extension::{FreeMember, GivenValue, MemberKind, MemberStep, MemberView, ReceiverType, StepKind, TypeMember, Visibility};
 use tree_sitter::{Node, Tree};
 
 use crate::KOTLIN;
 use crate::code_model::{MAX_VALUES, Model};
-use crate::identifier_type::{child_by_kind, expression_after_equals, property_value, receiver_type_node};
+use crate::identifier_type::{child_by_kind, expression_after_equals, is_told_by_creation, property_value, receiver_type_node};
 use crate::imports::package_of;
+use crate::inferred_arguments::{self, Signature};
 use crate::kotlin_members::{has_private_modifier, kotlin_function_signature, kotlin_member_property};
+use crate::kotlin_names::in_kotlin;
 use crate::kotlin_view::with_arguments;
 use crate::library_types::{UNKNOWN, holds_others, name_and_arguments};
 use crate::type_names::type_path;
@@ -57,20 +59,103 @@ pub fn extended_type(member: &FreeMember, types: &[String]) -> Option<usize> {
     types.iter().position(|type_| member.extends.iter().any(|extended| is_one(type_, extended)))
 }
 
-pub fn free_member_type(language_id: &str, tree: &Tree, source: &str, member: &FreeMember) -> Option<ReceiverType> {
-    let declared = declared(language_id, tree, source).into_iter().find(|declared| {
-        let free = &declared.free;
-        free.member == member.member && free.extends == member.extends
-    })?;
+/// `Extension::free_member_type`
+pub fn free_member_type(
+    language_id: &str,
+    tree: &Tree,
+    source: &str,
+    member: &FreeMember,
+    step: &MemberStep,
+    types: &[String],
+) -> Option<ReceiverType> {
+    let declared = declaration_of(language_id, tree, source, member)?;
     let model = Model::of(language_id, tree, source)?;
-    if !declared.type_text.is_empty() {
-        return Some(model.receiver(model.type_named("", &declared.type_text), MemberView::Outside));
+    let signature = declared.signature(source);
+    let called = || declared.called(step, types, source);
+    if let StepKind::LambdaParameter(parameter) = &step.kind {
+        let called = called();
+        let StepKind::LambdaParameter(of_called) = &called.kind else { return None };
+        return model.taken("", &Vec::new(), inferred_arguments::taken(&[signature], &called, of_called)?, parameter);
     }
     let value = match declared.free.member.kind {
-        MemberKind::Method => expression_after_equals(child_by_kind(declared.node, "function_body")?),
+        MemberKind::Method => child_by_kind(declared.node, "function_body").and_then(expression_after_equals),
         _ => property_value(declared.node, source),
     };
+    let type_text = &declared.type_text;
+    if !type_text.is_empty()
+        && !signature.parameters.is_empty()
+        && let Some(told) = inferred_arguments::returned(&[signature], &called())
+    {
+        return Some(model.receiver(model.type_named("", &told), MemberView::Outside));
+    }
+    if !type_text.is_empty() && !value.is_some_and(|value| is_told_by_creation(value, source, type_text)) {
+        return Some(model.receiver(model.type_named("", type_text), MemberView::Outside));
+    }
     model.value_type(value?, MAX_VALUES)
+}
+
+/// `Extension::free_member_depends_on_arguments`
+pub fn free_member_depends_on_arguments(language_id: &str, tree: &Tree, source: &str, member: &FreeMember, step: &MemberStep) -> bool {
+    let signature = declaration_of(language_id, tree, source, member).map(|declared| [declared.signature(source)]);
+    signature.is_some_and(|signature| match step.kind {
+        StepKind::LambdaParameter(_) => inferred_arguments::taken_depends_on_arguments(&signature, step),
+        _ => inferred_arguments::depends_on_arguments(&signature, step),
+    })
+}
+
+fn declaration_of<'a>(language_id: &str, tree: &'a Tree, source: &str, member: &FreeMember) -> Option<Declared<'a>> {
+    declared(language_id, tree, source).into_iter().find(|declared| {
+        let free = &declared.free;
+        free.member == member.member && free.extends == member.extends
+    })
+}
+
+impl Declared<'_> {
+    /// The type it extends, as written.
+    fn extended<'s>(&self, source: &'s str) -> Option<&'s str> {
+        let written = &source[receiver_type_node(self.node)?.byte_range()];
+        Some(written.trim_matches(['(', ')']).trim_end_matches('?').trim())
+    }
+
+    /// What it takes and gives. What it extends is the first value it takes.
+    fn signature(&self, source: &str) -> Signature {
+        let extended = self.extended(source).map(|type_| (type_.to_string(), "this".to_string()));
+        Signature {
+            parameters: type_parameters(self.node, source),
+            takes: extended.into_iter().chain(self.free.member.params.iter().cloned()).collect(),
+            returns: self.type_text.clone(),
+        }
+    }
+
+    /// `step` with the value it is called on, of `types`, as the first it is
+    /// given.
+    fn called(&self, step: &MemberStep, types: &[String], source: &str) -> MemberStep {
+        let mut step = step.clone();
+        let Some(extended) = self.extended(source) else { return step };
+        let is_own = type_parameters(self.node, source).iter().any(|(name, _)| name == extended);
+        // `T` is the type itself, by its name in full where a library has it.
+        let name = |written: &str| name_and_arguments(written).map_or(written, |(name, _)| name).to_string();
+        let itself = types.first().map(|first| {
+            let in_full = |known: &&String| type_path(&name(known)) != name(known) && type_path(&name(known)) == type_path(&name(first));
+            types.iter().find(in_full).unwrap_or(first)
+        });
+        let type_ = if is_own { itself } else { extended_type(&self.free, types).and_then(|at| types.get(at)) };
+        let type_ = type_.map(|type_name| ReceiverType {
+            type_name: in_kotlin(type_name),
+            source_name: String::new(),
+            view: MemberView::Outside,
+            in_this_file: false,
+            library_names: Vec::new(),
+            steps: Vec::new(),
+            is_the_receivers: false,
+        });
+        step.given.insert(0, GivenValue { range: 0..0, is_function: false, name: None, type_ });
+        step.arguments = Some(step.arguments.unwrap_or_default() + 1);
+        if let StepKind::LambdaParameter(parameter) = &mut step.kind {
+            parameter.function += 1;
+        }
+        step
+    }
 }
 
 fn declared<'a>(language_id: &str, tree: &'a Tree, source: &str) -> Vec<Declared<'a>> {

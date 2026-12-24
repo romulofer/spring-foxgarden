@@ -24,7 +24,9 @@ const ARRAY_LIST: &str = "java/util/ArrayList <E:Ljava/lang/Object;>Ljava/lang/O
     size ()I
     remove (I)TE;
     trimToSize ()V
-    toString ()Ljava/lang/String;";
+    toString ()Ljava/lang/String;
+    <init> (I)V
+    <init> (Ljava/util/Collection<+TE;>;)V";
 const MAP: &str = "interface java/util/Map <K:Ljava/lang/Object;V:Ljava/lang/Object;>Ljava/lang/Object;
     put (TK;TV;)TV;
     putIfAbsent (TK;TV;)TV;";
@@ -196,6 +198,7 @@ fn a_call_gives_what_the_values_it_is_given_tell() {
     let given = |name: &str, given: &[&str]| {
         let given = given.iter().map(|written| GivenValue {
             range: 0..0,
+            name: None,
             is_function: written.starts_with("->"),
             type_: Some(ReceiverType {
                 type_name: written.trim_start_matches("->").to_string(),
@@ -232,6 +235,11 @@ fn a_call_gives_what_the_values_it_is_given_tell() {
     assert!(library.depends_on_arguments(KOTLIN, "static ", &given("listOf", &["Order"])));
     assert!(library.depends_on_arguments(KOTLIN, "shop.Orders", &given("firstOf", &["Order"])));
     assert!(!library.depends_on_arguments(KOTLIN, "static ", &given("gone", &["Order"])));
+    // `ArrayList(orders)`
+    let created = MemberStep { kind: StepKind::Creation, ..given("ArrayList", &["kotlin.collections.List<Order>"]) };
+    assert!(library.depends_on_arguments(KOTLIN, "java.util.ArrayList", &created));
+    let told = library.member_type(KOTLIN, "java.util.ArrayList", &created);
+    assert_eq!(told, Some(("java.util.ArrayList<Order>".to_string(), MemberView::Outside)));
     // To Java there are only the ones its file imports.
     assert!(library.member_type(JAVA, "static ", &given("listOf", &["Order"])).is_none());
 }
@@ -290,6 +298,56 @@ fn the_real_standard_library_tells_its_types_members() {
             assert!(listed.iter().any(|listed| listed == member), "{member} of {type_name} in {listed:#?}");
         }
         assert!(!listed.iter().any(|listed| listed.starts_with("sumBy") || listed.starts_with("toUpperCase")), "{type_name}");
+    }
+    let value = |type_name: &str| GivenValue {
+        range: 0..0,
+        is_function: false,
+        name: None,
+        type_: Some(ReceiverType {
+            type_name: type_name.to_string(),
+            source_name: String::new(),
+            view: MemberView::Outside,
+            in_this_file: false,
+            library_names: Vec::new(),
+            steps: Vec::new(),
+            is_the_receivers: false,
+        }),
+    };
+    let given = vec![value("shop.Order"), value("kotlin.Int")];
+    let created = MemberStep { kind: StepKind::Creation, arguments: Some(2), given, ..call("Pair") };
+    let told = library.member_type(KOTLIN, "kotlin.Pair", &created).map(|(written, _)| written);
+    assert_eq!(told.as_deref(), Some("kotlin.Pair<shop.Order, kotlin.Int>"));
+    let of_lambda = |name: &str, before: &[&str], index: usize, count: usize| {
+        let mut given: Vec<GivenValue> = before.iter().map(|type_name| value(type_name)).collect();
+        given.push(GivenValue { range: 0..0, is_function: true, name: None, type_: None });
+        let parameter = fg_extension::LambdaParameter { function: before.len(), index, count, otherwise: None };
+        MemberStep { arguments: Some(given.len()), given, kind: StepKind::LambdaParameter(parameter), ..call(name) }
+    };
+    const LIST: &str = "kotlin.collections.List<Order>";
+    const MAP: &str = "kotlin.collections.Map<kotlin.Long, Order>";
+    for (type_name, step, expected) in [
+        (LIST, of_lambda("map", &[], 0, 1), "Order"),
+        (LIST, of_lambda("forEach", &[], 0, 1), "Order"),
+        (LIST, of_lambda("forEachIndexed", &[], 0, 2), "kotlin.Int"),
+        (LIST, of_lambda("forEachIndexed", &[], 1, 2), "Order"),
+        (LIST, of_lambda("fold", &["Total"], 0, 2), "Total"),
+        (LIST, of_lambda("fold", &["Total"], 1, 2), "Order"),
+        (LIST, of_lambda("chunked", &["kotlin.Int"], 0, 1), "kotlin.collections.List<Order>"),
+        (LIST, of_lambda("sortedBy", &[], 0, 1), "Order"),
+        (LIST, of_lambda("sumOf", &[], 0, 1), "Order"),
+        (LIST, of_lambda("groupBy", &[], 0, 1), "Order"),
+        (LIST, of_lambda("getOrElse", &["kotlin.Int"], 0, 1), "kotlin.Int"),
+        (MAP, of_lambda("map", &[], 0, 1), "kotlin.collections.Map.Entry<kotlin.Long, Order>"),
+        (MAP, of_lambda("forEach", &[], 0, 1), "kotlin.collections.Map.Entry<kotlin.Long, Order>"),
+        (MAP, of_lambda("forEach", &[], 1, 2), "Order"),
+        (MAP, of_lambda("filterKeys", &[], 0, 1), "kotlin.Long"),
+        (MAP, of_lambda("mapValues", &[], 0, 1), "kotlin.collections.Map.Entry<kotlin.Long, Order>"),
+        ("kotlin.sequences.Sequence<Order>", of_lambda("filter", &[], 0, 1), "Order"),
+        ("kotlin.String", of_lambda("filter", &[], 0, 1), "kotlin.Char"),
+        ("static ", of_lambda("compareBy", &[], 0, 1), ""),
+    ] {
+        let told = library.member_type(KOTLIN, type_name, &step).map(|(written, _)| written).unwrap_or_default();
+        assert_eq!(told, expected, "{type_name} {}", step.name);
     }
 }
 

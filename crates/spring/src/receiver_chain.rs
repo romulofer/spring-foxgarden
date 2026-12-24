@@ -48,15 +48,7 @@ pub(crate) fn chain_before<'a>(tree: &Tree, source: &'a str, end: usize) -> Opti
 /// its name: `foo` and `bar` of `foo.<Order>bar(`.
 pub(crate) fn callee_before<'a>(tree: &Tree, source: &'a str, open: usize) -> Option<Vec<Link<'a>>> {
     let end = Text { tree, source }.skip_blanks(open);
-    let links = chain_before(tree, source, before_type_arguments(&source[..end]))?;
-    let first = links.first()?.start;
-    let owner = &source[..before_type_arguments(&source[..first])];
-    let Some(owner) = owner.strip_suffix('.').filter(|_| owner.len() < first) else {
-        return Some(links);
-    };
-    let mut whole = chain_before(tree, source, owner.len())?;
-    whole.extend(links);
-    Some(whole)
+    chain_before(tree, source, before_type_arguments(&source[..end]))
 }
 
 /// Whether the word `new` comes right before `start`.
@@ -116,7 +108,10 @@ impl<'a> Text<'_, 'a> {
 
     /// Where the `.` that joins the link at `start` to one before it is.
     fn dot_before(&self, start: usize) -> Option<usize> {
-        let before = self.source[..self.skip_blanks(start)].strip_suffix('.')?;
+        let end = self.skip_blanks(start);
+        // Java's `Reply.<Order>empty()`.
+        let end = self.skip_blanks(before_type_arguments(&self.source[..end]));
+        let before = self.source[..end].strip_suffix('.')?;
         // `1..count` is a range.
         (!before.ends_with('.')).then_some(before.len())
     }
@@ -206,7 +201,7 @@ fn is_text_node(kind: &str) -> bool {
 
 /// The end of the name before a call's type arguments: of `Box` in
 /// `new Box<Foo>(`. The whole of `before` when it has none.
-fn before_type_arguments(before: &str) -> usize {
+pub(crate) fn before_type_arguments(before: &str) -> usize {
     if !before.ends_with('>') || before.ends_with("->") {
         return before.len();
     }

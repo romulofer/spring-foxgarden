@@ -2,7 +2,7 @@
 //! `List<Order>` for `List.of(order)`, `Order` for `getBean(Order.class)`, and
 //! which of several functions of the same name it is.
 
-use fg_extension::MemberStep;
+use fg_extension::{LambdaParameter, MemberStep};
 
 use crate::library_types::{UNKNOWN, name_and_arguments, name_in_full, without_wildcard};
 use crate::type_signature::{MethodType, OBJECT, TypeArguments, match_parameters};
@@ -24,6 +24,9 @@ pub(crate) trait Types {
     /// What a function returns that `written`, the type of a parameter, stands
     /// for: `R` of `Function<T, R>`. `None` for a type of another kind.
     fn result_of_function(&self, written: &str) -> Option<String>;
+
+    /// The types of the values that function takes: `T` of it.
+    fn values_of_function(&self, written: &str) -> Option<Vec<String>>;
 }
 
 /// The type of the call `step`, which may be of any of `callees`: `None` when
@@ -35,6 +38,37 @@ pub(crate) fn told(callees: Vec<Callee>, step: &MemberStep, types: &dyn Types) -
     alike(callees.iter().zip(&distances).filter(|(_, distance)| is_nearest(distance)).map(|(callee, _)| callee.returned(step, types)))
 }
 
+/// What `parameter`, of a function given to the call `step`, is, the call being
+/// of one of `callees`. `None` when it is not told, or may be one of several.
+pub(crate) fn taken(callees: &[Callee], step: &MemberStep, parameter: &LambdaParameter, types: &dyn Types) -> Option<String> {
+    let given = step.given.get(parameter.function)?;
+    let fitting = callees.iter().filter_map(|callee| {
+        let function = callee.parameter_of(parameter.function, step.given.len(), given.is_function)?;
+        let values = types.values_of_function(function).filter(|values| values.len() == parameter.count)?;
+        Some((callee.distance(step, types)?, callee, values.into_iter().nth(parameter.index)?))
+    });
+    let fitting: Vec<(usize, &Callee, String)> = fitting.collect();
+    let nearest = fitting.iter().map(|(distance, ..)| *distance).min()?;
+    let nearest = fitting.iter().filter(|(distance, ..)| *distance == nearest);
+    alike(nearest.map(|(_, callee, value)| callee.known(value, step, types)))?
+}
+
+/// Whether any of `callees` can be given the function that `parameter` is of.
+/// `Map` has two `forEach`, each declared by another type.
+pub(crate) fn takes_function(callees: &[Callee], step: &MemberStep, parameter: &LambdaParameter, types: &dyn Types) -> bool {
+    callees.iter().any(|callee| {
+        let function = callee.parameter_of(parameter.function, step.given.len(), true);
+        function.and_then(|function| types.values_of_function(function)).is_some_and(|values| values.len() == parameter.count)
+    })
+}
+
+/// Whether `taken` may tell more for `step` once the types of the values it is
+/// given are known.
+pub(crate) fn taken_depends_on_arguments(callees: &[Callee], step: &MemberStep) -> bool {
+    let is_told = |callee: &Callee| callee.type_.parameters.is_empty() || callee.written_arguments(step).is_some();
+    callees.len() > 1 || !callees.iter().all(is_told)
+}
+
 /// Whether `told` may tell another type for `step` once those of the values it
 /// is given are known.
 pub(crate) fn depends_on_arguments(callees: &[Callee], step: &MemberStep) -> bool {
@@ -42,6 +76,7 @@ pub(crate) fn depends_on_arguments(callees: &[Callee], step: &MemberStep) -> boo
         let MethodType { parameters, returns, .. } = &callee.type_;
         !returns.split(|c: char| !(c.is_alphanumeric() || "_$.".contains(c))).any(|word| parameters.iter().any(|(name, _)| name == word))
     };
+    let is_told = |callee: &Callee| callee.written_arguments(step).is_some() || is_told(callee);
     let are_alike = callees.windows(2).all(|pair| pair[0].type_.returns == pair[1].type_.returns);
     step.returns.is_none() && !step.given.is_empty() && !(are_alike && callees.iter().all(is_told))
 }
@@ -84,13 +119,15 @@ impl Callee {
         let count = step.given.len();
         step.given.iter().enumerate().filter_map(move |(at, given)| {
             let parameter = self.parameter_of(at, count, given.is_function)?;
-            let written = given.type_.as_ref().map(name_in_full);
+            // By a name, it may be for another one.
+            let is_named = given.name.is_some();
+            let written = given.type_.as_ref().filter(|_| !is_named).map(name_in_full);
             // Java takes an array for the values. Kotlin has `*array` for that,
             // and names its own.
             let is_last = self.variadic == Some(at) && count == self.type_.arguments.len();
             let values = written.filter(|written| is_last && !written.starts_with("kotlin.")).and_then(element);
             let values = values.filter(|values| !is_primitive(values));
-            Some(Given { is_function: given.is_function, written: values.or(written), is_array: values.is_some(), parameter })
+            Some(Given { is_function: given.is_function && !is_named, written: values.or(written), is_array: values.is_some(), parameter })
         })
     }
 
@@ -115,24 +152,51 @@ impl Callee {
         Some(if given.is_array { 0 } else { distance })
     }
 
-    /// The type this gives in `step`. Its own type parameters are known by the
-    /// values it is given, a function being one: `R` of `map` in
+    /// What its type parameters are where `step` is written with them.
+    fn written_arguments(&self, step: &MemberStep) -> Option<TypeArguments> {
+        let parameters = self.type_.parameters.iter();
+        let is_written = !step.type_arguments.is_empty() && step.type_arguments.len() == parameters.len();
+        is_written.then(|| parameters.zip(&step.type_arguments).map(|((name, _), argument)| (name.clone(), argument.clone())).collect())
+    }
+
+    /// What its own type parameters are in `step`, as far as the values it is
+    /// given tell, a function being one: `R` of `map` in
     /// `orders.stream().map(Order::getCustomer)`.
-    fn returned(&self, step: &MemberStep, types: &dyn Types) -> Option<String> {
-        let MethodType { parameters, arguments, returns } = &self.type_;
-        let mut found = Vec::new();
-        if let Some(given) = &step.returns
+    fn inferred(&self, step: &MemberStep, types: &dyn Types) -> TypeArguments {
+        let MethodType { parameters, arguments, .. } = &self.type_;
+        let written = self.written_arguments(step);
+        let is_written = written.is_some();
+        let mut found = written.unwrap_or_default();
+        if let Some(given) = step.returns.as_ref().filter(|_| !is_written)
             && let Some((_, of_function)) = arguments.last().and_then(|function| name_and_arguments(function))
             && let Some(result) = of_function.last()
         {
             match_parameters(result, name_in_full(given), parameters, &mut found);
         }
-        for Given { is_function, written, parameter, .. } in self.given(step) {
+        for Given { is_function, written, parameter, .. } in self.given(step).filter(|_| !is_written) {
             let parameter = if is_function { types.result_of_function(parameter) } else { Some(parameter.to_string()) };
             if let (Some(written), Some(parameter)) = (written, parameter) {
                 find_parameters(&parameter, written, parameters, types, &mut found, 0);
             }
         }
+        found
+    }
+
+    /// `written`, a type it takes, in `step`. `None` for one that is not known
+    /// but to be any.
+    fn known(&self, written: &str, step: &MemberStep, types: &dyn Types) -> Option<String> {
+        let parameters = &self.type_.parameters;
+        let written = without_wildcard(written).trim_end_matches('?');
+        let known = with_parameters(written, parameters, &self.inferred(step, types));
+        let bound = parameters.iter().find(|(name, _)| name == written).map(|(_, bound)| with_parameters(bound, parameters, &Vec::new()));
+        let known = if known == UNKNOWN { bound? } else { known };
+        (!is_any(&known) && known != UNKNOWN).then(|| boxed(&known))
+    }
+
+    /// The type this gives in `step`.
+    fn returned(&self, step: &MemberStep, types: &dyn Types) -> Option<String> {
+        let MethodType { parameters, returns, .. } = &self.type_;
+        let found = self.inferred(step, types);
         if let Some((_, known)) = found.iter().find(|(name, _)| name == returns) {
             return Some(known.clone()).filter(|known| known != UNKNOWN);
         }
@@ -248,7 +312,7 @@ pub(crate) fn with_parameters(written: &str, parameters: &TypeArguments, found: 
 
 /// What an array written `Order[]`, `Array<Order>` or `kotlin.Array<Order>`
 /// holds.
-fn element(written: &str) -> Option<&str> {
+pub(crate) fn element(written: &str) -> Option<&str> {
     if let Some(element) = written.strip_suffix("[]") {
         return Some(element);
     }

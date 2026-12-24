@@ -25,6 +25,10 @@ impl Types for Zoo {
         let (name, arguments) = name_and_arguments(written)?;
         (name == "java.util.function.Supplier").then(|| arguments[0].to_string())
     }
+
+    fn values_of_function(&self, written: &str) -> Option<Vec<String>> {
+        crate::function_types::values_of_function(written)
+    }
 }
 
 /// What a call of one of `signatures` gives for values of the types `given`: a
@@ -39,6 +43,13 @@ fn told_for(signatures: &[&str], given: &[&str]) -> Option<String> {
         }
         Callee { variadic: is_variadic.then(|| type_.arguments.len() - 1), type_ }
     });
+    let step = step_given(given);
+    let callees: Vec<Callee> = callees.collect();
+    assert!(depends_on_arguments(&callees, &step), "{signatures:?}");
+    told(callees, &step, &Zoo).unwrap()
+}
+
+fn step_given(given: &[&str]) -> MemberStep {
     let given = given.iter().map(|written| {
         let type_name = written.trim_start_matches("->").to_string();
         let type_ = ReceiverType {
@@ -50,13 +61,9 @@ fn told_for(signatures: &[&str], given: &[&str]) -> Option<String> {
             steps: Vec::new(),
             is_the_receivers: false,
         };
-        GivenValue { range: 0..0, is_function: written.starts_with("->"), type_: (*written != "_").then_some(type_) }
+        GivenValue { range: 0..0, name: None, is_function: written.starts_with("->"), type_: (!matches!(*written, "_" | "->")).then_some(type_) }
     });
-    let given: Vec<GivenValue> = given.collect();
-    let callees: Vec<Callee> = callees.collect();
-    let step = MemberStep { arguments: Some(given.len()), given, ..call("f") };
-    assert!(depends_on_arguments(&callees, &step), "{signatures:?}");
-    told(callees, &step, &Zoo).unwrap()
+    MemberStep { arguments: Some(given.len()), given: given.collect(), ..call("f") }
 }
 
 const ANY_OF: &str = "...<T:Ljava/lang/Object;>([TT;)Ljava/util/List<TT;>;";
@@ -132,10 +139,50 @@ fn of_overloads_the_one_nearest_to_the_values_is_called() {
     }
 }
 
+/// What the only function given to a call takes first, of a call of one of
+/// `signatures` for values of the types `given`.
+fn taken_for(signatures: &[&str], given: &[&str], count: usize) -> Option<String> {
+    let callees: Vec<Callee> =
+        signatures.iter().map(|signature| Callee { type_: method_type(signature, &Vec::new()).unwrap(), variadic: None }).collect();
+    let function = given.iter().position(|written| *written == "->").unwrap();
+    let step = step_given(given);
+    let parameter = LambdaParameter { function, index: 0, count, otherwise: None };
+    taken(&callees, &step, &parameter, &Zoo)
+}
+
+#[test]
+fn a_lambdas_parameter_is_what_the_call_gives_it() {
+    const EACH: &str = "(Ljava/util/function/Consumer<-Lzoo/Dog;>;)V";
+    const WITH_KEY: &str = "(Ljava/util/function/BiConsumer<Ljava/lang/String;-Lzoo/Dog;>;)V";
+    const OF_GIVEN: &str = "<T:Ljava/lang/Object;>(Ljava/util/List<TT;>;Ljava/util/function/Function<-TT;TT;>;)V";
+    const BOUND: &str = "<T:Lzoo/Animal;>(Ljava/util/function/Predicate<TT;>;)V";
+    const OF_ANY: &str = "<T:Ljava/lang/Object;>(Ljava/util/function/Predicate<TT;>;)V";
+    const OF_CAT: &str = "(Ljava/util/function/Predicate<Lzoo/Cat;>;)V";
+    const NUMBERED: &str = "(ILjava/util/function/Predicate<Lzoo/Cat;>;)V";
+    const NAMED: &str = "(Ljava/lang/String;Ljava/util/function/Predicate<Lzoo/Dog;>;)V";
+    for (signatures, given, count, expected) in [
+        (&[EACH][..], &["->"][..], 1, Some("zoo.Dog")),
+        // How many it takes tells which one is called.
+        (&[EACH, WITH_KEY], &["->"], 1, Some("zoo.Dog")),
+        (&[EACH, WITH_KEY], &["->"], 2, Some("java.lang.String")),
+        (&[EACH], &["->"], 2, None),
+        (&[OF_GIVEN], &["java.util.ArrayList<Order>", "->"], 1, Some("Order")),
+        (&[OF_GIVEN], &["_", "->"], 1, None),
+        (&[BOUND], &["->"], 1, Some("zoo.Animal")),
+        (&[OF_ANY], &["->"], 1, None),
+        // Either may be meant.
+        (&[EACH, OF_CAT], &["->"], 1, None),
+        (&[NUMBERED, NAMED], &["int", "->"], 1, Some("zoo.Cat")),
+        (&[NUMBERED, NAMED], &["java.lang.String", "->"], 1, Some("zoo.Dog")),
+    ] {
+        assert_eq!(taken_for(signatures, given, count).as_deref(), expected, "{signatures:?} {given:?} {count}");
+    }
+}
+
 #[test]
 fn a_type_that_says_it_all_needs_no_values() {
     let callee = |signature: &str| Callee { type_: method_type(signature, &Vec::new()).unwrap(), variadic: None };
-    let given = vec![GivenValue { range: 0..1, is_function: false, type_: None }];
+    let given = vec![GivenValue { range: 0..1, name: None, is_function: false, type_: None }];
     let step = MemberStep { arguments: Some(1), given, ..call("f") };
     let depends = |signatures: &[&str], step: &MemberStep| {
         depends_on_arguments(&signatures.iter().map(|signature| callee(signature)).collect::<Vec<_>>(), step)

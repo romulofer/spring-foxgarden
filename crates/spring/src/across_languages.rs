@@ -2,7 +2,7 @@
 //! them. Kotlin's `order.day` is Java's `getDay()`, and Java's `order.getDay()`
 //! is Kotlin's `val day`; a companion's members are Java's `Order.Companion.`.
 
-use fg_extension::{MemberKind, MemberStep, MemberView, ReceiverType, TypeMember};
+use fg_extension::{MemberKind, MemberStep, MemberView, ReceiverType, StepKind, TypeMember};
 use tree_sitter::{Node, Tree};
 
 use crate::code_model::{self, Model};
@@ -12,7 +12,8 @@ use crate::jvm_library::{kotlin_property, shown};
 use crate::kotlin_members::{
     kotlin_function_signature, kotlin_member_property, kotlin_nested_types, modifiers_of, primary_constructor_parameters,
 };
-use crate::library_types::{call, name_and_arguments, without_wildcard};
+use crate::kotlin_names::{in_java_words, in_kotlin, known_everywhere};
+use crate::library_types::{call, name_and_arguments, name_in_full, without_wildcard};
 use crate::static_members::implicit_enum_methods;
 use crate::type_names::{JAVA_TYPES, KOTLIN_TYPES, declared_name};
 use crate::type_parameters::fill;
@@ -48,8 +49,9 @@ pub fn member_type(
     type_name: &str,
     step: &MemberStep,
 ) -> Option<ReceiverType> {
+    let step = &with_known_names(reader, language_id, step);
     let own = |step: &MemberStep| code_model::member_type(language_id, tree, source, type_name, step);
-    if reader == language_id {
+    if reader == language_id || step.kind != StepKind::Member {
         return own(step);
     }
     let (type_name, _) = Model::of(language_id, tree, source)?.with_its_arguments(type_name);
@@ -74,6 +76,21 @@ pub fn member_type(
         // Kotlin can call a getter and creates a type by calling it.
         None => own(step).filter(|_| step.arguments.is_some()),
     }
+}
+
+/// `step`, written in a file in `reader`, with the types of what it is given
+/// named as a source in `language_id` can read them.
+fn with_known_names(reader: &str, language_id: &str, step: &MemberStep) -> MemberStep {
+    let translated = |written: &str| if language_id == KOTLIN { in_kotlin(written) } else { in_java_words(written) };
+    let mut step = step.clone();
+    for type_ in step.given.iter_mut().filter_map(|given| given.type_.as_mut()) {
+        let name = name_in_full(type_);
+        let known = known_everywhere(name, reader == KOTLIN);
+        type_.type_name = translated(known.as_deref().unwrap_or(name));
+        type_.library_names.clear();
+    }
+    step.type_arguments.iter_mut().for_each(|argument| *argument = translated(argument));
+    step
 }
 
 /// A member under the name the other language has for it.

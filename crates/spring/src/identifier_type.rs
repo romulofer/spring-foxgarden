@@ -13,11 +13,13 @@
 //! the member lookup's job, where the resolved name fails to find a matching
 //! project source file and the caller falls back to word-completion.
 
-use fg_extension::{MemberStep, Walk, walk_tree};
+use std::ops::Range;
+
+use fg_extension::{GivenValue, LambdaParameter, MemberStep, StepKind, Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
 use crate::fields::{fields_in_class_body, record_components, type_body_java};
-use crate::library_types::{component, created_by, has_no_it, steps_to_element, steps_to_lambda_parameter};
+use crate::library_types::{call, component, created_by, has_no_it, steps_to_element, steps_to_lambda_parameter};
 use crate::static_members::enum_constants;
 use crate::type_names::KOTLIN_TYPES;
 
@@ -29,6 +31,9 @@ pub(crate) enum Declared<'a> {
     /// No type is written: the value it comes from, and the members to follow
     /// from that value's type to its own, none when it is set to the value.
     Value(Node<'a>, Vec<MemberStep>),
+    /// The same, from what the function named here, called on nothing, is a
+    /// member of.
+    OfFunction(Node<'a>, Vec<MemberStep>),
     /// Neither, so nothing further out by the same name is meant.
     Unknown,
 }
@@ -109,7 +114,8 @@ fn declared_by<'a>(node: Node<'a>, source: &str, name: &str) -> Option<Declared<
 }
 
 /// The type a local is declared with. For a `var`, or Lombok's `val`, it is the one its value is
-/// created with (`new Foo()`), else its value tells it.
+/// created with (`new Foo()`), else its value tells it, as it does the type
+/// arguments left out of `new Foo<>(bar)`.
 fn variable_type<'a>(type_node: Node, value: Option<Node<'a>>, source: &str) -> Declared<'a> {
     let written = |node: Node| Declared::Type(source[node.byte_range()].to_string());
     if !matches!(&source[type_node.byte_range()], "var" | "val") {
@@ -118,12 +124,37 @@ fn variable_type<'a>(type_node: Node, value: Option<Node<'a>>, source: &str) -> 
     let Some(value) = value else {
         return Declared::Unknown;
     };
+    let is_open = |type_: &Node| child_by_kind(*type_, "type_arguments").is_some_and(|arguments| arguments.named_child_count() == 0);
     let created = value.child_by_field_name("type").filter(|_| value.kind() == "object_creation_expression");
-    created.map_or(Declared::Value(value, Vec::new()), written)
+    created.filter(|type_| !is_open(type_)).map_or(Declared::Value(value, Vec::new()), written)
 }
 
-/// What the parameter `name` of `lambda` is: its written type, else a part of
-/// what the method given the lambda is called on.
+/// The step to the `index`th of the `count` parameters of a lambda, the
+/// `function`th of the values `given` to a call of `method`. `on_value` tells
+/// whether the call is on something.
+fn lambda_parameter(
+    method: &str,
+    given: Vec<Range<usize>>,
+    function: usize,
+    (index, count): (usize, usize),
+    on_value: bool,
+) -> Vec<MemberStep> {
+    let otherwise = steps_to_lambda_parameter(method, index, count).filter(|_| on_value);
+    if let Some(steps) = otherwise.as_ref().filter(|steps| steps.is_empty()) {
+        return steps.clone();
+    }
+    let given: Vec<GivenValue> =
+        given.into_iter().map(|range| GivenValue { range, is_function: false, name: None, type_: None }).collect();
+    vec![MemberStep {
+        arguments: Some(given.len()),
+        given,
+        kind: StepKind::LambdaParameter(LambdaParameter { function, index, count, otherwise }),
+        ..call(method)
+    }]
+}
+
+/// What the parameter `name` of `lambda` is: its written type, else what the
+/// method given the lambda gives to it.
 fn lambda_parameter_java<'a>(lambda: Node<'a>, source: &str, name: &str) -> Option<Declared<'a>> {
     if let Some(written) = parameter_type(lambda, source, name).filter(|written| written != "var") {
         return Some(Declared::Type(written));
@@ -140,17 +171,30 @@ fn lambda_parameter_java<'a>(lambda: Node<'a>, source: &str, name: &str) -> Opti
     let index = names.iter().position(|parameter| &source[parameter.byte_range()] == name)?;
     let call_given = |argument: Node<'a>| argument.parent()?.parent().filter(|call| call.kind() == "method_invocation");
     let is_of_collectors = |call: &Node| {
-        call.child_by_field_name("object").is_some_and(|object| &source[object.byte_range()] == "Collectors")
+        let object = call.child_by_field_name("object").map(|object| &source[object.byte_range()]);
+        object.is_some_and(|object| matches!(object.split('.').next(), Some("Collectors" | "Comparator")))
     };
     let mut call = call_given(lambda);
-    // `Collectors.groupingBy(order -> ...)` is given what the stream collects.
+    let is_collected = names.len() == 1 && call.as_ref().is_some_and(is_of_collectors);
+    // `Collectors.groupingBy(order -> ...)` is given what the stream collects,
+    // and `Comparator.comparing(order -> ...)` what it sorts.
     while let Some(collector) = call.filter(|call| names.len() == 1 && is_of_collectors(call)) {
         call = call_given(collector);
     }
     let part = call.and_then(|call| {
-        let method = &source[call.child_by_field_name("name")?.byte_range()];
-        let steps = steps_to_lambda_parameter(method, index, names.len())?;
-        Some(Declared::Value(call.child_by_field_name("object")?, steps))
+        let name = call.child_by_field_name("name")?;
+        let method = &source[name.byte_range()];
+        let object = call.child_by_field_name("object");
+        if is_collected {
+            return Some(Declared::Value(object?, steps_to_lambda_parameter(method, index, names.len())?));
+        }
+        let arguments = call.child_by_field_name("arguments")?;
+        let mut cursor = arguments.walk();
+        let given: Vec<Node> = arguments.named_children(&mut cursor).filter(|given| !given.is_extra() && !given.is_error()).collect();
+        let function = given.iter().position(|given| *given == lambda)?;
+        let given = given.iter().map(Node::byte_range).collect();
+        let steps = lambda_parameter(method, given, function, (index, names.len()), object.is_some());
+        Some(object.map_or_else(|| Declared::OfFunction(name, steps.clone()), |object| Declared::Value(object, steps.clone())))
     });
     Some(part.unwrap_or(Declared::Unknown))
 }
@@ -418,6 +462,22 @@ pub(crate) fn expression_type_kotlin(expression: Node, source: &str) -> Option<S
     Some(type_name.to_string())
 }
 
+/// Whether `expression`, which `expression_type_kotlin` tells the type of, may
+/// tell its type arguments too, by the values given: `Box(order)`.
+pub(crate) fn is_open_creation(expression: Node) -> bool {
+    let is_given_any = |arguments: Node| arguments.named_child_count() > 0;
+    expression.kind() == "call_expression"
+        && child_by_kind(expression, "type_arguments").is_none()
+        && child_by_kind(expression, "value_arguments").is_some_and(is_given_any)
+}
+
+/// Whether a member listed as a `type_text` has it from `value`, which may tell
+/// its type arguments too: `Box` of `val box = Box(order)`, but not a type
+/// written for it.
+pub(crate) fn is_told_by_creation(value: Node, source: &str, type_text: &str) -> bool {
+    is_open_creation(value) && expression_type_kotlin(value, source).is_some_and(|told| told == type_text)
+}
+
 /// The type `text`, the source of `call`, creates: `Box<Foo>` of `Box<Foo>(1)`.
 fn called_type_kotlin(call: Node, text: &str) -> Option<String> {
     let is_type_char = |c: char| c.is_alphanumeric() || c.is_whitespace() || "_.,<>?*".contains(c);
@@ -463,20 +523,37 @@ fn declared_by_property<'a>(property: Node<'a>, source: &str, name: &str) -> Opt
     let value = property_value(property, source);
     let destructured = child_by_kind(property, "multi_variable_declaration");
     let pattern = destructured.or_else(|| child_by_kind(property, "variable_declaration"))?;
-    let declared = declared_by_pattern(pattern, source, name, value, Vec::new())?;
+    let declared = declared_by_pattern(pattern, source, name, value.map(Origin::Value), Vec::new())?;
     match value.and_then(|value| expression_type_kotlin(value, source)) {
-        Some(told) if destructured.is_none() && matches!(declared, Declared::Value(..)) => Some(Declared::Type(told)),
+        Some(told) if destructured.is_none() && !value.is_some_and(is_open_creation) && matches!(declared, Declared::Value(..)) => Some(Declared::Type(told)),
         _ => Some(declared),
     }
 }
 
+/// What the steps to a variable start from.
+#[derive(Clone, Copy)]
+enum Origin<'a> {
+    Value(Node<'a>),
+    /// `Declared::OfFunction`
+    Function(Node<'a>),
+}
+
+impl<'a> Origin<'a> {
+    fn leading(self, steps: Vec<MemberStep>) -> Declared<'a> {
+        match self {
+            Self::Value(value) => Declared::Value(value, steps),
+            Self::Function(name) => Declared::OfFunction(name, steps),
+        }
+    }
+}
+
 /// What the variable `name` of `pattern` has: a `foo` or a `(foo, bar)` that is
-/// given what `steps` lead to from `value`.
+/// given what `steps` lead to from `origin`.
 fn declared_by_pattern<'a>(
     pattern: Node,
     source: &str,
     name: &str,
-    value: Option<Node<'a>>,
+    origin: Option<Origin<'a>>,
     mut steps: Vec<MemberStep>,
 ) -> Option<Declared<'a>> {
     let type_if_named = |variable: Node| {
@@ -494,9 +571,9 @@ fn declared_by_pattern<'a>(
     } else {
         type_if_named(pattern)?
     };
-    Some(match (written, value) {
+    Some(match (written, origin) {
         (Some(written), _) => Declared::Type(written),
-        (None, Some(value)) => Declared::Value(value, steps),
+        (None, Some(origin)) => origin.leading(steps),
         (None, None) => Declared::Unknown,
     })
 }
@@ -533,15 +610,30 @@ struct LambdaCall<'t, 's> {
     /// What the function is called on.
     value: Option<Node<'t>>,
     function: &'s str,
+    /// Its name.
+    name: Node<'t>,
     /// The ones in parentheses, before a lambda after them.
     arguments: Option<Node<'t>>,
+    /// Where each value it is given is, and which of them the lambda is.
+    given: Vec<Range<usize>>,
+    at: usize,
 }
 
 impl<'t, 's> LambdaCall<'t, 's> {
     /// `None` when `lambda` is no function's argument.
     fn of(lambda: Node<'t>, source: &'s str) -> Option<Self> {
+        let values_of = |list: Node<'t>| {
+            let mut cursor = list.walk();
+            list.named_children(&mut cursor).filter(|value| value.kind() == "value_argument").collect::<Vec<_>>()
+        };
         let mut call = lambda.parent()?;
+        let mut given: Option<(Vec<Range<usize>>, usize)> = None;
         while matches!(call.kind(), "annotated_lambda" | "value_argument" | "value_arguments") {
+            if call.kind() == "value_arguments" {
+                let values = values_of(call);
+                let at = values.iter().position(|value| value.byte_range().contains(&lambda.start_byte()))?;
+                given = Some((values.iter().map(Node::byte_range).collect(), at));
+            }
             call = call.parent()?;
         }
         if call.kind() != "call_expression" {
@@ -557,30 +649,42 @@ impl<'t, 's> LambdaCall<'t, 's> {
             "navigation_expression" => (callee.named_child(0), last_child(callee)?),
             _ => (None, callee),
         };
-        Some(Self { value, function: &source[function.byte_range()], arguments })
+        let (given, at) = given.unwrap_or_else(|| {
+            // After the parentheses.
+            let mut given: Vec<Range<usize>> = arguments.map(values_of).unwrap_or_default().iter().map(Node::byte_range).collect();
+            given.push(lambda.byte_range());
+            let at = given.len() - 1;
+            (given, at)
+        });
+        Some(Self { value, function: &source[function.byte_range()], name: function, arguments, given, at })
     }
 }
 
 /// What the parameter `name` of `lambda`, `it` included, is: its written type,
-/// else a part of what the function given the lambda is called on.
+/// else what the function given the lambda gives to it.
 fn lambda_parameter_kotlin<'a>(lambda: Node<'a>, source: &str, name: &str) -> Option<Declared<'a>> {
     let call = LambdaCall::of(lambda, source);
-    let (value, function) = call.map_or((None, ""), |call| (call.value, call.function));
-    let steps_to = |index, count| steps_to_lambda_parameter(function, index, count);
+    let function = call.as_ref().map_or("", |call| call.function);
+    // What the call is of, and the steps from there.
+    let part = |index: usize, count: usize| {
+        let Some(call) = &call else { return (None, Vec::new()) };
+        let steps = lambda_parameter(call.function, call.given.clone(), call.at, (index, count), call.value.is_some());
+        let is_plain = call.name.kind() == "identifier";
+        (call.value.map(Origin::Value).or(is_plain.then_some(Origin::Function(call.name))), steps)
+    };
 
     let Some(parameters) = child_by_kind(lambda, "lambda_parameters") else {
         if name != "it" || has_no_it(function) {
             return None;
         }
-        let part = value.and_then(|value| Some(Declared::Value(value, steps_to(0, 1)?)));
-        return Some(part.unwrap_or(Declared::Unknown));
+        let (origin, steps) = part(0, 1);
+        return Some(origin.map_or(Declared::Unknown, |origin| origin.leading(steps)));
     };
     let mut cursor = parameters.walk();
     let patterns: Vec<Node> = parameters.named_children(&mut cursor).filter(|child| !child.is_extra()).collect();
     patterns.iter().enumerate().find_map(|(index, pattern)| {
-        let steps = steps_to(index, patterns.len());
-        let value = value.filter(|_| steps.is_some());
-        declared_by_pattern(*pattern, source, name, value, steps.unwrap_or_default())
+        let (origin, steps) = part(index, patterns.len());
+        declared_by_pattern(*pattern, source, name, origin, steps)
     })
 }
 
@@ -590,7 +694,7 @@ fn loop_variable_kotlin<'a>(scope: Node<'a>, source: &str, name: &str, cursor_by
     let mut parts = scope.named_children(&mut cursor).filter(|part| !part.is_extra());
     let pattern = parts.find(|part| matches!(part.kind(), "variable_declaration" | "multi_variable_declaration"))?;
     let values = parts.next().filter(|values| values.end_byte() < cursor_byte)?;
-    declared_by_pattern(pattern, source, name, Some(values), steps_to_element())
+    declared_by_pattern(pattern, source, name, Some(Origin::Value(values)), steps_to_element())
 }
 
 fn class_body_property<'a>(class_body: Node<'a>, source: &str, name: &str) -> Option<Declared<'a>> {
