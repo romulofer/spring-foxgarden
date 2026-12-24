@@ -154,7 +154,7 @@ fn a_chain_goes_through_kotlins_types_and_functions() {
                 in_this_file: false,
                 library_names: Vec::new(),
                 steps: Vec::new(),
-                is_the_receivers: false, otherwise: None,
+                is_the_receivers: false, otherwise: None, excluded: Vec::new(),
             })
         });
         let step = MemberStep { arguments, returns, ..call(name) };
@@ -209,7 +209,7 @@ fn a_call_gives_what_the_values_it_is_given_tell() {
                 in_this_file: false,
                 library_names: Vec::new(),
                 steps: Vec::new(),
-                is_the_receivers: false, otherwise: None,
+                is_the_receivers: false, otherwise: None, excluded: Vec::new(),
             }),
         });
         MemberStep { arguments: Some(given.len()), given: given.collect(), ..call(name) }
@@ -314,7 +314,7 @@ fn the_real_standard_library_tells_its_types_members() {
             in_this_file: false,
             library_names: Vec::new(),
             steps: Vec::new(),
-            is_the_receivers: false, otherwise: None,
+            is_the_receivers: false, otherwise: None, excluded: Vec::new(),
         }),
     };
     let given = vec![value("shop.Order"), value("kotlin.Int")];
@@ -551,6 +551,7 @@ fn a_constructor_of_a_kotlin_library_says_what_this_is_in_a_lambda() {
         steps: Vec::new(),
         is_the_receivers: false,
         otherwise: None,
+        excluded: Vec::new(),
     };
     let created = |name: &str, given: &[Option<&str>], kind: StepKind| {
         let given = given.iter().map(|type_| GivenValue { supertypes: Vec::new(), range: 0..0, is_function: type_.is_none(), name: None, type_: type_.map(of_type) });

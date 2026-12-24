@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_classes::{class, jar, kotlin_stdlib};
+use crate::test_classes::{class, jar, kotlin_stdlib, kotlin_file, kotlin_module};
 
 fn open(jars: &[PathBuf]) -> Option<KotlinLibrary> {
     KotlinLibrary::open(jars, &JarIndex::of_jars(jars.to_vec()))
@@ -34,6 +34,21 @@ fn another_jar_is_not_the_standard_library() {
     assert!(open(&[path]).is_none());
     std::fs::rename(kotlin_stdlib(dir.path()), dir.path().join("other.jar")).unwrap();
     assert!(open(&[dir.path().join("other.jar")]).is_none());
+}
+
+#[test]
+fn other_names_for_types_are_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.jar");
+    let entries = [
+        ("kotlin/test/AnnotationsKt.class", kotlin_file("kotlin/test/AnnotationsKt", "typealias Test\ntypealias Ignore", &[])),
+        ("META-INF/test.kotlin_module", kotlin_module(&["kotlin/test/AnnotationsKt"])),
+    ];
+    jar(&path, &entries.each_ref().map(|(name, content)| (*name, &content[..])));
+    let library = open(&[kotlin_stdlib(dir.path()), path]).unwrap();
+    assert!(library.is_alias("kotlin.test.Test") && library.is_alias("kotlin.test.Ignore"));
+    assert!(!library.is_alias("Test") && !library.is_alias("kotlin.test.AnnotationsKt"));
+    assert_eq!(library.fitting("Tes").0, ["kotlin.test.Test"]);
 }
 
 #[test]

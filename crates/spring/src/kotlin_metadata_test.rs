@@ -194,3 +194,12 @@ fn a_module_names_the_classes_with_functions() {
     }
     assert_eq!(module(&[0xff; 40]), None);
 }
+
+#[test]
+fn a_module_names_the_classes_in_other_packages_than_their_files() {
+    // As `kotlin-test-junit` has it.
+    let file = b"\0\0\0\x03\0\0\0\x02\0\0\0\x04\0\0\0\0\0\0\0\0\
+        \x0a\x1f\x0a\x0bkotlin.test*\x0dAnnotationsKt2\x01\0\
+        \x1a\x1dkotlin.test.junit.annotations";
+    assert_eq!(module(file).unwrap(), ["kotlin/test/junit/annotations/AnnotationsKt"]);
+}

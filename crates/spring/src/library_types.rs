@@ -222,8 +222,12 @@ fn told_by_holder(holder: &str, step: &MemberStep) -> Option<String> {
                 "values" => Some(format!("Collection<{value}>")),
                 "keys" | "keySet" => Some(format!("Set<{first}>")),
                 "entries" | "entrySet" => Some(entries),
-                "filter" | "filterKeys" | "filterNot" | "filterValues" | "minus" | "onEach" | "plus" | "toMap"
-                | "toMutableMap" => Some(holder.to_string()),
+                "onEach" => Some(holder.to_string()),
+                // Another one, which cannot be changed.
+                "filter" | "filterKeys" | "filterNot" | "filterValues" | "minus" | "plus" | "toMap" => {
+                    Some(format!("Map<{first}, {value}>"))
+                }
+                "toMutableMap" => Some(format!("MutableMap<{first}, {value}>")),
                 _ => told_by_holder(&entries, step),
             }
         }
@@ -267,13 +271,16 @@ fn member_of_values<'a>(name: &'a str, member: &str, arguments: Option<usize>) -
         | "singleOrNull" | "value" => Held::Value,
         // `val (first, second) = orders`
         _ if member.strip_prefix("component").is_some_and(|at| at.parse::<u8>().is_ok()) => Held::Value,
+        "onEach" => Held::In(name),
+        "minus" | "plus" if name.ends_with("Set") => Held::In("Set"),
+        "plus" if name == "Array" => Held::In(name),
         "distinct" | "distinctBy" | "drop" | "dropLast" | "dropWhile" | "filter" | "filterNot" | "filterNotNull" | "limit" | "minus"
-        | "onEach" | "or" | "plus" | "reversed" | "shuffled" | "skip" | "sorted" | "sortedBy"
-        | "sortedByDescending" | "sortedDescending" | "sortedWith" | "take" | "takeLast" | "takeWhile" => {
-            Held::In(name)
-        }
-        "content" | "subList" | "toList" | "toMutableList" => Held::In("List"),
-        "toMutableSet" | "toSet" => Held::In("Set"),
+        | "or" | "plus" | "reversed" | "shuffled" | "skip" | "sorted" | "sortedBy" | "sortedByDescending"
+        | "sortedDescending" | "sortedWith" | "take" | "takeLast" | "takeWhile" => Held::In(made_from(name)),
+        "content" | "subList" | "toList" => Held::In("List"),
+        "toMutableList" => Held::In("MutableList"),
+        "toMutableSet" => Held::In("MutableSet"),
+        "toSet" => Held::In("Set"),
         "parallelStream" | "stream" => Held::In("Stream"),
         "asSequence" => Held::In("Sequence"),
         "iterator" | "listIterator" => Held::In("Iterator"),
@@ -302,16 +309,21 @@ pub(crate) const UNKNOWN: &str = "?";
 /// given: `it` in `Rule { it.total > 1 }`.
 pub(crate) const CONSTRUCTOR: &str = "<init>";
 
+/// What a function that picks or changes the values of a `name` gives them in.
+fn made_from(name: &str) -> &str {
+    match name {
+        "CompletableFuture" | "Flux" | "Mono" | "Optional" | "Page" | "Sequence" | "Slice" | "Stream" => name,
+        "Flow" | "MutableStateFlow" | "StateFlow" => "Flow",
+        // Kotlin's collections give a `List` whatever they are.
+        _ => "List",
+    }
+}
+
 /// The type a member of `name<value>` makes out of what the function it is
 /// given returns.
 fn made_of_values(name: &str, value: &str, step: &MemberStep) -> Option<String> {
     let returned = returned(step);
-    // Kotlin's collections give a `List` whatever they are.
-    let same = match name {
-        "CompletableFuture" | "Flux" | "Mono" | "Optional" | "Page" | "Sequence" | "Slice" | "Stream" => name,
-        "Flow" | "MutableStateFlow" | "StateFlow" => "Flow",
-        _ => "List",
-    };
+    let same = made_from(name);
     // Of a `List<Order>` that is returned, the orders are kept.
     let held = || name_and_arguments(returned).map_or(UNKNOWN, |(_, arguments)| arguments[0]);
     Some(match (step.name.as_str(), step.arguments?) {

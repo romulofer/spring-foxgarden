@@ -213,6 +213,7 @@ impl Declared<'_> {
             steps: Vec::new(),
             is_the_receivers: false,
             otherwise: None,
+            excluded: Vec::new(),
         });
         step.given.insert(0, GivenValue { supertypes: Vec::new(), range: 0..0, is_function: false, name: None, type_ });
         step.arguments = Some(step.arguments.unwrap_or_default() + 1);
@@ -286,6 +287,7 @@ fn declared_by<'a>(model: &Model, scope: Node<'a>, within: &str, source: &str, i
             type_parameters: type_parameters(node, source).into_iter().map(|(name, _)| name).collect(),
             extends: extends.unwrap_or_default(),
             visibility: if has_private_modifier(node, source) { Visibility::File } else { Visibility::Everywhere },
+            holder: None,
         };
         Some(Declared { node, type_text, free })
     }).collect()

@@ -47,6 +47,43 @@ public @interface Marked {}
 }
 
 #[test]
+fn a_java_files_static_methods_are_told_after_its_types() {
+    let source = "package shop;
+public class Mappers {
+    static { load(1); }
+    private static final Map<String, Order> ALL = of(1);
+    public static OrderDto toDto(Order order) {
+        return Other.of(order);
+    }
+    public static OrderDto toDto(Order order, int depth) { return null; }
+    static void helper() {}
+    private static void hidden() {}
+    public void own() {}
+    @Bean
+    public static <T> List<T> all() {}
+    public static <T> List<T> all(
+        Class<T> of) {}
+    public static void main(String[] args) {}
+    public interface Named { static Named of(String name) { return null; } }
+    private static class Secret { public static void a() {} }
+}
+";
+    let told: Vec<String> = declared_types(JAVA, Path::new("Mappers.java"), source)
+        .into_iter()
+        .filter(|free| free.member.kind == MemberKind::Method)
+        .map(|free| {
+            let names: Vec<&str> = free.member.params.iter().map(|(_, name)| name.as_str()).collect();
+            format!("{} {}({}) of {} {:?}", free.member.type_text, free.qualified_name, names.join(", "), free.holder.unwrap(), free.visibility)
+        })
+        .collect();
+    assert_eq!(told, [
+        "OrderDto shop.Mappers.toDto(order) of shop.Mappers Everywhere",
+        "void shop.Mappers.helper() of shop.Mappers Package",
+        "List<T> shop.Mappers.all(of) of shop.Mappers Everywhere",
+    ]);
+}
+
+#[test]
 fn a_kotlin_files_types_are_told_with_where_they_can_be_used() {
     let source = "@file:JvmName(\"Shop\")
 package shop

@@ -4,9 +4,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use fg_extension::{FreeMember, LambdaParameter, MemberKind, MemberStep, MemberView, StepKind, TakenLambda, TypeLibrary, TypeMember, Visibility, match_name, split_name};
+use fg_extension::{FreeMember, LambdaParameter, NameMatch, MemberKind, MemberStep, MemberView, StepKind, TakenLambda, TypeLibrary, TypeMember, Visibility, match_name, split_name};
 
 use crate::KOTLIN;
 use crate::call_types::{self, Callee, Types, boxed};
@@ -17,6 +17,7 @@ use crate::class_names::ClassNames;
 use crate::declared_types::type_named;
 use crate::jar_index::JarIndex;
 use crate::java_settings::{JavaSettings, jdk_major};
+use crate::java_sources::with_names;
 use crate::jimage::JImage;
 use crate::kotlin_library::{self, Declaration, KotlinLibrary};
 use crate::kotlin_metadata::Class;
@@ -32,6 +33,17 @@ use crate::type_signature::{
 /// How many functions that have to be imported `names` tells, which leaves
 /// room for the types.
 const MAX_IMPORTED_NAMES: usize = 10;
+
+/// How many static methods `names` tells, after everything else.
+const MAX_STATICS: usize = 15;
+
+/// The classes of the JDK that are there for their static methods, which a Java
+/// file writes after the class's name.
+const UTILITIES: &[&str] = &[
+    "java.lang.Math", "java.lang.Thread", "java.nio.file.Files", "java.time.temporal.ChronoUnit", "java.util.Arrays",
+    "java.util.Collections", "java.util.Comparator", "java.util.Objects", "java.util.concurrent.CompletableFuture",
+    "java.util.concurrent.Executors", "java.util.stream.Collectors", "java.util.stream.IntStream", "java.util.stream.StreamSupport",
+];
 
 /// How many types a type's members are gathered from.
 pub(crate) const MAX_SUPERTYPES: usize = 64;
@@ -52,7 +64,15 @@ pub(crate) struct JvmLibrary {
     kotlin: Option<KotlinLibrary>,
     /// The classes asked for so far, by their files' names.
     known: Mutex<HashMap<String, Option<Arc<ClassFile>>>>,
+    /// The JDK's sources, `None` where no JDK has them.
+    sources: Option<JarIndex>,
+    /// Those of the JDK's classes that were listed so far, with the names of the
+    /// parameters.
+    named: Mutex<HashMap<String, Arc<ClassFile>>>,
     names: ClassNames,
+    /// The static methods of `UTILITIES`, and those of the test libraries that
+    /// are written alone.
+    statics: OnceLock<Vec<FreeMember>>,
     /// Whether each class asked about can be used from any package.
     public: Mutex<HashMap<String, bool>>,
 }
@@ -91,8 +111,28 @@ impl JvmLibrary {
             Jdk::Jar(jar) => jar.take_names(),
             Jdk::Missing => Vec::new(),
         };
-        let names = ClassNames::new(of_jdk, jars.take_names());
-        Some(Self { jdk, jars, kotlin, known: Mutex::default(), names, public: Mutex::default() })
+        let names = ClassNames::new(of_jdk, jars.take_names(), jars.take_packages());
+        // Another release calls its parameters the same.
+        let src_zips = homes.iter().flat_map(|home| [home.join("lib").join("src.zip"), home.join("src.zip")]);
+        let sources = src_zips.filter(|zip| zip.is_file()).map(JarIndex::of_jdk_sources).find(|sources| !sources.is_empty());
+        let (known, named, public) = (Mutex::default(), Mutex::default(), Mutex::default());
+        let library = Self { jdk, jars, kotlin, known, sources, named, names, statics: OnceLock::new(), public };
+        // Now, on a thread of its own, rather than at the first letter typed.
+        library.static_methods();
+        Some(library)
+    }
+
+    /// `type_` with the names of its methods' parameters, where only the JDK's
+    /// sources tell them.
+    pub(crate) fn with_names(&self, type_: &Type) -> Type {
+        let name = &type_.class.name;
+        let sources = self.sources.as_ref().filter(|_| name.starts_with("java/") || name.starts_with("javax/"));
+        let Some((sources, mut named)) = sources.zip(self.named.lock().ok()) else { return type_.clone() };
+        let class = named.entry(name.clone()).or_insert_with(|| {
+            let source = sources.class(name.split('$').next().unwrap_or(name));
+            source.map_or_else(|| type_.class.clone(), |source| Arc::new(with_names(&type_.class, &String::from_utf8_lossy(&source))))
+        });
+        Type { class: class.clone(), arguments: type_.arguments.clone() }
     }
 
     /// The class of `class_name`, `java/util/Map$Entry`.
@@ -125,6 +165,33 @@ impl JvmLibrary {
         kotlin.class_of_file(&class.name, || self.class_bytes(&class.name))
     }
 
+    fn static_methods(&self) -> &[FreeMember] {
+        self.statics.get_or_init(|| {
+            let alone = crate::FAVORITE_STATIC_MEMBERS.iter().filter_map(|favorite| favorite.strip_suffix(".*"));
+            let classes = UTILITIES.iter().map(|class| (*class, true)).chain(alone.map(|class| (class, false)));
+            let mut all: Vec<FreeMember> = Vec::new();
+            for (class, has_holder) in classes {
+                let Some(found) = self.find(class) else { continue };
+                let mut of_class: Vec<FreeMember> = Vec::new();
+                let methods = found.methods_that(|method| method.access & (PUBLIC | STATIC) == PUBLIC | STATIC);
+                for method in methods {
+                    let member = TypeMember { is_common: true, ..listed(with_repeated(method), false) };
+                    match of_class.iter_mut().find(|known| known.member.name == member.name) {
+                        // Of several, one that is called with something.
+                        Some(known) if known.member.params.is_empty() => known.member = member,
+                        Some(_) => {}
+                        None => {
+                            let named = type_named(format!("{class}.{}", member.name), Visibility::Everywhere);
+                            of_class.push(FreeMember { member, holder: has_holder.then(|| class.to_string()), ..named });
+                        }
+                    }
+                }
+                all.extend(of_class);
+            }
+            all
+        })
+    }
+
     fn is_public(&self, class_name: &str) -> bool {
         let Ok(mut known) = self.public.lock() else { return false };
         if let Some(is_public) = known.get(class_name) {
@@ -148,7 +215,7 @@ impl JvmLibrary {
         let shown = |functions: &[&Declaration]| {
             let function = functions.iter().find(|function| !function.callable.arguments.is_empty()).or(functions.first())?;
             let member = view.member_of(&function.callable, &Vec::new(), false);
-            Some(FreeMember { member, extends: Vec::new(), receiver: String::new(), type_parameters: Vec::new(), qualified_name: function.qualified_name(), visibility: Visibility::Everywhere })
+            Some(FreeMember { member, extends: Vec::new(), receiver: String::new(), type_parameters: Vec::new(), qualified_name: function.qualified_name(), visibility: Visibility::Everywhere, holder: None })
         };
         let functions = functions.into_iter().flat_map(|functions| {
             let mut functions: Vec<&Declaration> = functions.iter().filter(|function| !function.is_deprecated).collect();
@@ -409,6 +476,14 @@ fn is_seen(access: u16, is_method: bool, owner: &Type, is_own: bool, view: Membe
 }
 
 impl TypeLibrary for JvmLibrary {
+    fn has_type_name(&self, name: &str) -> bool {
+        self.has_type(name) || self.kotlin.as_ref().is_some_and(|kotlin| kotlin.is_alias(name))
+    }
+
+    fn has_package(&self, name: &str) -> bool {
+        self.names.has_package(name)
+    }
+
     fn has_type(&self, type_name: &str) -> bool {
         if imported_from(type_name).is_some() {
             return true;
@@ -516,7 +591,9 @@ impl TypeLibrary for JvmLibrary {
         let classes = self.names.fitting(typed).into_iter().filter_map(|(package, name, is_unlikely)| {
             let class_name = format!("{package}{name}");
             let qualified_name = dotted(&class_name);
-            let is_another = is_kotlin && is_kotlins_own(&qualified_name);
+            // `kotlin.Exception` is `java.lang.Exception`, and a file has both.
+            let is_twice = |kotlin: &KotlinLibrary| package == "java/lang/" && kotlin.is_alias_everywhere(name);
+            let is_another = is_kotlin && (is_kotlins_own(&qualified_name) || self.kotlin.as_ref().is_some_and(is_twice));
             if is_another || !self.is_public(&class_name) {
                 return None;
             }
@@ -525,6 +602,14 @@ impl TypeLibrary for JvmLibrary {
             Some(free)
         });
         names.extend(classes.take(limit - names.len()));
+        // Kotlin has functions of its own for what `UTILITIES` do.
+        let of_language = self.static_methods().iter().filter(|free| !(is_kotlin && free.holder.is_some()));
+        let mut statics: Vec<(NameMatch, &FreeMember)> = of_language
+            .filter(|free| free.member.name.chars().next() == typed.chars().next())
+            .filter_map(|free| Some((match_name(&free.member.name, typed)?, free)))
+            .collect();
+        statics.sort_by_key(|(fit, free)| (*fit, free.member.name.len(), &free.member.name));
+        names.extend(statics.into_iter().map(|(_, free)| free.clone()).take(MAX_STATICS.min(limit - names.len())));
         names
     }
 
@@ -635,12 +720,13 @@ impl JvmLibrary {
     /// value of it.
     pub(crate) fn overloads_of(&self, found: &Type, view: MemberView, name: &str, is_kotlin: bool) -> Vec<TypeMember> {
         if view == MemberView::Constructors {
-            return found.constructors(is_kotlin);
+            return self.with_names(found).constructors(is_kotlin);
         }
         let mut all: Vec<TypeMember> = Vec::new();
         for (at, owner) in self.with_supertypes(found.clone()).iter().enumerate() {
             let types = |member: &TypeMember| member.params.iter().map(|(type_, _)| type_.clone()).collect::<Vec<_>>();
             let is_handed_down = |member: &TypeMember| !all.iter().any(|known| types(known) == types(member));
+            let owner = self.with_names(owner);
             let own: Vec<TypeMember> = owner.overloads_as(at == 0, view, name, is_kotlin).filter(is_handed_down).collect();
             all.extend(own);
         }
@@ -713,6 +799,7 @@ impl Listed {
         is_kotlin: bool,
         is_wanted: impl Fn(&Method) -> bool,
     ) {
+        let owner = &library.with_names(owner);
         for method in owner.methods().filter(is_wanted) {
             let signature = (method.member.name.clone(), method.type_.arguments.clone());
             let is_common = self.common.contains(&signature);

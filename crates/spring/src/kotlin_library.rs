@@ -4,7 +4,7 @@
 //! (`orders.filter { }`), and from every jar the functions a file has to import
 //! (`http.invoke { }`) and Kotlin's own view of a class.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use crate::class_file::{KotlinFile, parse_kotlin};
 use crate::jar_index::JarIndex;
 use crate::jvm_library::JvmLibrary;
 use crate::kotlin_view::KotlinView;
-use crate::kotlin_metadata::{Callable, Class, builtins, class, module, package};
+use crate::kotlin_metadata::{Callable, Class, builtins, class, module, package, type_aliases};
 use crate::type_names::starts_with_a_capital;
 
 /// Whose declarations a file has without an import.
@@ -32,6 +32,8 @@ pub(crate) struct KotlinLibrary {
     everywhere: Declarations,
     /// What it has to import.
     imported: Declarations,
+    /// The names it gives to other types, in full.
+    aliases: HashSet<String>,
     /// The classes Kotlin made that were asked for so far, by the names of
     /// their files.
     known: Mutex<HashMap<String, Option<Arc<Class>>>>,
@@ -68,6 +70,7 @@ impl KotlinLibrary {
             classes: HashMap::new(),
             everywhere: Declarations::default(),
             imported: Declarations::default(),
+            aliases: HashSet::new(),
             known: Mutex::default(),
         };
         for jar in jars.iter().filter(|jar| is_standard_library(jar)) {
@@ -84,6 +87,7 @@ impl KotlinLibrary {
         for file in classes.iter().filter_map(|name| parse_kotlin(&index.class(name)?)) {
             if is_to_be_imported(&file.package) {
                 library.imported.add(&file);
+                library.aliases.extend(aliases_of(&file));
             }
         }
         library.everywhere.shrink_to_fit();
@@ -93,6 +97,16 @@ impl KotlinLibrary {
 
     pub fn class(&self, name: &str) -> Option<&Class> {
         self.classes.get(name)
+    }
+
+    /// Whether `name`, in full, is another name for a type.
+    pub fn is_alias(&self, name: &str) -> bool {
+        self.aliases.contains(name)
+    }
+
+    /// Whether every file has another type by the name `name` without a package.
+    pub fn is_alias_everywhere(&self, name: &str) -> bool {
+        PACKAGES.iter().any(|package| self.is_alias(&format!("{package}.{name}")))
     }
 
     /// The functions and properties that extend `receiver`, named in full
@@ -131,19 +145,21 @@ impl KotlinLibrary {
         class.clone()
     }
 
-    /// The types that no class file declares, not those inside another, and the
+    /// The types that no class file declares, not those inside another, the other
+    /// names of types, and the
     /// functions that extend none, whose names fit `typed` (`match_name`), its
     /// first letter as it is. The functions of the same name are together.
     pub fn fitting(&self, typed: &str) -> (Vec<&str>, Vec<&[Declaration]>) {
         let fits = |name: &str| name.chars().next() == typed.chars().next() && match_name(name, typed).is_some();
         let is_outer = |name: &str| PACKAGES.contains(&split_name(name).0);
         let classes = self.classes.keys().map(String::as_str).filter(|name| fits(split_name(name).1) && is_outer(name));
+        let aliases = self.aliases.iter().map(String::as_str).filter(|name| fits(split_name(name).1));
         // `String(chars)` and `List(3) { }` read like the types they make.
         let functions = self.everywhere.functions.iter().filter(|(name, _)| fits(name) && !starts_with_a_capital(name));
         // In others some have no type of their name, as Compose's `Text`.
         let imported = self.imported.functions.iter().filter(|(name, _)| fits(name));
         let functions = functions.chain(imported).map(|(_, functions)| functions.as_slice());
-        (classes.collect(), functions.collect())
+        (classes.chain(aliases).collect(), functions.collect())
     }
 
     /// The types of `jvm` as a Kotlin file sees them.
@@ -167,7 +183,10 @@ impl KotlinLibrary {
             }
             if name.ends_with(".class") {
                 let file = parse_kotlin(&content).filter(|file| PACKAGES.contains(&file.package.as_str()));
-                file.map(|file| self.everywhere.add(&file));
+                if let Some(file) = file {
+                    self.everywhere.add(&file);
+                    self.aliases.extend(aliases_of(&file));
+                }
             } else {
                 let (classes, callables) = builtins(&content).unwrap_or_default();
                 self.classes.extend(classes.into_iter().map(|class| (class.name.clone(), class)));
@@ -221,6 +240,12 @@ impl KotlinFile {
         let (method, descriptor) = &callable.method;
         self.deprecated.iter().find(|(name, known, _)| name == method && known == descriptor).map(|(.., can_be_called)| *can_be_called)
     }
+}
+
+/// The names in full of the type aliases that `file` declares.
+fn aliases_of(file: &KotlinFile) -> Vec<String> {
+    let names = if file.is_class { Vec::new() } else { type_aliases(&file.data, &file.strings) };
+    names.into_iter().map(|name| format!("{}.{name}", file.package)).collect()
 }
 
 /// Whether what `package` declares is for a file to import: not what every

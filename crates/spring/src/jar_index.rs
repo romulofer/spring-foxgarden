@@ -2,6 +2,7 @@
 //! milliseconds, too many for the few a typed `.` may need, so their tables of
 //! contents are read once and one number is kept of each name.
 
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
@@ -19,6 +20,8 @@ pub(crate) struct JarIndex {
     classes: Vec<Entry>,
     /// Those a file may import, until they are taken.
     names: Vec<String>,
+    /// The packages of all, until they are taken.
+    packages: HashSet<Box<str>>,
     /// The files that say which classes hold what Kotlin declares outside of
     /// any.
     kotlin_modules: Vec<Entry>,
@@ -66,6 +69,22 @@ impl JarIndex {
         })
     }
 
+    /// The sources a JDK has of its own classes, in its `lib/src.zip`, each by
+    /// the class it is named after. Those of older ones have no modules.
+    pub fn of_jdk_sources(src_zip: PathBuf) -> Self {
+        let mut index = Self::new([src_zip], |entry| {
+            let path = entry.strip_suffix(".java")?;
+            let path = path.split_once('/').filter(|(module, _)| module.contains('.')).map_or(path, |(_, path)| path);
+            (path.starts_with("java/") || path.starts_with("javax/")).then(|| path.to_string())
+        });
+        index.names = Vec::new();
+        index
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.classes.is_empty()
+    }
+
     fn new(jars: impl IntoIterator<Item = PathBuf>, class_name: impl Fn(&str) -> Option<String>) -> Self {
         let mut index = Self::default();
         for jar in jars {
@@ -85,6 +104,11 @@ impl JarIndex {
     /// The names of the classes a file may import, which it keeps no longer.
     pub fn take_names(&mut self) -> Vec<String> {
         std::mem::take(&mut self.names)
+    }
+
+    /// What has any class, `java/util`, not kept either.
+    pub fn take_packages(&mut self) -> HashSet<Box<str>> {
+        std::mem::take(&mut self.packages)
     }
 
     /// The content of each `META-INF/*.kotlin_module`.
@@ -138,6 +162,9 @@ fn entries(jar: &Path, number: u32, class_name: impl Fn(&str) -> Option<String>,
         };
         if let Some(name) = class_name(name) {
             entries.push(entry(&name)?);
+            if let Some((package, _)) = name.rsplit_once('/').filter(|(package, _)| !index.packages.contains(*package)) {
+                index.packages.insert(package.into());
+            }
             if is_offered(&name) {
                 index.names.push(name);
             }

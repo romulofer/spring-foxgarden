@@ -231,11 +231,16 @@ pub(crate) fn jimage(classes: &[(&str, Vec<u8>)]) -> Vec<u8> {
 }
 
 /// The class Kotlin makes of a file or a part of one, called `name`, that
-/// declares `declarations` as `Metadata::members` reads them. `deprecated` are
+/// declares `declarations` as `Metadata::members` reads them, and `typealias Name`. `deprecated` are
 /// the methods marked so, by name and descriptor, and whether they are hidden.
 pub(crate) fn kotlin_file(name: &str, declarations: &str, deprecated: &[(&str, &str, bool)]) -> Vec<u8> {
     let mut metadata = Metadata::default();
-    let package = metadata.members(&lines(declarations), [3, 4], &[]);
+    let (aliases, members): (Vec<&str>, Vec<&str>) = lines(declarations).into_iter().partition(|line| line.starts_with("typealias "));
+    let mut package = metadata.members(&members, [3, 4], &[]);
+    for alias in aliases {
+        let name = metadata.text(alias.trim_start_matches("typealias "));
+        package.extend(field(5, &number(2, name)));
+    }
     with_metadata(name, 2, metadata.strings, package, deprecated)
 }
 

@@ -142,11 +142,22 @@ fn names_a_method(qualified_name: &str) -> bool {
     starts_with(char::is_lowercase) && starts_with(char::is_uppercase)
 }
 
+/// Those of Kotlin itself, then Java's.
+const KOTLINS_PACKAGES: [&str; kotlin_library::PACKAGES.len() + 1] = {
+    let mut all = ["java.lang"; kotlin_library::PACKAGES.len() + 1];
+    let mut at = 0;
+    while at < kotlin_library::PACKAGES.len() {
+        all[at] = kotlin_library::PACKAGES[at];
+        at += 1;
+    }
+    all
+};
+
 /// The packages every file in `language_id` can use without an import.
 pub(crate) fn known_packages(language_id: &str) -> &'static [&'static str] {
     match language_id {
         JAVA => &["java.lang"],
-        KOTLIN => kotlin_library::PACKAGES,
+        KOTLIN => &KOTLINS_PACKAGES,
         _ => &[],
     }
 }

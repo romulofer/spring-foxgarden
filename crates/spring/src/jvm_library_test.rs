@@ -133,7 +133,7 @@ fn a_members_type_has_the_types_arguments_in_it() {
                 in_this_file: false,
                 library_names: Vec::new(),
                 steps: Vec::new(),
-                is_the_receivers: false, otherwise: None,
+                is_the_receivers: false, otherwise: None, excluded: Vec::new(),
             })
         });
         let step = MemberStep { arguments, returns, ..call(name) };
@@ -180,7 +180,7 @@ fn given(name: &str, given: &[&str]) -> MemberStep {
             in_this_file: false,
             library_names: Vec::new(),
             steps: Vec::new(),
-            is_the_receivers: false, otherwise: None,
+            is_the_receivers: false, otherwise: None, excluded: Vec::new(),
         }),
     });
     MemberStep { arguments: Some(given.len()), given: given.collect(), ..call(name) }
@@ -392,6 +392,80 @@ fn a_real_jdk_tells_its_types_members() {
         let told = library.member_type(JAVA, type_name, &created).map(|(written, _)| written).unwrap_or_default();
         assert_eq!(told, expected, "{type_name} {values:?}");
     }
+}
+
+#[test]
+fn the_jdks_sources_name_what_its_methods_take() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::test_classes::jdk(dir.path(), 21, &["java/lang/Object", "java/util/Box\nput (Ljava/lang/String;I)V"]);
+    let of_box = |library: &JvmLibrary| {
+        let put = library.overloads(JAVA, "java.util.Box", MemberView::Outside, "put");
+        put.into_iter().flat_map(|put| put.params).map(|(_, name)| name).collect::<Vec<_>>()
+    };
+    let open = || JvmLibrary::open(Path::new(""), &[], || vec![dir.path().to_path_buf()]).unwrap();
+    assert_eq!(of_box(&open()).len(), 2);
+    let without = of_box(&open());
+
+    let source = b"package java.util;\npublic class Box { public void put(String label, int at) {} }";
+    crate::test_classes::jar(&dir.path().join("lib/src.zip"), &[("java.base/java/util/Other.java", b"class Other {}")]);
+    assert_eq!(of_box(&open()), without);
+    crate::test_classes::jar(&dir.path().join("lib/src.zip"), &[("java.base/java/util/Box.java", source)]);
+    assert_eq!(of_box(&open()), ["label", "at"]);
+}
+
+/// Set `FOXGARDEN_JDK` to a JDK that has its `lib/src.zip`.
+#[test]
+#[ignore = "needs a real JDK"]
+fn a_real_jdks_sources_name_what_its_methods_take() {
+    let home = PathBuf::from(std::env::var_os("FOXGARDEN_JDK").expect("FOXGARDEN_JDK"));
+    let library = JvmLibrary::open(Path::new(""), &[], || vec![home.clone()]).unwrap();
+    let of_list = library.overloads(JAVA, "java.util.List<Order>", MemberView::Outside, "add");
+    let names: Vec<Vec<&str>> = of_list.iter().map(|add| add.params.iter().map(|(_, name)| name.as_str()).collect()).collect();
+    assert_eq!(names, [vec!["e"], vec!["index", "element"]]);
+
+    let Jdk::Image(image) = &library.jdk else { panic!("not an image") };
+    let (mut all, mut without, mut slowest) = (0, Vec::new(), (std::time::Duration::ZERO, String::new()));
+    for name in image.names().into_iter().filter(|name| ["java/util/", "java/lang/", "java/io/", "java/time/"].iter().any(|of| name.starts_with(of))) {
+        let Some(found) = library.find(&dotted(&name)) else { continue };
+        let started = std::time::Instant::now();
+        let named = library.with_names(&found);
+        slowest = slowest.max((started.elapsed(), name.clone()));
+        let takes_some = |method: &&Member| is_written(method) && method.access & (PUBLIC | PROTECTED) != 0 && !method.signature.contains("()");
+        for method in named.class.methods.iter().filter(takes_some) {
+            all += 1;
+            if method.parameters.is_empty() {
+                without.push(format!("{name} {} {}", method.name, method.signature));
+            }
+        }
+    }
+    println!("{all} methods, {} without names, slowest {slowest:?}\n{:#?}", without.len(), &without[..without.len().min(40)]);
+    assert!(without.len() * 50 < all);
+}
+
+#[test]
+fn a_package_is_known_by_any_class_in_it() {
+    let library = Project::new().with_jar(&[("org/lib/FlowsKt", "org/lib/FlowsKt\nstatic flow ()V")]).library();
+    assert!(library.has_package("org.lib") && library.has_package("java.util"));
+    assert!(!library.has_package("org") && !library.has_package("org.lib.FlowsKt") && !library.has_package("org.other"));
+}
+
+#[test]
+fn static_methods_are_named_with_what_they_are_called_on() {
+    let project = Project::new().with_jar(&[
+        ("org/junit/Assert", "org/junit/Assert\nstatic assertSame (II)V\nstatic private assertHidden (I)V\nassertOwn (I)V"),
+        ("org/other/Checks", "org/other/Checks\nstatic assertOther (I)V"),
+    ]);
+    crate::test_classes::jdk(&project.dir.path().join("jdk"), 21, &["java/lang/Object", "java/util/Objects\nstatic requireNonNull (Ljava/lang/Object;)Ljava/lang/Object;"]);
+    let library = project.library();
+    let named = |language_id: &str, typed: &str| -> Vec<String> {
+        let names = library.names(language_id, typed, 30).into_iter();
+        names.map(|free| format!("{} {}", free.qualified_name, free.holder.unwrap_or_default())).collect()
+    };
+    for language_id in [JAVA, KOTLIN] {
+        assert_eq!(named(language_id, "assert"), ["org.junit.Assert.assertSame "], "{language_id}");
+    }
+    assert_eq!(named(JAVA, "requ"), ["java.util.Objects.requireNonNull java.util.Objects"]);
+    assert_eq!(named(KOTLIN, "requ"), [""; 0]);
 }
 
 #[test]

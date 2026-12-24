@@ -155,13 +155,13 @@ impl<'a> KotlinView<'a> {
         let is_it = |callable: &Callable| callable.is_function && callable.name == name;
         for owner in owners.iter() {
             match (&owner.declared, owner.kotlin(view)) {
-                (Declared::ClassFile(type_, _), None) => type_.overloads(view, name, true).for_each(&mut add),
+                (Declared::ClassFile(type_, _), None) => self.jvm.with_names(type_).overloads(view, name, true).for_each(&mut add),
                 (_, Some((class, arguments))) => {
                     class.members.iter().filter(|member| is_it(member)).for_each(|member| add(self.member_of(member, arguments, false)));
                     if SEEN_OF_JAVAS.iter().any(|(of, seen)| *of == owner.name && seen.contains(&name))
                         && let Some(java) = self.of_java(owner)
                     {
-                        java.overloads(MemberView::Outside, name, true).for_each(&mut add);
+                        self.jvm.with_names(&java).overloads(MemberView::Outside, name, true).for_each(&mut add);
                     }
                 }
                 (Declared::Kotlin(..), None) => {}
@@ -226,6 +226,7 @@ impl<'a> KotlinView<'a> {
             type_parameters: Vec::new(),
             qualified_name: extension.qualified_name(),
             visibility: Visibility::Everywhere,
+            holder: None,
         };
         found.map(free).collect()
     }
@@ -246,6 +247,7 @@ impl<'a> KotlinView<'a> {
                     type_parameters: Vec::new(),
                     qualified_name: format!("{}.{}", owner.written, callable.name),
                     visibility: Visibility::Everywhere,
+                    holder: None,
                 });
             }
         }

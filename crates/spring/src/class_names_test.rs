@@ -2,7 +2,7 @@ use super::*;
 
 fn names(of_jdk: &[&str], of_jars: &[&str]) -> ClassNames {
     let owned = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
-    ClassNames::new(owned(of_jdk), owned(of_jars))
+    ClassNames::new(owned(of_jdk), owned(of_jars), Default::default())
 }
 
 #[test]

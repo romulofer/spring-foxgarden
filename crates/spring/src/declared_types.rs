@@ -1,11 +1,13 @@
-//! The types a Java or Kotlin file declares outside of any other, read off its
-//! lines: every file of a project is asked, and parsing them all takes seconds.
+//! The types a Java or Kotlin file declares outside of any other, and the static
+//! methods of Java's, read off its lines: every file of a project is asked, and
+//! parsing them all takes seconds.
 
 use std::path::Path;
 
 use fg_extension::{FreeMember, MemberKind, TakenLambda, TypeMember, Visibility};
 
 use crate::free_members::may_have_functions;
+use crate::java_sources::method_at;
 use crate::{JAVA, KOTLIN, facade};
 
 /// The words that come right before a type's name.
@@ -25,6 +27,7 @@ pub fn declared_types(language_id: &str, path: &Path, source: &str) -> Vec<FreeM
     let is_script = path.extension().is_some_and(|extension| extension == "kts");
     let mut package = "";
     let mut types: Vec<FreeMember> = Vec::new();
+    let mut statics: Vec<FreeMember> = Vec::new();
     let mut around: Vec<Outer> = Vec::new();
     for line in lines_of_code(source) {
         let indent = line.len() - line.trim_start().len();
@@ -39,7 +42,14 @@ pub fn declared_types(language_id: &str, path: &Path, source: &str) -> Vec<FreeM
             let Some(outer) = around.last_mut() else { continue };
             outer.members_at = outer.members_at.min(indent);
             // Before it is looked at word by word.
-            if outer.members_at < indent || !keywords.iter().any(|keyword| line.contains(keyword)) {
+            if outer.members_at < indent {
+                continue;
+            }
+            if language_id == JAVA && line.contains("static ") {
+                let from = line.as_ptr() as usize - source.as_ptr() as usize;
+                add_static_method(&source[from..], outer, &mut statics);
+            }
+            if !keywords.iter().any(|keyword| line.contains(keyword)) {
                 continue;
             }
         }
@@ -79,7 +89,44 @@ pub fn declared_types(language_id: &str, path: &Path, source: &str) -> Vec<FreeM
         let qualified_name = if package.is_empty() { name } else { format!("{package}.{name}") };
         types.push(type_named(qualified_name, Visibility::OtherLanguages));
     }
+    types.extend(statics);
     types
+}
+
+/// Adds the static method that `source` starts with, one of `outer`, to
+/// `statics` if other files can call it.
+fn add_static_method(source: &str, outer: &Outer, statics: &mut Vec<FreeMember>) {
+    let header = source.split(['(', '{', ';', '=']).next().unwrap_or_default();
+    let has = |modifier: &str| header.split_whitespace().any(|word| word == modifier);
+    let is_seen = has("static") && !has("private") && !has("protected") && outer.visibility != Visibility::File;
+    if !is_seen {
+        return;
+    }
+    let Some((declared, gives)) = method_at(source) else { return };
+    if declared.name == "main" {
+        return;
+    }
+    let is_public = outer.visibility == Visibility::Everywhere && (outer.is_interface || has("public"));
+    let qualified_name = format!("{}.{}", outer.qualified_name, declared.name);
+    let method = FreeMember {
+        member: TypeMember {
+            name: declared.name.to_string(),
+            kind: MemberKind::Method,
+            type_text: gives,
+            params: declared.parameters.into_iter().map(|(type_, name)| (type_, name.to_string())).collect(),
+            read_only: false,
+            is_common: true,
+            lambda: None,
+        },
+        holder: Some(outer.qualified_name.clone()),
+        ..type_named(qualified_name, if is_public { Visibility::Everywhere } else { Visibility::Package })
+    };
+    // Of several, one that is called with something.
+    match statics.iter_mut().find(|known| known.qualified_name == method.qualified_name) {
+        Some(known) if known.member.params.is_empty() => *known = method,
+        Some(_) => {}
+        None => statics.push(method),
+    }
 }
 
 /// A type whose body is being gone through.
@@ -109,7 +156,7 @@ pub(crate) fn type_named(qualified_name: String, visibility: Visibility) -> Free
         is_common: false,
         lambda: None,
     };
-    FreeMember { member, extends: Vec::new(), receiver: String::new(), type_parameters: Vec::new(), qualified_name, visibility }
+    FreeMember { member, extends: Vec::new(), receiver: String::new(), type_parameters: Vec::new(), qualified_name, visibility, holder: None }
 }
 
 /// What comes before the name of the type `line` declares, and that name.

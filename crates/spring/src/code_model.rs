@@ -46,7 +46,7 @@ use crate::library_types::{
     CONSTRUCTOR,
     UNKNOWN,
     call, holds_others, names_in_library, is_holder, is_its_receiver, is_made_of_what_is_returned, is_what_is_returned, member_of_holder,
-    name_and_arguments, steps_to_element, without_wildcard,
+    name_and_arguments, steps_to_element, without_wildcard, steps_to_lambda_parameter,
 };
 use crate::lombok_members::{delegates, extended_builder, field_name_constants, generated_type, returns_its_builder};
 use crate::receiver_chain::{Link, before_type_arguments, chain_before, is_after_new};
@@ -132,7 +132,10 @@ pub fn supertypes(language_id: &str, tree: &Tree, source: &str, type_name: &str)
             supertypes.insert(0, model.receiver(written, MemberView::Inherited));
         }
         let delegates = declaration.map(|declaration| delegates(tree, source, declaration)).unwrap_or_default();
-        supertypes.extend(delegates.iter().map(|written| named(written, MemberView::Outside)));
+        supertypes.extend(delegates.iter().map(|delegate| ReceiverType {
+            excluded: delegate.excluded.iter().map(|written| named(written, MemberView::Outside)).collect(),
+            ..named(&delegate.written, MemberView::Outside)
+        }));
     }
     supertypes
 }
@@ -385,7 +388,7 @@ pub fn member_type(language_id: &str, tree: &Tree, source: &str, type_name: &str
             supertypes
                 .into_iter()
                 .map(|written| source[written.byte_range()].to_string())
-                .chain(delegates)
+                .chain(delegates.into_iter().map(|delegate| delegate.written))
                 .find_map(|written| member_of_holder(&model.type_named(type_name, &with_arguments(&written, &arguments)), step))?
         }
     };
@@ -568,6 +571,12 @@ impl<'a> Model<'a> {
             return then(self.receiver(type_name, view), &links[at + 1..]);
         }
         let first = &links[0];
+        if let Some(built) = self.function_given(first).filter(|_| self.type_arguments_after(first).is_empty())
+            && self.language_id == KOTLIN
+            && let Some(built) = self.built(first.name, built, false, values_left)
+        {
+            return then(built, &links[1..]);
+        }
         if self.language_id == KOTLIN && self.source[..first.start].ends_with("this@") {
             return then(self.this_named(first.name, byte, values_left), &links[1..]);
         }
@@ -610,6 +619,9 @@ impl<'a> Model<'a> {
                     let created = self.of_creation(name, &steps);
                     let of_function = self.of_function(name, steps, values_left);
                     return then(ReceiverType::first_of(created.into_iter().chain(of_function).collect())?, &links[1..]);
+                }
+                Some(Declared::Collected(collector, taken)) => {
+                    return then(self.taken_by_collector(collector, taken, values_left)?, &links[1..]);
                 }
                 Some(Declared::Unknown) => return None,
                 None => {}
@@ -812,9 +824,106 @@ impl<'a> Model<'a> {
         nearer
     }
 
+    /// What `buildList`, `buildSet` or `buildMap`, called without type
+    /// arguments, gives, told by what `lambda` puts in: what `listOf` gives for
+    /// the same values. With `is_open`, what `this` is in the lambda.
+    fn built(&self, function: &str, lambda: Node<'a>, is_open: bool, values_left: usize) -> Option<ReceiverType> {
+        let values_left = values_left.checked_sub(1)?;
+        let (made, copied) = match (function, is_open) {
+            ("buildList", false) => ("listOf", "toList"),
+            ("buildList", true) => ("mutableListOf", "toMutableList"),
+            ("buildSet", false) => ("setOf", "toSet"),
+            ("buildSet", true) => ("mutableSetOf", "toMutableSet"),
+            ("buildMap", false) => ("", "toMap"),
+            ("buildMap", true) => ("", "toMutableMap"),
+            _ => return None,
+        };
+        let (added, copies) = self.put_in(lambda);
+        // One is enough for a map, whose keys are of one type as a rule.
+        let (owner, name, added) = match added.first() {
+            Some(first) if first.len() == 1 && !made.is_empty() => {
+                let link = Link { name: made, start: lambda.start_byte(), arguments: Some(1), given: Vec::new() };
+                (self.owner_of(&link, lambda.start_byte(), values_left)?, made, added.concat())
+            }
+            Some(entry) if made.is_empty() && entry.len() == 2 => {
+                (self.receiver("java.util.Collections".to_string(), MemberView::Static), "singletonMap", entry.clone())
+            }
+            _ => {
+                let mut copied_from = self.value_type(*copies.first()?, values_left)?;
+                copied_from.follow_with(&[call(copied)]);
+                return Some(copied_from);
+            }
+        };
+        let step = MemberStep {
+            arguments: Some(added.len()),
+            given: added.iter().map(|value| self.given(value.byte_range())).collect(),
+            ..call(name)
+        };
+        if made.is_empty() {
+            let mut map = owner;
+            map.follow_with(&[step, call(copied)]);
+            return Some(map);
+        }
+        Some(unqualified(owner, vec![step]))
+    }
+
+    /// What the function `lambda`, whose `this` is a collection, adds to that:
+    /// the values of each call for one or, of a map, an entry, and those that
+    /// all of another collection's are taken from.
+    fn put_in(&self, lambda: Node<'a>) -> (Vec<Vec<Node<'a>>>, Vec<Node<'a>>) {
+        let (mut added, mut copied) = (Vec::new(), Vec::new());
+        walk_tree(lambda, |node, _| {
+            if node.kind() == "lambda_literal" && node != lambda && this_of_lambda(node, self.source).is_some_and(|this| self.changes_this(&this)) {
+                return Walk::Skip;
+            }
+            if matches!(node.kind(), "class_body" | "function_declaration") {
+                return Walk::Skip;
+            }
+            if node.kind() == "assignment"
+                && let Some(entry) = node.named_child(0).filter(|entry| entry.kind() == "index_expression")
+                && let (Some(collection), Some(key), Some(value)) = (entry.named_child(0), entry.named_child(1), last_child(node))
+                && &self.source[collection.byte_range()] == "this"
+            {
+                added.push(vec![key, value]);
+            }
+            if node.kind() != "call_expression" {
+                return Walk::Descend;
+            }
+            let (Some(callee), Some(list)) = (node.named_child(0), child_by_kind(node, "value_arguments")) else { return Walk::Descend };
+            let callee = &self.source[callee.byte_range()];
+            let mut cursor = list.walk();
+            let values: Vec<Node> = list.named_children(&mut cursor).filter(|value| value.kind() == "value_argument").filter_map(last_child).collect();
+            match (callee.strip_prefix("this.").unwrap_or(callee), &values[..]) {
+                // At a place, or last.
+                ("add" | "addFirst" | "addLast", [.., value]) => added.push(vec![*value]),
+                ("put" | "set", [key, value]) => added.push(vec![*key, *value]),
+                ("addAll" | "putAll", [.., value]) => copied.push(*value),
+                _ => {}
+            }
+            Walk::Descend
+        });
+        (added, copied)
+    }
+
+    /// Whether `this` is not what it is around the lambda, as far as the name
+    /// of the function tells that is given it.
+    fn changes_this(&self, this: &This) -> bool {
+        match this {
+            This::Given(call) => call.function.starts_with("build") || call.function == "run",
+            _ => true,
+        }
+    }
+
     /// What `call` makes `this` in the lambda it is given.
     fn this_given_by(&self, call: &LambdaCall<'a, 'a>, values_left: usize) -> Option<ReceiverType> {
         let link = Link { name: call.function, start: call.name.start_byte(), arguments: Some(call.given.len()), given: Vec::new() };
+        if call.value.is_none()
+            && self.type_arguments_after(&link).is_empty()
+            && let Some(lambda) = self.value_at(&call.given[call.at])
+            && let Some(built) = self.built(call.function, lambda, true, values_left)
+        {
+            return Some(built);
+        }
         let step = MemberStep {
             arguments: link.arguments,
             given: call.given.iter().map(|range| self.given(range.clone())).collect(),
@@ -1056,6 +1165,44 @@ impl<'a> Model<'a> {
         self.collected_by(collector, stream, values_left)
     }
 
+    /// What the function given to `collector` takes as the `index`th of `count`
+    /// values.
+    fn taken_by_collector(&self, collector: Node<'a>, (index, count): (usize, usize), values_left: usize) -> Option<ReceiverType> {
+        let mut stream = self.stream_collected_by(collector, values_left)?;
+        let name = &self.source[collector.child_by_field_name("name")?.byte_range()];
+        let steps = match name {
+            // What the others made of it.
+            "collectingAndThen" | "teeing" => {
+                let made = collector.child_by_field_name("arguments")?.named_children(&mut collector.walk()).filter(|made| !made.is_extra()).nth(index)?;
+                self.collected_by(made, Some(stream.clone()), values_left)?
+            }
+            _ => steps_to_lambda_parameter(name, index, count)?,
+        };
+        stream.follow_with(&steps);
+        Some(stream)
+    }
+
+    /// The values that `collector` is given, as a stream of them.
+    fn stream_collected_by(&self, collector: Node<'a>, values_left: usize) -> Option<ReceiverType> {
+        let values_left = values_left.checked_sub(1)?;
+        let list = collector.parent()?;
+        let call = list.parent().filter(|call| call.kind() == "method_invocation")?;
+        let name = &self.source[call.child_by_field_name("name")?.byte_range()];
+        let first = list.named_children(&mut list.walk()).find(|value| !value.is_extra())?;
+        let changed = match name {
+            "collect" => return self.value_type(call.child_by_field_name("object")?, values_left),
+            "mapping" => Some("map"),
+            "flatMapping" => Some("flatMap"),
+            _ => None,
+        };
+        let mut stream = self.stream_collected_by(call, values_left)?;
+        if let Some(changed) = changed {
+            let returns = self.returned_by(first, values_left).map(Box::new);
+            stream.follow_with(&[MemberStep { arguments: Some(1), returns, ..library_types::call(changed) }]);
+        }
+        Some(stream)
+    }
+
     /// `collected`, for what `collector` makes of the values of `stream`.
     fn collected_by(&self, collector: Node<'a>, stream: Option<ReceiverType>, values_left: usize) -> Option<Vec<MemberStep>> {
         let values_left = values_left.checked_sub(1)?;
@@ -1085,8 +1232,21 @@ impl<'a> Model<'a> {
             ("mapping", [function, each]) => return after(vec![made("map", *function)], *each),
             ("flatMapping", [function, each]) => return after(vec![made("flatMap", *function)], *each),
             ("filtering", [_, each]) => return after(Vec::new(), *each),
-            // Such as `Collections::unmodifiableList`.
-            ("collectingAndThen", [each, function]) if function.kind() == "method_reference" => return after(Vec::new(), *each),
+            ("collectingAndThen", [each, function]) => {
+                let written = &self.source[function.byte_range()];
+                let (owner, name) = written.split_once("::").unwrap_or_default();
+                // `Collections::unmodifiableList` and `List::copyOf`.
+                if ["unmodifiable", "synchronized", "copyOf"].iter().any(|copies| name.trim_start().starts_with(copies)) {
+                    return after(Vec::new(), *each);
+                }
+                // `Optional::get`, of what the other made.
+                let is_of_library = starts_with_a_capital(owner) && name.trim() != "new" && self.types.find(self.tree, self.source, owner.trim()).is_none();
+                if is_of_library {
+                    return Some([after(Vec::new(), *each)?, vec![call(name.trim())]].concat());
+                }
+                vec![giving("fold", Some(self.returned_by(*function, values_left)?))]
+            }
+            ("teeing", [_, _, function]) => vec![giving("fold", Some(self.returned_by(*function, values_left)?))],
             ("counting" | "summingLong", _) => return a("Long"),
             ("summingInt", _) => return a("Integer"),
             ("summingDouble" | "averagingInt" | "averagingLong" | "averagingDouble", _) => return a("Double"),
@@ -1510,6 +1670,7 @@ impl<'a> Model<'a> {
                 steps: Vec::new(),
                 is_the_receivers: false,
                 otherwise: None,
+                excluded: Vec::new(),
             };
         }
         let in_this_file = declared.is_some();
@@ -1540,6 +1701,7 @@ impl<'a> Model<'a> {
             steps,
             is_the_receivers: false,
             otherwise: None,
+            excluded: Vec::new(),
         }
     }
 
@@ -1616,6 +1778,7 @@ fn only(functions: String) -> ReceiverType {
         steps: Vec::new(),
         is_the_receivers: false,
         otherwise: None,
+        excluded: Vec::new(),
     }
 }
 

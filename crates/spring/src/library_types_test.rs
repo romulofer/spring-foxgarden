@@ -47,6 +47,13 @@ fn a_holder_gives_the_types_it_is_written_with() {
         ("Map<Long, Order>", "iterator", Some(0), Some("Iterator<Map.Entry<Long, Order>>")),
         ("Map<Long, Order>", "maxByOrNull", Some(1), Some("Map.Entry<Long, Order>")),
         ("Map<Long, Order>", "plus", Some(1), Some("Map<Long, Order>")),
+        ("MutableMap<Long, Order>", "toMap", Some(0), Some("Map<Long, Order>")),
+        ("Map<Long, Order>", "toMutableMap", Some(0), Some("MutableMap<Long, Order>")),
+        ("MutableMap<Long, Order>", "onEach", Some(1), Some("MutableMap<Long, Order>")),
+        ("MutableList<Order>", "filter", Some(1), Some("List<Order>")),
+        ("MutableSet<Order>", "plus", Some(1), Some("Set<Order>")),
+        ("Set<Order>", "sortedBy", Some(1), Some("List<Order>")),
+        ("Set<Order>", "toMutableSet", Some(0), Some("MutableSet<Order>")),
         ("Map.Entry<Long, Order>", "getValue", Some(0), Some("Order")),
         ("Pair<Long, Order>", "first", None, Some("Long")),
         ("JpaRepository<Order, Long>", "findById", Some(1), Some("Optional<Order>")),
@@ -88,7 +95,7 @@ fn what_a_function_returns_is_what_a_member_makes() {
             in_this_file: false,
             library_names: Vec::new(),
             steps: Vec::new(),
-            is_the_receivers: false, otherwise: None,
+            is_the_receivers: false, otherwise: None, excluded: Vec::new(),
         };
         let step = MemberStep { arguments: Some(arguments), returns: Some(Box::new(returns)), ..call(name) };
         assert_eq!(member_of_holder(holder, &step).as_deref(), Some(expected), "{holder}.{name}");

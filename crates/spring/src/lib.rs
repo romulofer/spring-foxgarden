@@ -71,6 +71,7 @@ mod doc_stub;
 pub mod java_release;
 mod jar_index;
 mod java_settings;
+mod java_sources;
 mod jimage;
 mod jvm_library;
 mod kotlin_grammar;
@@ -98,6 +99,7 @@ mod told_this_test;
 mod test_classes;
 mod type_names;
 mod types_around;
+mod types_in_use;
 mod type_parameters;
 mod type_signature;
 mod unchecked;
@@ -547,6 +549,10 @@ impl Extension for SpringExtension {
         name_site::name_site(language_id, tree, source, byte)
     }
 
+    fn types_in_use(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str) -> Vec<fg_extension::TypeInUse> {
+        types_in_use::types_in_use(language_id, tree, source)
+    }
+
     fn described_function(&self, language_id: &str, described: &str) -> Option<TypeMember> {
         (language_id == KOTLIN).then(|| kotlin_members::described_function(described))?
     }
@@ -927,7 +933,7 @@ fn jdtls_start(
 /// the `import static` they need: it never looks for them anywhere else.
 /// Setting this replaces jdt.ls's own list, so its JUnit classes are repeated
 /// here. One that is not on the project's classpath offers nothing.
-const FAVORITE_STATIC_MEMBERS: &[&str] = &[
+pub(crate) const FAVORITE_STATIC_MEMBERS: &[&str] = &[
     "org.junit.Assert.*",
     "org.junit.Assume.*",
     "org.junit.jupiter.api.Assertions.*",

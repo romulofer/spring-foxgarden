@@ -265,13 +265,14 @@ fn a_delegate_is_named_by_its_annotation_or_by_its_own_type() {
     let of = |body: &str| {
         let source = format!("import lombok.experimental.Delegate;\nclass A {{ {body} }}\n");
         let tree = parse(&source);
-        delegates(&tree, &source, JAVA_TYPES.find(&tree, &source, "A").unwrap())
+        let all = delegates(&tree, &source, JAVA_TYPES.find(&tree, &source, "A").unwrap()).into_iter();
+        all.map(|found| [vec![found.written], found.excluded].concat().join(" but ")).collect::<Vec<_>>()
     };
     assert_eq!(of("@Delegate private final List<String> names = null; int other;"), ["List<String>"]);
     assert_eq!(of("@Delegate Store store() { return null; }"), ["Store"]);
     assert_eq!(of("@Delegate(types = Collection.class) List<String> names;"), ["Collection"]);
-    assert_eq!(of("@Delegate(types = {Runnable.class, shop.Store.class}, excludes = Names.class) Object all;"), ["Runnable", "shop.Store"]);
-    assert_eq!(of("@Delegate(excludes = Names.class) Store store;"), ["Store"]);
+    assert_eq!(of("@Delegate(types = {Runnable.class, shop.Store.class}, excludes = Names.class) Object all;"), ["Runnable but Names", "shop.Store but Names"]);
+    assert_eq!(of("@Delegate(excludes = {Names.class, A.B.class}) Store store;"), ["Store but Names but A.B"]);
     assert_eq!(of("@Delegate static Store store;"), [""; 0]);
 }
 

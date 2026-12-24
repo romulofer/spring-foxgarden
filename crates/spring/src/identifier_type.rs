@@ -34,6 +34,9 @@ pub(crate) enum Declared<'a> {
     /// The same, from what the function named here, called on nothing, is a
     /// member of. In Java it may be the type that a `new` creates.
     OfFunction(Node<'a>, Vec<MemberStep>),
+    /// What a stream is collected by, `Collectors.mapping(..)`, and which value
+    /// of how many a function takes that it is given.
+    Collected(Node<'a>, (usize, usize)),
     /// Neither, so nothing further out by the same name is meant.
     Unknown,
 }
@@ -182,10 +185,12 @@ fn lambda_parameter_java<'a>(lambda: Node<'a>, source: &str, name: &str) -> Opti
         let object = call.child_by_field_name("object").map(|object| &source[object.byte_range()]);
         object.is_some_and(|object| matches!(object.split('.').next(), Some("Collectors" | "Comparator")))
     };
+    if let Some(collector) = call_given(lambda).filter(|call| is_of_collectors(call) && source[call.byte_range()].starts_with("Collectors")) {
+        return Some(Declared::Collected(collector, (index, names.len())));
+    }
     let mut call = call_given(lambda);
     let is_collected = names.len() == 1 && call.as_ref().is_some_and(is_of_collectors);
-    // `Collectors.groupingBy(order -> ...)` is given what the stream collects,
-    // and `Comparator.comparing(order -> ...)` what it sorts.
+    // `Comparator.comparing(order -> ...)` is given what the stream sorts.
     while let Some(collector) = call.filter(|call| names.len() == 1 && is_of_collectors(call)) {
         call = call_given(collector);
     }

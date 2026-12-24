@@ -211,7 +211,7 @@ fun plain(data: Order): Order = data
             in_this_file: false,
             library_names: Vec::new(),
             steps: Vec::new(),
-            is_the_receivers: false, otherwise: None,
+            is_the_receivers: false, otherwise: None, excluded: Vec::new(),
         }),
     };
     let told = |name: &str, step: MemberStep, types: &[&str]| {

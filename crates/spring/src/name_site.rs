@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use fg_extension::NameSite;
+use fg_extension::{MemberKind, NameSite};
 use tree_sitter::{Node, Tree};
 
 use crate::declared_types::declared_types;
@@ -46,9 +46,11 @@ pub(crate) const JAVA_KEYWORDS: &[&str] = &[
 pub fn name_site(language_id: &str, tree: &Tree, source: &str, byte: usize) -> Option<NameSite> {
     let is_parameter = language_id == KOTLIN && is_code(tree, byte) && starts_a_kotlin_parameter(tree, source, byte);
     let types_only = if is_parameter { true } else { names_a_type(language_id, tree, source, byte)? };
+    let types_only = types_only && !(language_id == JAVA && may_name_a_value(language_id, tree, source, byte));
 
     let root = tree.root_node();
-    let own = declared_types(language_id, Path::new(""), source).into_iter().map(|own| own.qualified_name);
+    let own = declared_types(language_id, Path::new(""), source).into_iter();
+    let own = own.filter(|own| own.member.kind == MemberKind::Type).map(|own| own.qualified_name);
     let imported = imported_paths(root, source, language_id).into_iter();
     // Of one under another name, that name is what is taken.
     let mut known: Vec<String> = imported.map(|path| path.split_once(" as ").map(|(_, name)| name.trim().to_string()).unwrap_or(path)).collect();
@@ -58,8 +60,8 @@ pub fn name_site(language_id: &str, tree: &Tree, source: &str, byte: usize) -> O
 }
 
 /// Whether the word that starts at `byte` can only be the name of a type or, in
-/// Java, may be one: nothing else is imported there. `None` where it names
-/// nothing declared elsewhere.
+/// Java, may be one (`may_name_a_value` tells the two apart). `None` where it
+/// names nothing declared elsewhere.
 fn names_a_type(language_id: &str, tree: &Tree, source: &str, byte: usize) -> Option<bool> {
     if !matches!(language_id, JAVA | KOTLIN) || !is_code(tree, byte) {
         return None;
@@ -126,7 +128,6 @@ fn names_a_java_type(before: &str, gap: &str) -> Option<bool> {
         let is_annotation = before[..before.len() - word.len()].ends_with('@');
         JAVA_DECLARING.contains(&word) || !(is_annotation || word.starts_with(|c: char| c.is_ascii_digit()) || JAVA_KEYWORDS.contains(&word))
     };
-    // Java has no functions to offer.
     (!declares || gap.is_empty() || gap.contains('\n')).then_some(true)
 }
 

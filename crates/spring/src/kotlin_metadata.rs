@@ -71,6 +71,12 @@ pub(crate) fn package(data: &[u8], strings: &[String]) -> Option<Vec<Callable>> 
     Some(Scope::new(&names, package).callables(package, 3, 4))
 }
 
+/// The names of the type aliases it declares outside of any class.
+pub(crate) fn type_aliases(data: &[u8], strings: &[String]) -> Vec<String> {
+    let Some((names, package)) = of_class_file(data, strings) else { return Vec::new() };
+    package.messages(5).filter_map(|alias| Some(names.text(alias.number(2)?))).collect()
+}
+
 /// The class whose class file has `d1` and `d2` in its `@Metadata`.
 pub(crate) fn class(data: &[u8], strings: &[String]) -> Option<Class> {
     let (names, class) = of_class_file(data, strings)?;
@@ -92,9 +98,18 @@ pub(crate) fn module(file: &[u8]) -> Option<Vec<String>> {
     let count = usize::try_from(number(0)?).ok().filter(|count| (2..=8).contains(count))?;
     let has_flags = (number(4)?, number(8)?) >= (1, 4);
     let content = Message(file.get(4 * (1 + count + usize::from(has_flags))..)?);
+    // For the files that ask for another package in Java.
+    let of_java = content.texts(3);
     let classes = content.messages(1).flat_map(|package| {
-        let name = package.texts(1).concat().replace('.', "/");
-        package.texts(2).into_iter().map(move |class| if name.is_empty() { class } else { format!("{name}/{class}") })
+        let in_package = |name: &str, class: String| if name.is_empty() { class } else { format!("{}/{class}", name.replace('.', "/")) };
+        let name = package.texts(1).concat();
+        let own = package.texts(2).into_iter().map(|class| in_package(&name, class));
+        // The last number goes for the classes left.
+        let numbers = package.numbers(6);
+        let number = |at: usize| numbers.get(at).or(numbers.last()).map(|number| *number as usize);
+        let others = package.texts(5).into_iter().enumerate();
+        let others = others.filter_map(|(at, class)| Some(in_package(of_java.get(number(at)?)?, class)));
+        own.chain(others).collect::<Vec<_>>()
     });
     Some(classes.collect())
 }

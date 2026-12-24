@@ -801,6 +801,16 @@ fn a_java_chain_goes_on_with_what_a_lambda_returns() {
         ("shops.stream().collect(Collectors.groupingBy(a->a.color, Collectors.counting())).y;", Some("Map<Shop.Color, java.lang.Long>")),
         ("shops.stream().collect(Collectors.filtering(a->true, Collectors.toSet())).y;", Some("Set<Shop>")),
         ("shops.stream().collect(Collectors.collectingAndThen(Collectors.toList(), Collections::unmodifiableList)).y;", Some("List<Shop>")),
+        ("shops.stream().collect(Collectors.collectingAndThen(Collectors.toList(), List::copyOf)).y;", Some("List<Shop>")),
+        ("shops.stream().collect(Collectors.collectingAndThen(Collectors.toList(), x -> x.y));", Some("List<Shop>")),
+        ("shops.stream().collect(Collectors.collectingAndThen(Collectors.toList(), a -> a.get(0))).y;", Some("Shop")),
+        ("shops.stream().collect(Collectors.collectingAndThen(Collectors.toList(), Painted::new)).y;", Some("Shop.Painted")),
+        ("shops.stream().collect(Collectors.collectingAndThen(Collectors.maxBy(any), Optional::get)).y;", Some("Shop")),
+        ("shops.stream().collect(Collectors.groupingBy(a->a.color, Collectors.collectingAndThen(Collectors.toSet(), x -> x.y)));", Some("Set<Shop>")),
+        ("shops.stream().collect(Collectors.mapping(a->a.color, Collectors.collectingAndThen(Collectors.toList(), x -> x.y)));", Some("List<Shop.Color>")),
+        ("shops.stream().collect(Collectors.mapping(a->a.color, Collectors.groupingBy(x -> x.y)));", Some("Shop.Color")),
+        ("shops.stream().collect(Collectors.teeing(Collectors.counting(), Collectors.toList(), (n, x) -> x.y));", Some("List<Shop>")),
+        ("shops.stream().collect(Collectors.teeing(Collectors.counting(), Collectors.toList(), (n, a) -> a.get(0))).y;", Some("Shop")),
         ("shops.stream().collect(Collectors.teeing(a, b, c)).y;", None),
         ("shops.stream().map(a -> { if (x) { return null; } return a.color; }).findFirst().get().y;", Some("Shop.Color")),
         ("var x = switch (a) { case 1 -> next(); default -> throw new Error(); }; x.y;", Some("Optional<Shop>")),
@@ -1146,6 +1156,11 @@ fn a_call_is_of_what_the_file_names_or_imports() {
         ("listOf(1)", expected("Shop", &["static java.util.*"], "listOf")),
         ("name.apply { listOf(1).first()", expected("", &["static java.util.*"], "listOf first")),
         ("(1 to 2)", expected("", &["static "], "to")),
+        // What a lambda puts in tells what is made of it.
+        ("buildList { add(1) }.first()", expected("Shop", &["static java.util.*"], "listOf first")),
+        ("buildSet { if (name == null) add(1) }.first()", expected("Shop", &["static java.util.*"], "setOf first")),
+        ("buildMap { put(1, 2) }.keys", expected("Collections", &["java.util.Collections"], "singletonMap toMap keys")),
+        ("buildMap { this[1] = 2 }", expected("Collections", &["java.util.Collections"], "singletonMap toMap")),
     ] {
         assert_eq!(found(KOTLIN, body, ".HERE"), answer, "{body}");
     }

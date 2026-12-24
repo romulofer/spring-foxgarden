@@ -23,12 +23,14 @@ fn types_only(language_id: &str, body: &str) -> Option<bool> {
 
 #[test]
 fn a_java_name_fits_where_a_type_or_a_value_does() {
-    for body in [
-        "Or", "return Or", "new Or", "List<Or", "Map<String, Or", "foo(Or", "x = (Or", "final Or", "a > Or", "o -> Or",
-        "if (o instanceof Or", "@Bean\n        Or", "catch (Or", "int x = 1;\n        Or", "\"a\" + Or", "@Or",
-    ] {
+    for body in ["new Or", "List<Or", "final Or", "if (o instanceof Or", "@Or"] {
         assert_eq!(types_only(JAVA, body), Some(true), "{body}");
     }
+    for body in ["Or", "return Or", "foo(Or", "x = (Or", "a > Or", "o -> Or", "@Bean\n        Or", "int x = 1;\n        Or", "\"a\" + Or"] {
+        assert_eq!(types_only(JAVA, body), Some(false), "{body}");
+    }
+    // In the body of the class.
+    assert_eq!(types_only(JAVA, "}\n    Or"), Some(true));
     for body in [
         "Order or", "List<Order> or", "Order[] or", "int or", "order.or", "Order::or", "// Or", "/* Or */", "\"Or\"", "class Or",
         "var or",

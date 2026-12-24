@@ -63,7 +63,7 @@ fn step_given(given: &[&str]) -> MemberStep {
             in_this_file: false,
             library_names: Vec::new(),
             steps: Vec::new(),
-            is_the_receivers: false, otherwise: None,
+            is_the_receivers: false, otherwise: None, excluded: Vec::new(),
         };
         GivenValue { supertypes: Vec::new(), range: 0..0, name: None, is_function: written.starts_with("->"), type_: (!matches!(*written, "_" | "->")).then_some(type_) }
     });

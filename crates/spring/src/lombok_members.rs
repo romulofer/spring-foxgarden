@@ -4,8 +4,8 @@
 //! they are worked out here from the annotations, as Lombok 1.18 does.
 //!
 //! An annotation counts only when the file's imports make it Lombok's: `@Value`
-//! is also one of Spring's. The project's `lombok.config` counts
-//! (`lombok_config`).
+//! is also one of Spring's. What the project's `lombok.config` files
+//! say counts (`lombok_config`).
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -226,8 +226,16 @@ pub(crate) fn returns_its_builder(tree: &Tree, source: &str, type_name: &str, re
     builder.is_some_and(|(_, builder)| builder.is_open)
 }
 
-/// The types whose methods `@Delegate` gives `type_node`, as written there.
-pub(crate) fn delegates(tree: &Tree, source: &str, type_node: Node) -> Vec<String> {
+/// A type whose methods `@Delegate` gives to another, as written there.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Delegate {
+    pub written: String,
+    /// The types whose methods it does not give.
+    pub excluded: Vec<String>,
+}
+
+/// The types whose methods `@Delegate` gives `type_node`.
+pub(crate) fn delegates(tree: &Tree, source: &str, type_node: Node) -> Vec<Delegate> {
     let lombok = Lombok::of(tree, source).filter(|_| source.contains("Delegate"));
     lombok.map(|lombok| lombok.delegates(type_node)).unwrap_or_default()
 }
@@ -267,7 +275,7 @@ impl FieldDefaults {
         });
         // Whatever annotations a type has.
         found.unwrap_or_else(|| {
-            let config = lombok_config::current();
+            let config = root.map(|root| lombok_config::of_source(root, source)).unwrap_or_default();
             Self { is_private: config.makes_private, is_final: config.makes_final }
         })
     }
@@ -293,7 +301,7 @@ impl<'a> Lombok<'a> {
     }
 
     fn with_root(root: Node, source: &'a str) -> Option<Self> {
-        source.contains("lombok").then(|| Self { source, imports: imported_paths(root, source, JAVA), config: lombok_config::current() })
+        source.contains("lombok").then(|| Self { source, imports: imported_paths(root, source, JAVA), config: lombok_config::of_source(root, source) })
     }
 
     /// Lombok's annotation `name` on `declaration`.
@@ -694,23 +702,29 @@ impl<'a> Lombok<'a> {
 
     /// The types the fields and methods of `type_node` with a `@Delegate` hand
     /// their methods on from: those it names, else their own.
-    fn delegates(&self, type_node: Node) -> Vec<String> {
+    fn delegates(&self, type_node: Node) -> Vec<Delegate> {
         let mut delegates = Vec::new();
         for member in type_body_java(type_node).map(body_members).unwrap_or_default() {
             let Some(annotation) = self.annotation(member, "Delegate").filter(|_| !has_modifier(member, "static")) else {
                 continue;
             };
-            let own_type = member.child_by_field_name("type").map(|written| self.source[written.byte_range()].to_string());
-            let named = |class: Node| self.source[class.byte_range()].strip_suffix(".class").map(|name| name.trim().to_string());
-            match self.value(annotation, "types") {
-                Some(list) if list.kind() == "element_value_array_initializer" => {
-                    delegates.extend(list.named_children(&mut list.walk()).filter_map(named));
-                }
-                Some(class) => delegates.extend(named(class)),
-                None => delegates.extend(own_type),
-            }
+            let own_type = || member.child_by_field_name("type").map(|written| self.source[written.byte_range()].to_string());
+            let types = self.classes(annotation, "types").unwrap_or_else(|| own_type().into_iter().collect());
+            let excluded = self.classes(annotation, "excludes").unwrap_or_default();
+            delegates.extend(types.into_iter().map(|written| Delegate { written, excluded: excluded.clone() }));
         }
         delegates
+    }
+
+    /// The types `annotation` names as `key`: `{Runnable.class, Store.class}`.
+    /// `None` where it does not have that.
+    fn classes(&self, annotation: Node, key: &str) -> Option<Vec<String>> {
+        let named = |class: Node| self.source[class.byte_range()].strip_suffix(".class").map(|name| name.trim().to_string());
+        let value = self.value(annotation, key)?;
+        Some(match value.kind() {
+            "element_value_array_initializer" => value.named_children(&mut value.walk()).filter_map(named).collect(),
+            _ => named(value).into_iter().collect(),
+        })
     }
 
     /// `type_node`'s name with its own type parameters: `Box<T>`.

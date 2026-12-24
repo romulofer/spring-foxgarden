@@ -3,7 +3,7 @@
 //! whether a class is `public` is in its file.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use fg_extension::{match_name, may_skip_letters};
 
@@ -28,6 +28,8 @@ pub(crate) struct ClassNames {
     packages: Vec<(Box<str>, u8)>,
     /// By name, whatever its case.
     classes: Vec<ClassName>,
+    /// `java/util`, those with nothing to offer too.
+    packages_with_any: HashSet<Box<str>>,
 }
 
 struct ClassName {
@@ -55,10 +57,16 @@ fn split(class_name: &str) -> Option<(&str, &str)> {
 
 impl ClassNames {
     /// Those of the JDK, then those of the jars. The first of a name in full
-    /// counts.
-    pub fn new(of_jdk: Vec<String>, of_jars: Vec<String>) -> Self {
+    /// counts. `packages` are those of the jars with any class at all.
+    pub fn new(of_jdk: Vec<String>, of_jars: Vec<String>, packages: HashSet<Box<str>>) -> Self {
+        let mut packages_with_any = packages;
+        for (package, _) in of_jdk.iter().filter_map(|name| name.rsplit_once('/')) {
+            if !packages_with_any.contains(package) {
+                packages_with_any.insert(package.into());
+            }
+        }
         let of_jdk = of_jdk.into_iter().filter(|name| JDK_PACKAGES.iter().any(|package| name.starts_with(package)));
-        let mut names = Self::default();
+        let mut names = Self { packages_with_any, ..Self::default() };
         let mut numbers: HashMap<Box<str>, u32> = HashMap::new();
         for (class_name, is_jdk) in of_jdk.map(|name| (name, true)).chain(of_jars.into_iter().map(|name| (name, false))) {
             let Some((package, name)) = split(&class_name).filter(|_| is_offered(&class_name)) else { continue };
@@ -74,6 +82,11 @@ impl ClassNames {
         names.classes.dedup_by(|a, b| a.package == b.package && a.name == b.name);
         names.classes.shrink_to_fit();
         names
+    }
+
+    /// Whether any class is of the package `name`, `java.util`.
+    pub fn has_package(&self, name: &str) -> bool {
+        self.packages_with_any.contains(name.replace('.', "/").as_str())
     }
 
     /// The package, or the class it is declared in, and the name of each that fits `typed` (`match_name`), its first
