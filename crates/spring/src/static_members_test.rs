@@ -41,3 +41,27 @@ fn the_types_declared_in_a_type_are_listed_with_their_keyword() {
     assert_eq!(nested("Color"), ["enum Shade"]);
     assert!(nested("Other").is_empty());
 }
+
+/// What a type hands down of what it has without a value.
+#[test]
+fn a_subtype_has_the_static_members_of_a_class_and_the_constants_of_an_interface() {
+    use crate::code_model::type_members;
+    use crate::{JAVA, KOTLIN};
+    use fg_extension::MemberView;
+
+    let handed_down = |language_id: &str, language: tree_sitter::Language, source: &str, name: &str| {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&language).expect("a bundled grammar must load");
+        let tree = parser.parse(source, None).expect("parse");
+        let told = |view| type_members(language_id, &tree, source, name, view).into_iter().map(|member| member.name).collect::<Vec<_>>().join(" ");
+        (told(MemberView::StaticWithInherited), told(MemberView::InheritedStatic))
+    };
+    let java = "class Base {\n    static int MAX;\n    private static int HIDDEN;\n    int own;\n    static void open() { }\n    enum Kind { A }\n}\ninterface Limits {\n    int LOW = 1;\n    static void check() { }\n}\n";
+    let of_java = |name| handed_down(JAVA, tree_sitter_java::LANGUAGE.into(), java, name);
+    assert_eq!(of_java("Base"), ("MAX open Kind".to_string(), "MAX open Kind".to_string()));
+    assert_eq!(of_java("Limits"), ("LOW check".to_string(), "LOW".to_string()));
+    let kotlin = "open class Base {\n    val own = 1\n    companion object {\n        const val MAX = 1\n        private val hidden = 1\n        fun open() { }\n    }\n    class Part\n}\ninterface Limits {\n    companion object { val LOW = 1 }\n}\n";
+    let of_kotlin = |name| handed_down(KOTLIN, crate::kotlin_grammar::LANGUAGE.into(), kotlin, name);
+    assert_eq!(of_kotlin("Base"), ("MAX open Part".to_string(), "MAX open Part".to_string()));
+    assert_eq!(of_kotlin("Limits"), ("LOW".to_string(), String::new()));
+}

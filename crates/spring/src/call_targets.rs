@@ -67,7 +67,11 @@ fn targets(language_id: &str, tree: &Tree, source: &str, start: usize) -> Option
     targets.extend(owners.into_iter().map(method));
     for type_name in around {
         if !targets.iter().any(|target| target.owner.type_name == type_name && target.owner.view == MemberView::Inside) {
-            targets.push(method(model.receiver(type_name, MemberView::Inside)));
+            targets.push(method(model.receiver(type_name.clone(), MemberView::Inside)));
+        }
+        // Its companion's, and what it has of those above it.
+        if language_id == KOTLIN {
+            targets.push(method(model.receiver(type_name, MemberView::StaticWithInherited)));
         }
     }
     Some(targets)

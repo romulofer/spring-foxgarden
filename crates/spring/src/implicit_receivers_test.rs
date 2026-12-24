@@ -11,17 +11,24 @@ fn parse(language_id: &str, source: &str) -> Tree {
 }
 
 /// What the word after the `|` in `marked` may be a member of: `Order`, with
-/// the members to follow, `static Shop` for what no value has.
+/// the members to follow, `static Shop` where there is no value of it. What it
+/// has without one comes after each type and is left out here.
 fn told(language_id: &str, marked: &str) -> Vec<String> {
     let byte = marked.find('|').expect("a caret");
     let source = marked.replacen('|', "", 1);
     let receivers = implicit_receivers(language_id, &parse(language_id, &source), &source, byte);
     let written = |receiver: ReceiverType| {
         let steps: String = receiver.steps.iter().map(|step| format!(".{}", step.name)).collect();
-        let view = if receiver.view == MemberView::Static { "static " } else { "" };
+        let view = if receiver.view == MemberView::StaticWithInherited { "static " } else { "" };
         format!("{view}{}{steps}", receiver.type_name)
     };
-    receivers.into_iter().map(written).collect()
+    let mut told: Vec<String> = receivers.into_iter().map(written).collect();
+    for at in (1..told.len()).rev() {
+        if told[at] == format!("static {}", told[at - 1]) {
+            told.remove(at);
+        }
+    }
+    told
 }
 
 fn java(member: &str) -> Vec<String> {
@@ -51,7 +58,8 @@ fn a_java_word_is_a_member_of_the_type_around() {
     }
     assert_eq!(java("Task task = new Task() { void run() { |fi } };"), ["object_creation_expression@81", "Shop"]);
     assert_eq!(java("static Task task = new Task() { void run() { |fi } };"), ["object_creation_expression@88", "static Shop"]);
-    assert_eq!(java("class Till { void run() { |fi } }"), ["Shop.Till"]);
+    assert_eq!(java("class Till { void run() { |fi } }"), ["Shop.Till", "Shop"]);
+    assert_eq!(java("static class Till { void run() { |fi } }"), ["Shop.Till", "static Shop"]);
     for member in ["static void run() { |fi }", "static Order order = |fi;", "static { |fi }"] {
         assert_eq!(java(member), ["static Shop"], "{member}");
     }
@@ -91,13 +99,16 @@ fn a_kotlin_word_is_a_member_of_every_this_around() {
         ("fun run(order: Order) { order.apply {\n        |fi\n    } }", &["Order", "Shop"]),
         ("fun run(order: Order) { order.also { |fi } }", &["Shop"]),
         ("fun Order.run(name: String) { name.apply { |fi } }", &["String", "Order", "Shop"]),
-        ("companion object { fun run() { |fi } }", &["companion_object@66"]),
+        ("companion object { fun run() { |fi } }", &["companion_object@66", "static Shop"]),
         ("val task = object : Task { fun run() { |fi } }", &["object_literal@77", "Shop"]),
+        ("inner class Till { fun run() { |fi } }", &["Shop.Till", "Shop"]),
+        ("fun run(order: Order) { order.apply { each(object : Task { fun run() { |fi } }) } }", &["object_literal@109", "Order", "Shop"]),
         ("fun run(order: Order) { order.edit { |fi } }", &["Order.edit", "Shop"]),
     ] {
         assert_eq!(kotlin(member), expected, "{member}");
     }
     assert_eq!(told(KOTLIN, "fun Order.run() {\n    |fi\n}\n"), ["Order"]);
+    assert_eq!(told(KOTLIN, "fun Order.run() = object : Task {\n    fun run() { |fi }\n}\n"), ["object_literal@18", "Order"]);
     assert_eq!(told(KOTLIN, "fun run() {\n    |fi\n}\n"), NONE);
 }
 

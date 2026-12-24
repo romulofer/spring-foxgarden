@@ -13,7 +13,7 @@ use fg_extension::{FreeMember, MemberKind, MemberStep, MemberView, StepKind, Typ
 use crate::call_types::{Callee, Types};
 use crate::class_file::{PUBLIC, STATIC};
 use crate::imported_functions::imports_function;
-use crate::jvm_library::{Found, JvmLibrary, Listed, MAX_SUPERTYPES, Type, created, found_in, kotlin_property};
+use crate::jvm_library::{Found, JvmLibrary, Listed, MAX_SUPERTYPES, Type, created, found_in, is_by_name, kotlin_property};
 use crate::kotlin_library::{Declaration, KotlinLibrary};
 use crate::kotlin_metadata::{ANY, Argument, Callable, Class, SUSPEND_FUNCTION};
 use crate::kotlin_names::{in_kotlin, java_name, shown_in_kotlin};
@@ -82,15 +82,18 @@ impl<'a> KotlinView<'a> {
         let type_name = in_kotlin(type_name);
         let owners = self.owners(&type_name);
         let first = owners.first()?;
-        if view != MemberView::Static {
+        if !is_by_name(view) {
             return Some(self.listed(&type_name, view).members);
         }
-        let mut members = match self.companion(first) {
-            Some(companion) => self.listed(&companion, MemberView::Outside).members,
-            None => Vec::new(),
-        };
+        let mut members = Vec::new();
+        for companion in self.companions(&owners, view) {
+            members.extend(self.listed(&companion, MemberView::Outside).members);
+        }
         if let Declared::ClassFile(found, _) = &first.declared {
-            members.extend(self.jvm.statics(found, true));
+            members.extend(self.jvm.statics(found, view, true));
+        }
+        if view == MemberView::InheritedStatic {
+            members.retain(|member| member.name != "Companion");
         }
         Some(members)
     }
@@ -100,9 +103,10 @@ impl<'a> KotlinView<'a> {
         let type_name = in_kotlin(type_name);
         let owners = self.owners(&type_name);
         let Some(first) = owners.first() else { return Vec::new() };
-        if matches!(view, MemberView::Static | MemberView::Constructors) {
-            let companion = self.companion(first).filter(|_| view == MemberView::Static);
-            let mut found = companion.map(|companion| self.overloads(&companion, MemberView::Outside, name)).unwrap_or_default();
+        if is_by_name(view) || view == MemberView::Constructors {
+            let companions = if is_by_name(view) { self.companions(&owners, view) } else { Vec::new() };
+            let mut found: Vec<TypeMember> =
+                companions.iter().flat_map(|companion| self.overloads(companion, MemberView::Outside, name)).collect();
             if let Declared::ClassFile(type_, _) = &first.declared {
                 found.extend(self.jvm.overloads_of(type_, view, name, true));
             }
@@ -230,6 +234,17 @@ impl<'a> KotlinView<'a> {
             return created(&self.jvm.find(java_name(written).unwrap_or(written))?, step).map(as_kotlin);
         }
         self.found(written, step).or_else(|| self.found(&self.companion(self.owners(written).first()?)?, step))
+    }
+
+    /// Those whose members `view` shows of the first of `owners`: a subtype has
+    /// what the companions of the classes above it have, those of interfaces
+    /// left out.
+    fn companions(&self, owners: &[Owner], view: MemberView) -> Vec<String> {
+        if view != MemberView::InheritedStatic {
+            return owners.first().and_then(|first| self.companion(first)).into_iter().collect();
+        }
+        let is_interface = |owner: &&Owner| matches!(&owner.declared, Declared::ClassFile(found, _) if found.is_interface());
+        owners.iter().filter(|owner| !is_interface(owner)).filter_map(|owner| self.companion(owner)).collect()
     }
 
     /// The type whose members come after `owner`'s name: its companion, or the

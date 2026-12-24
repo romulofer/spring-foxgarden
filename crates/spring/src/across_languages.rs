@@ -32,11 +32,15 @@ pub fn type_members(
     let Some((type_name, arguments)) = Model::of(language_id, tree, source).map(|model| model.with_its_arguments(type_name)) else {
         return Vec::new();
     };
+    let is_kept = view == MemberView::InheritedStatic && !code_model::hands_down_statics(language_id, tree, source, type_name);
     let mut members = if reader == language_id {
         code_model::type_members(language_id, tree, source, type_name, view)
     } else {
         seen_from(reader, language_id, tree, source, type_name, view).into_iter().map(|seen| seen.member).collect()
     };
+    if is_kept {
+        members.retain(|member| member.kind != MemberKind::Method);
+    }
     members.iter_mut().for_each(|member| fill(member, &arguments, reader));
     members
 }
@@ -133,6 +137,7 @@ impl Seen {
 }
 
 fn seen_from(reader: &str, language_id: &str, tree: &Tree, source: &str, type_name: &str, view: MemberView) -> Vec<Seen> {
+    let view = if matches!(view, MemberView::StaticWithInherited | MemberView::InheritedStatic) { MemberView::Static } else { view };
     match (reader, language_id, view) {
         // Nobody asks: "Override Method" stays in one language.
         (.., MemberView::Overridable) => Vec::new(),

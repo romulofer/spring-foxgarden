@@ -317,7 +317,7 @@ impl Type {
     }
 
     fn overloads_as(&self, is_own: bool, view: MemberView, name: &str, is_kotlin: bool) -> impl Iterator<Item = TypeMember> {
-        let methods = self.methods_that(move |method| method.name == name && is_seen(method.access, self, is_own, view));
+        let methods = self.methods_that(move |method| method.name == name && is_seen(method.access, true, self, is_own, view));
         methods.map(move |method| listed(with_repeated(method), is_kotlin)).filter(|member| member.kind == MemberKind::Method)
     }
 
@@ -335,6 +335,10 @@ impl Type {
             Some(TypeMember { name: name.to_string(), type_text: String::new(), ..member })
         });
         created.collect()
+    }
+
+    pub fn is_interface(&self) -> bool {
+        self.is(INTERFACE)
     }
 
     fn is(&self, flag: u16) -> bool {
@@ -362,17 +366,22 @@ fn is_written(member: &Member) -> bool {
     member.access & SYNTHETIC == 0 && !member.name.contains(['<', '-', '$'])
 }
 
-/// Whether `view` shows a member with `access` that `owner`, the type itself or
-/// one of its supertypes, declares.
-fn is_seen(access: u16, owner: &Type, is_own: bool, view: MemberView) -> bool {
+/// Whether `view` is of what a type has without a value of it.
+pub(crate) fn is_by_name(view: MemberView) -> bool {
+    matches!(view, MemberView::Static | MemberView::StaticWithInherited | MemberView::InheritedStatic)
+}
+
+/// Whether `view` shows a method or a field with `access` that `owner`, the type
+/// itself or one of its supertypes, declares.
+fn is_seen(access: u16, is_method: bool, owner: &Type, is_own: bool, view: MemberView) -> bool {
     let is_static = access & STATIC != 0;
+    // An interface's static methods are not handed down.
+    let is_kept = is_method && owner.is(INTERFACE);
     match view {
         MemberView::Outside => access & PUBLIC != 0 && !is_static,
-        // An interface's static methods are not handed down.
-        MemberView::Static => access & PUBLIC != 0 && is_static && (is_own || !owner.is(INTERFACE)),
-        MemberView::Inside | MemberView::Inherited => {
-            access & (PUBLIC | PROTECTED) != 0 && !(is_static && owner.is(INTERFACE))
-        }
+        MemberView::Static | MemberView::StaticWithInherited => access & PUBLIC != 0 && is_static && (is_own || !is_kept),
+        MemberView::InheritedStatic => access & (PUBLIC | PROTECTED) != 0 && is_static && !is_kept,
+        MemberView::Inside | MemberView::Inherited => access & (PUBLIC | PROTECTED) != 0 && !(is_static && is_kept),
         // `Type::constructors`
         MemberView::Constructors => false,
         MemberView::Overridable => access & (PUBLIC | PROTECTED) != 0 && access & (STATIC | FINAL) == 0,
@@ -397,12 +406,12 @@ impl TypeLibrary for JvmLibrary {
         if is_kotlin && is_kotlins_own(&dotted(&found.class.name)) {
             return None;
         }
-        if view != MemberView::Static {
+        if !is_by_name(view) {
             return Some(self.members_seen(found, view, is_kotlin));
         }
         let object = if is_kotlin { self.kotlin_object(&found) } else { None };
         let mut members = object.map_or_else(Vec::new, |object| self.members_seen(object, MemberView::Outside, is_kotlin));
-        members.extend(self.statics(&found, is_kotlin));
+        members.extend(self.statics(&found, view, is_kotlin));
         Some(members)
     }
 
@@ -552,7 +561,7 @@ impl JvmLibrary {
             .unwrap_or_default();
         listed.common = everyones;
         for (at, owner) in owners.into_iter().enumerate() {
-            if is_object(&owner) && (view == MemberView::Static || (is_kotlin && at > 0)) {
+            if is_object(&owner) && (is_by_name(view) || (is_kotlin && at > 0)) {
                 continue;
             }
             listed.add_fields(&owner, at == 0, view, is_kotlin);
@@ -577,8 +586,12 @@ impl JvmLibrary {
     }
 
     /// What `found` has without a value of it: the types declared inside it and
-    /// its static members.
-    pub(crate) fn statics(&self, found: &Type, is_kotlin: bool) -> Vec<TypeMember> {
+    /// its static members, as `view` shows them.
+    pub(crate) fn statics(&self, found: &Type, view: MemberView, is_kotlin: bool) -> Vec<TypeMember> {
+        if view == MemberView::InheritedStatic && found.class.name == "java/lang/Enum" {
+            // Its `valueOf` is not the one an enum is asked for.
+            return Vec::new();
+        }
         let nested = found.class.nested.iter().filter(|(_, access)| access & PUBLIC != 0).map(|(name, access)| TypeMember {
             name: name.clone(),
             kind: MemberKind::Type,
@@ -588,7 +601,7 @@ impl JvmLibrary {
             is_common: false,
             takes_lambda: false,
         });
-        nested.chain(self.members_seen(found.clone(), MemberView::Static, is_kotlin)).collect()
+        nested.chain(self.members_seen(found.clone(), view, is_kotlin)).collect()
     }
 }
 
@@ -610,7 +623,7 @@ impl Listed {
     /// The fields `owner` declares, `is_own` when it is the type itself.
     pub fn add_fields(&mut self, owner: &Type, is_own: bool, view: MemberView, is_kotlin: bool) {
         for field in &owner.class.fields {
-            if !is_written(field) || !is_seen(field.access, owner, is_own, view) {
+            if !is_written(field) || !is_seen(field.access, false, owner, is_own, view) {
                 continue;
             }
             let Some(type_text) = field_type(&field.signature, &owner.arguments) else { continue };
@@ -641,7 +654,7 @@ impl Listed {
         for method in owner.methods().filter(is_wanted) {
             let signature = (method.member.name.clone(), method.type_.arguments.clone());
             let is_common = self.common.contains(&signature);
-            if is_seen(method.member.access, owner, is_own, view) && self.signatures.insert(signature) {
+            if is_seen(method.member.access, true, owner, is_own, view) && self.signatures.insert(signature) {
                 let takes_lambda = is_kotlin && library.takes_lambda(&method.type_.arguments);
                 self.add(TypeMember { is_common, takes_lambda, ..listed(method, is_kotlin) });
             }

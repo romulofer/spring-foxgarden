@@ -12,9 +12,10 @@ fn told(body: &str) -> Vec<String> {
     let tree = parser.parse(&source, None).expect("parse");
     assert!(extension_targets(JAVA, &tree, &source, byte).is_empty());
     let written = |CallTarget { owner, name, .. }: CallTarget| {
-        assert_eq!(owner.view == MemberView::Inside, owner.type_name == "Shop", "{owner:?}");
+        let is_by_name = owner.view == MemberView::StaticWithInherited;
+        assert_eq!(is_by_name || owner.view == MemberView::Inside, owner.type_name == "Shop", "{owner:?}");
         let steps: String = owner.steps.iter().map(|step| format!(".{}", step.name)).collect();
-        format!("{}{steps}.{name}", owner.type_name)
+        format!("{}{}{steps}.{name}", if is_by_name { "static " } else { "" }, owner.type_name)
     };
     extension_targets(KOTLIN, &tree, &source, byte).into_iter().map(written).collect()
 }
@@ -42,13 +43,13 @@ fn a_function_is_looked_for_in_the_type_it_is_called_on() {
 
 #[test]
 fn a_value_that_is_called_names_its_invoke() {
-    assert_eq!(told("|http { }"), ["Shop.http", "Http.invoke"]);
-    assert_eq!(told("|http(1)"), ["Shop.http", "Http.invoke"]);
+    assert_eq!(told("|http { }"), ["Shop.http", "static Shop.http", "Http.invoke"]);
+    assert_eq!(told("|http(1)"), ["Shop.http", "static Shop.http", "Http.invoke"]);
     assert_eq!(told("this.|http { }"), ["Shop.http", "Shop.http.invoke"]);
     // A property may have a value to call as well.
     assert_eq!(told("order.|toDto()"), ["Order.toDto", "Order.toDto.invoke"]);
-    assert_eq!(told("|http"), ["Shop.http"]);
-    assert_eq!(told("|http.csrf { }"), ["Shop.http"]);
+    assert_eq!(told("|http"), ["Shop.http", "static Shop.http"]);
+    assert_eq!(told("|http.csrf { }"), ["Shop.http", "static Shop.http"]);
 }
 
 #[test]

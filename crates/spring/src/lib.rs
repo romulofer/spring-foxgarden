@@ -91,6 +91,7 @@ mod temp_path;
 #[cfg(test)]
 mod test_classes;
 mod type_names;
+mod types_around;
 mod type_parameters;
 mod type_signature;
 mod unchecked;

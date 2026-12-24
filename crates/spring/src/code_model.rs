@@ -47,6 +47,7 @@ use crate::lombok_members::{delegates, extended_builder, field_name_constants, g
 use crate::receiver_chain::{Link, before_type_arguments, chain_before, is_after_new};
 use crate::static_members::{nested_types, static_members};
 use crate::type_names::{JAVA_TYPES, KOTLIN_TYPES, TypeKinds, declared_name, starts_with_a_capital, type_path};
+use crate::types_around::{TypeAround, types_around};
 use crate::type_parameters::{bound_around, in_words_of, type_parameters};
 use crate::type_signature::TypeArguments;
 use crate::{JAVA, KOTLIN};
@@ -154,6 +155,12 @@ pub fn type_members(language_id: &str, tree: &Tree, source: &str, type_name: &st
     if view == MemberView::Constructors {
         return constructors(language_id, tree, source, type_name).into_iter().map(method_member).collect();
     }
+    if view == MemberView::InheritedStatic && !hands_down_statics(language_id, tree, source, type_name) {
+        // Of an interface, its constants alone.
+        let own = type_members(language_id, tree, source, type_name, MemberView::Static).into_iter();
+        return own.filter(|member| language_id == JAVA && member.kind != MemberKind::Method).collect();
+    }
+    let view = if matches!(view, MemberView::StaticWithInherited | MemberView::InheritedStatic) { MemberView::Static } else { view };
     let (fields, methods) = match (language_id, view) {
         (JAVA, MemberView::Inside) => (
             fields_in_type(tree, source, type_name, true, true),
@@ -192,6 +199,14 @@ pub fn type_members(language_id: &str, tree: &Tree, source: &str, type_name: &st
         .chain(methods.into_iter().map(method_member))
         .chain(types.into_iter().map(type_member))
         .collect()
+}
+
+/// Whether a subtype has the static methods of `type_name`, or Kotlin's of its
+/// companion. An interface keeps them to itself.
+pub(crate) fn hands_down_statics(language_id: &str, tree: &Tree, source: &str, type_name: &str) -> bool {
+    let types = if language_id == JAVA { &JAVA_TYPES } else { &KOTLIN_TYPES };
+    let declaration = types.find(tree, source, type_name);
+    !declaration.is_some_and(|declaration| declaration.kind() == "interface_declaration" || child_by_kind(declaration, "interface").is_some())
 }
 
 /// The members of the array `Model::type_named` names `Array<Order>`.
@@ -305,7 +320,7 @@ pub fn member_type(language_id: &str, tree: &Tree, source: &str, type_name: &str
     }
     let nested = format!("{type_name}.{}", step.name);
     // Kotlin calls a type to create one.
-    let view = if step.arguments.is_some() { MemberView::Outside } else { MemberView::Static };
+    let view = if step.arguments.is_some() { MemberView::Outside } else { model.by_name() };
     if model.declared(&nested).is_some() {
         return Some(model.receiver(nested, view));
     }
@@ -420,6 +435,12 @@ impl<'a> Model<'a> {
         Some(Self { language_id, types, tree, source, chains_left: Cell::new(MAX_CHAINS), lambdas_left: Cell::new(MAX_LAMBDAS) })
     }
 
+    /// How a type is seen through its own name. Kotlin does not hand down what
+    /// a companion has.
+    fn by_name(&self) -> MemberView {
+        if self.language_id == JAVA { MemberView::StaticWithInherited } else { MemberView::Static }
+    }
+
     /// The type and the members to follow that `links`, read at `byte`, stand
     /// for (`receiver_type`).
     pub fn follow(&self, links: &[Link], byte: usize, values_left: usize) -> Option<ReceiverType> {
@@ -505,7 +526,7 @@ impl<'a> Model<'a> {
             return then(created, &links[at + 1..]);
         }
         if is_type(&links[0]) && links[0].arguments.is_none() {
-            return then(self.receiver(in_package(links[0].name), MemberView::Static), &links[1..]);
+            return then(self.receiver(in_package(links[0].name), self.by_name()), &links[1..]);
         }
         let steps = links.iter().flat_map(|link| self.steps(link, values_left)).collect();
         Some(unqualified(self.owner_of(&links[0], byte, values_left)?, steps))
@@ -523,9 +544,8 @@ impl<'a> Model<'a> {
     /// that, and last the type around. A function that nothing here declares is
     /// one the file imports, by its own name or with others.
     pub fn owner_of(&self, link: &Link, byte: usize, values_left: usize) -> Option<ReceiverType> {
-        let around = || Some(self.receiver(self.type_around(byte)?, MemberView::Inside));
-        let is_declared_around = || self.type_around(byte).is_some_and(|type_name| {
-            let members = type_members(self.language_id, self.tree, self.source, &type_name, MemberView::Inside);
+        let is_declared_around = || self.types_around(byte).iter().any(|type_name| {
+            let members = type_members(self.language_id, self.tree, self.source, type_name, MemberView::Inside);
             members.iter().any(|member| member.name == link.name)
         });
         let imports = imported_paths(self.tree.root_node(), self.source, self.language_id);
@@ -534,60 +554,59 @@ impl<'a> Model<'a> {
         {
             return Some(self.receiver(type_name.to_string(), MemberView::Static));
         }
-        let around = around();
+        let named = |around: &TypeAround| self.types.name_of(around.type_node, self.source);
+        let mut owners = self.around(byte, values_left, |around| {
+            named(around).map(|name| self.receiver(name, MemberView::Inside)).into_iter().collect()
+        });
+        let is_in_a_type = self.type_around(byte).is_some();
         let functions = type_of_imported_functions(&imports, self.language_id);
-        let functions = functions.filter(|_| link.arguments.is_some() || (around.is_none() && self.language_id == KOTLIN));
-        let last = match (around, functions) {
-            (Some(around), Some(functions)) => Some(ReceiverType { library_names: vec![functions], ..around }),
-            (around, functions) => around.or_else(|| functions.map(only)),
-        };
-        ReceiverType::first_of(self.receivers(byte, values_left).into_iter().map(|(this, _)| this).chain(last).collect())
+        if let Some(functions) = functions.filter(|_| link.arguments.is_some() || (!is_in_a_type && self.language_id == KOTLIN)) {
+            // With the last of the types, whose members come first.
+            match owners.last_mut().filter(|last| is_in_a_type && last.in_this_file && last.library_names.is_empty()) {
+                Some(last) => last.library_names.push(functions),
+                None => owners.push(only(functions)),
+            }
+        }
+        ReceiverType::first_of(owners)
     }
 
     /// What a name written alone at `byte` may be a member of, the nearest
-    /// first: what `this` is there and around it, and last the type around. An
-    /// object made in place (`new Task() { }`) has what is around it too.
+    /// first: what `this` is there, then the type around, then the same around
+    /// that type. Of a type that no value is there of, what it has without one.
     pub fn implicit_receivers(&self, byte: usize) -> Vec<ReceiverType> {
-        let node = self.tree.root_node().named_descendant_for_byte_range(byte, byte);
-        let nearest = node.and_then(|node| self.types.around(node));
-        let mut types = Vec::new();
-        for type_node in std::iter::successors(nearest, |type_node| self.types.around(type_node.parent()?)) {
-            types.push(type_node);
-            if !matches!(type_node.kind(), "object_creation_expression" | "object_literal" | "enum_constant" | "enum_entry") {
-                break;
-            }
-        }
-        let mut place = Some(byte);
-        let of_types = types.into_iter().filter_map(|type_node| {
-            let is_static = self.is_in_a_static_member(place.replace(type_node.start_byte())?);
-            let view = if is_static { MemberView::Static } else { MemberView::Inside };
-            Some(self.receiver(self.types.name_of(type_node, self.source)?, view))
-        });
-        self.receivers(byte, MAX_VALUES).into_iter().map(|(this, _)| this).chain(of_types).collect()
-    }
-
-    /// Whether `byte` is in a method, a field or a block of a Java type that no
-    /// value of the type has.
-    fn is_in_a_static_member(&self, byte: usize) -> bool {
-        let node = self.tree.root_node().named_descendant_for_byte_range(byte, byte).filter(|_| self.language_id == JAVA);
-        let mut around = std::iter::successors(node, |node| node.parent());
-        let member = around.find(|node| {
-            matches!(node.kind(), "method_declaration" | "field_declaration" | "static_initializer" | "constructor_declaration")
-        });
-        member.is_some_and(|member| {
-            let modifiers = child_by_kind(member, "modifiers").map(|modifiers| &self.source[modifiers.byte_range()]);
-            member.kind() == "static_initializer" || modifiers.is_some_and(|written| written.split_whitespace().any(|word| word == "static"))
+        let named = |around: &TypeAround, view| Some(self.receiver(self.types.name_of(around.type_node, self.source)?, view));
+        self.around(byte, MAX_VALUES, |around| {
+            let of_value = around.has_value.then(|| named(around, MemberView::Inside)).flatten();
+            of_value.into_iter().chain(named(around, MemberView::StaticWithInherited)).collect()
         })
     }
 
-    /// What `this` may be at `byte` before it is the type around, the nearest
-    /// first, and whether each is one for certain.
-    fn receivers(&self, byte: usize, values_left: usize) -> Vec<(ReceiverType, bool)> {
-        let node = self.tree.root_node().named_descendant_for_byte_range(byte, byte).filter(|_| self.language_id == KOTLIN);
-        let left = self.lambdas_left.get();
+    /// What `this` is at `byte` and around it, the nearest first, with what
+    /// `of_type` gives for each type around in its place.
+    fn around(&self, byte: usize, values_left: usize, of_type: impl Fn(&TypeAround) -> Vec<ReceiverType>) -> Vec<ReceiverType> {
+        let Some(node) = self.tree.root_node().named_descendant_for_byte_range(byte, byte) else { return Vec::new() };
+        let types = types_around(self.language_id, self.types, node, self.source);
         let mut asked = 0;
+        let mut all = Vec::new();
+        for around in &types {
+            all.extend(self.receivers(around.seen_from, &mut asked, values_left).into_iter().map(|(this, _)| this));
+            all.extend(of_type(around));
+        }
+        // An extension's or a lambda's outside of any type.
+        let outermost = types.last().map_or(Some(node), |around| around.type_node.parent());
+        let outermost = outermost.map(|node| self.receivers(node, &mut asked, values_left)).unwrap_or_default();
+        all.extend(outermost.into_iter().map(|(this, _)| this));
+        all
+    }
+
+    /// What `this` may be at `node` before it is the type around, the nearest
+    /// first, and whether each is one for certain. `asked` counts the lambdas
+    /// looked at for one answer.
+    fn receivers(&self, node: Node<'a>, asked: &mut usize, values_left: usize) -> Vec<(ReceiverType, bool)> {
+        let left = self.lambdas_left.get();
         let mut receivers = Vec::new();
-        for this in node.map(|node| this_kotlin(node, self.source)).unwrap_or_default() {
+        let all = if self.language_id == KOTLIN { this_kotlin(node, self.source) } else { Vec::new() };
+        for this in all {
             let is_certain = !matches!(this, This::Given(_));
             let found = match this {
                 This::Extended(extended) => {
@@ -596,8 +615,8 @@ impl<'a> Model<'a> {
                 }
                 This::Value(value) => self.value_type(value, values_left),
                 This::Given(call) => {
-                    asked += 1;
-                    let Some(left) = left.checked_sub(asked) else { continue };
+                    *asked += 1;
+                    let Some(left) = left.checked_sub(*asked) else { continue };
                     self.lambdas_left.set(left);
                     self.this_given_by(&call, values_left)
                 }
@@ -1067,9 +1086,8 @@ impl<'a> Model<'a> {
     /// The type `byte` sits in and those around it, the nearest first.
     pub fn types_around(&self, byte: usize) -> Vec<String> {
         let node = self.tree.root_node().named_descendant_for_byte_range(byte, byte);
-        let nearest = node.and_then(|node| self.types.around(node));
-        let all = std::iter::successors(nearest, |type_node| self.types.around(type_node.parent()?));
-        all.filter_map(|type_node| self.types.name_of(type_node, self.source)).collect()
+        let all = node.map(|node| types_around(self.language_id, self.types, node, self.source)).unwrap_or_default();
+        all.into_iter().filter_map(|around| self.types.name_of(around.type_node, self.source)).collect()
     }
 
     /// The type arguments written after the name of `link`, none for `<>`.
@@ -1080,7 +1098,8 @@ impl<'a> Model<'a> {
     /// What `this` is at `byte`.
     fn this(&self, byte: usize, values_left: usize) -> Option<ReceiverType> {
         let mut all = Vec::new();
-        for (this, is_certain) in self.receivers(byte, values_left) {
+        let node = self.tree.root_node().named_descendant_for_byte_range(byte, byte)?;
+        for (this, is_certain) in self.receivers(node, &mut 0, values_left) {
             all.push(this);
             if is_certain {
                 return ReceiverType::first_of(all);
@@ -1269,7 +1288,7 @@ impl<'a> Model<'a> {
         let mut type_name = declared.unwrap_or_else(|| if path == name { self.imported(&path) } else { path });
         let mut steps = Vec::new();
         // A constant can be imported by its own name as well as a type.
-        if view == MemberView::Static
+        if matches!(view, MemberView::Static | MemberView::StaticWithInherited)
             && !in_this_file
             && let Some((first, rest)) = type_name.split_once('.')
         {

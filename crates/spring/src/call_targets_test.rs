@@ -17,6 +17,7 @@ fn told(language_id: &str, marked: &str) -> Vec<String> {
         let steps: String = target.owner.steps.iter().map(|step| format!(".{}", step.name)).collect();
         match target.owner.view {
             MemberView::Constructors => format!("new {}{steps}", target.owner.type_name),
+            MemberView::StaticWithInherited if language_id == KOTLIN => format!("static {}{steps}.{}", target.owner.type_name, target.name),
             _ => format!("{}{steps}.{}", target.owner.type_name, target.name),
         }
     };
@@ -47,10 +48,10 @@ fn a_java_call_is_of_a_method_of_what_comes_before_it() {
 #[test]
 fn a_call_on_nothing_is_of_a_type_around() {
     assert_eq!(java("add(|);"), ["Shop.Inner.add", "Shop.add"]);
-    assert_eq!(kotlin("add(|)"), ["Shop.add"]);
+    assert_eq!(kotlin("add(|)"), ["Shop.add", "static Shop.add"]);
     // Of what `this` is there first.
-    assert_eq!(kotlin("order.apply { add(|) }"), ["Order.add", "Shop.add"]);
-    assert_eq!(kotlin("order.edit { add(|) }"), ["Order.edit.add", "Shop.add"]);
+    assert_eq!(kotlin("order.apply { add(|) }"), ["Order.add", "Shop.add", "static Shop.add"]);
+    assert_eq!(kotlin("order.edit { add(|) }"), ["Order.edit.add", "Shop.add", "static Shop.add"]);
 }
 
 #[test]
@@ -58,7 +59,7 @@ fn a_constructor_is_called_by_its_type() {
     assert_eq!(java("new Order(|);"), ["new Order"]);
     assert_eq!(java("new Inner(|);"), ["new Shop.Inner"]);
     assert_eq!(java("new java.util.ArrayList<>(|);"), ["new ArrayList"]);
-    assert_eq!(kotlin("Order(|)"), ["new Order", "Shop.Order"]);
+    assert_eq!(kotlin("Order(|)"), ["new Order", "Shop.Order", "static Shop.Order"]);
     assert_eq!(kotlin("shop.Order(|)").first().map(String::as_str), Some("new Order"));
     assert_eq!(told(JAVA, "class A extends B { A() { this(|); } }"), ["new A"]);
     assert_eq!(told(JAVA, "class A extends B { A() { super(|); } }"), ["new B"]);

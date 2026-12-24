@@ -209,8 +209,8 @@ fn a_java_type_name_lists_its_static_members() {
     let tree = java(source);
     let byte = source.find("inside").unwrap();
     let receiver = |name: &str| receiver_type(JAVA, &tree, source, byte, name).map(|r| (r.type_name, r.view, r.in_this_file));
-    assert_eq!(receiver("Foo"), Some(("Foo".to_string(), MemberView::Static, true)));
-    assert_eq!(receiver("Elsewhere"), Some(("Elsewhere".to_string(), MemberView::Static, false)));
+    assert_eq!(receiver("Foo"), Some(("Foo".to_string(), MemberView::StaticWithInherited, true)));
+    assert_eq!(receiver("Elsewhere"), Some(("Elsewhere".to_string(), MemberView::StaticWithInherited, false)));
     assert_eq!(receiver("Shadow"), Some(("Bar".to_string(), MemberView::Outside, false)));
     assert_eq!(names(&type_members(JAVA, &tree, source, "Foo", MemberView::Static)), ["count"]);
 }
@@ -439,9 +439,9 @@ fn a_nested_type_is_found_through_the_types_before_it() {
     let source = "class Shop {\n    int stock;\n    class Item { void run() { Order.Line.x; a.b.Order.Line.Kind.x; Shop.Item.x; Shop.this.x; Shop.item.x; } }\n}\n";
     let resolved = |written: &str| qualified(JAVA, source, written);
     let answer = |name: &str, file: &str, view, here| Some((name.to_string(), file.to_string(), view, here));
-    assert_eq!(resolved("Order.Line."), answer("Order.Line", "Order", MemberView::Static, false));
-    assert_eq!(resolved("a.b.Order.Line.Kind."), answer("Order.Line.Kind", "Order", MemberView::Static, false));
-    assert_eq!(resolved("Shop.Item."), answer("Shop.Item", "Shop", MemberView::Static, true));
+    assert_eq!(resolved("Order.Line."), answer("Order.Line", "Order", MemberView::StaticWithInherited, false));
+    assert_eq!(resolved("a.b.Order.Line.Kind."), answer("Order.Line.Kind", "Order", MemberView::StaticWithInherited, false));
+    assert_eq!(resolved("Shop.Item."), answer("Shop.Item", "Shop", MemberView::StaticWithInherited, true));
     assert_eq!(resolved("Shop.this."), answer("Shop", "Shop", MemberView::Inside, true));
     assert_eq!(resolved("Shop.item."), None);
 }
@@ -856,7 +856,10 @@ fn this_in_a_kotlin_lambda_is_what_the_projects_function_gives_it() {
         ("paint { listOf(1).forEach { dark.y } }", Some("Shop")),
         ("paint { color.apply { this.y } }", Some("Shop.Color")),
         ("paint { this@Shop.y }", Some("Shop")),
-        ("val x = object : Any() {\n fun a() { paint { find().y } }\n }", None),
+        // From an object made in place, and what is around it.
+        ("val x = object : Any() {\n fun a() { paint { find().y } }\n }", Some("Shop")),
+        ("paint {\n val x = object : Any() {\n fun a() { dark.y }\n }\n }", Some("Shop")),
+        ("paint {\n val x = object : Any() {\n fun a() { this.dark.y }\n }\n }", None),
     ] {
         let found = followed_in(KOTLIN, shop, body);
         assert_eq!(found.as_deref(), expected, "{body}");
