@@ -1,5 +1,12 @@
 use super::*;
 
+/// The names on the way to a variable, those the debugger may use for the same
+/// step with a `/` between, after a `=` when the first is an expression.
+fn shown(path: DebugVariablePath) -> String {
+    let names: Vec<String> = path.steps.iter().map(|step| step.names.join("/")).collect();
+    format!("{}{}", if path.is_evaluated { "= " } else { "" }, names.join("."))
+}
+
 /// The path of the variable at `|` in `source`, with the program paused on the
 /// line that ends in `// paused`.
 fn path_at(source: &str) -> Option<String> {
@@ -11,7 +18,7 @@ fn path_at(source: &str) -> Option<String> {
     parser.set_language(&tree_sitter_java::LANGUAGE.into()).expect("a bundled grammar must load");
     let tree = parser.parse(&source, None).expect("parse");
     assert!(!tree.root_node().has_error(), "{source}");
-    debug_variable_path(crate::JAVA, &tree, &source, byte, paused).map(|path| path.join("."))
+    debug_variable_path(crate::JAVA, &tree, &source, byte, paused).map(shown)
 }
 
 fn in_method(body: &str) -> Option<String> {
@@ -48,7 +55,8 @@ fn what_needs_a_call_or_is_no_variable_has_no_path() {
     assert_eq!(in_method("print(|Status.ACTIVE); // paused"), None);
     assert_eq!(in_method("print(Status.|ACTIVE); // paused"), None);
     assert_eq!(in_method("print(super.|last); // paused"), None);
-    assert_eq!(in_method("print(Shop.|this); // paused"), None);
+    assert_eq!(in_method("print(Shop.|this); // paused").as_deref(), Some("this"));
+    assert_eq!(in_method("print(Mall.|this); // paused"), None);
     assert_eq!(in_method("|Order other = order; // paused"), None);
     assert_eq!(in_method("run(order::|save); // paused"), None);
     assert_eq!(in_method("run(|order::save); // paused").as_deref(), Some("order"));
@@ -56,11 +64,63 @@ fn what_needs_a_call_or_is_no_variable_has_no_path() {
     assert_eq!(in_method("print(1); // paused\n// the |order"), None);
 }
 
+/// A class with `static` fields around `members`.
+fn with_statics(members: &str) -> Option<String> {
+    path_at(&format!("class Shop {{\n  static int count;\n  static Order first;\n  static String title;\n  static int[] sizes;\n  static final int LIMIT = -5;\n  static final Integer BOXED = 5;\n  static final int LATE = find();\n{members}\n}}\n"))
+}
+
 #[test]
-fn a_static_field_is_not_in_the_object() {
-    assert_eq!(in_method("print(|count); // paused"), None);
-    assert_eq!(path_at("enum E { |A; void m() {\nprint(1); // paused\n} }"), None);
-    assert_eq!(path_at("enum E { A; void m() {\nprint(|A); // paused\n} }"), None);
+fn a_static_field_is_evaluated_without_running_a_to_string() {
+    let in_method = |code: &str| with_statics(&format!("static void sell(int size) {{\n{code}\n}}"));
+    let held = |field: &str| Some(format!("= java.util.stream.Stream.of((Object) {field}).toArray().0"));
+    assert_eq!(in_method("print(|count); // paused").as_deref(), Some("= count"));
+    assert_eq!(in_method("print(Shop.|count); // paused").as_deref(), Some("= Shop.count"));
+    assert_eq!(in_method("print(|title); // paused").as_deref(), Some("= title"));
+    assert_eq!(in_method("print(|first); // paused"), held("first"));
+    assert_eq!(in_method("print(|sizes); // paused"), held("sizes"));
+    assert_eq!(in_method("print(|BOXED); // paused"), held("BOXED"));
+    assert_eq!(in_method("print(first.|id); // paused"), held("first").map(|path| path + ".id"));
+    assert_eq!(in_method("print(Shop.first.|id); // paused"), held("Shop.first").map(|path| path + ".id"));
+    assert_eq!(in_method("print(Shop.|size); // paused"), None, "a parameter's name");
+    assert_eq!(in_method("int count = 1;\nprint(|count); // paused").as_deref(), Some("count"));
+}
+
+/// Naming a field of a class that no code has used yet runs its initializers.
+#[test]
+fn a_static_field_is_evaluated_only_where_its_class_is_initialized() {
+    let nested = |modifiers: &str, name: &str| with_statics(&format!("{modifiers} class Desk {{ void go() {{\nprint({name}); // paused\n}} }}"));
+    assert_eq!(nested("", "|count").as_deref(), Some("= count"), "its object is held by one of the outer class");
+    assert_eq!(nested("static", "|count"), None);
+    assert_eq!(nested("static", "Shop.|count"), None);
+    assert_eq!(nested("static", "|LIMIT").as_deref(), Some("= (int) -5"));
+    assert_eq!(nested("static", "|LATE"), None);
+    assert_eq!(nested("static", "|BOXED"), None);
+    let anonymous = "static Task task() { return new Task() { public void go() {\nprint(|count); // paused\n} }; }";
+    assert_eq!(with_statics(anonymous).as_deref(), Some("= count"));
+    let beside = |field: &str| with_statics(&format!("static class Desk {{ static int open; static final String NAME = \"d\"; }}\nvoid go() {{\nprint(Desk.|{field}); // paused\n}}"));
+    assert_eq!(beside("open"), None);
+    assert_eq!(beside("NAME").as_deref(), Some("= (String) \"d\""));
+    let in_enum = "enum E { A; static class Desk { void go() {\nprint(|A); // paused\n} } }";
+    assert_eq!(path_at(in_enum), None);
+}
+
+#[test]
+fn an_enums_constants_are_static_fields_of_it() {
+    let held = Some("= java.util.stream.Stream.of((Object) A).toArray().0");
+    assert_eq!(path_at("enum E { A; void m() {\nprint(|A); // paused\n} }").as_deref(), held);
+    assert_eq!(path_at("enum E { |A; void m() {\nprint(1); // paused\n} }"), None, "its declaration");
+    let body = "enum E { A { void m() {\nprint(|size); // paused\n} }; int size; }";
+    assert_eq!(path_at(body).as_deref(), Some("this.size"), "the constant is an object of the enum");
+}
+
+#[test]
+fn an_arrays_length_is_how_many_elements_it_has() {
+    assert_eq!(element_count(crate::JAVA, "int[]", 0, "length").as_deref(), Some("int"));
+    assert_eq!(element_count(crate::JAVA, "Rope", 0, "length"), None, "a field of its own");
+    assert_eq!(element_count(crate::JAVA, "ArrayList", 3, "size"), None, "Java calls that one");
+    assert_eq!(element_count(crate::KOTLIN, "Order[]", 0, "size").as_deref(), Some("int"));
+    assert_eq!(element_count(crate::KOTLIN, "ArrayList", 3, "size").as_deref(), Some("int"));
+    assert_eq!(element_count(crate::KOTLIN, "Shop", 0, "size"), None);
 }
 
 #[test]
@@ -104,6 +164,48 @@ fn an_anonymous_class_has_its_own_this() {
 }
 
 #[test]
+fn an_inner_object_leads_to_the_one_around_it() {
+    let inner = |name: &str| path_at(&format!("class A {{\n  int size;\n  class B {{\n    int left;\n    class C {{ void go() {{\n      print({name}); // paused\n    }} }}\n  }}\n}}"));
+    assert_eq!(inner("|left").as_deref(), Some("this.this$1.left"));
+    assert_eq!(inner("|size").as_deref(), Some("this.this$1.this$0.size"));
+    assert_eq!(inner("A.this.|size").as_deref(), Some("this.this$1.this$0.size"));
+    assert_eq!(inner("B.|this").as_deref(), Some("this.this$1"));
+    assert_eq!(inner("C.|this").as_deref(), Some("this"));
+
+    let anonymous = |modifiers: &str| path_at(&format!("class A {{\n  int size;\n  {modifiers} void a() {{\n    run(new Task() {{ public void go() {{\n      print(|size); // paused\n    }} }});\n  }}\n}}"));
+    assert_eq!(anonymous("").as_deref(), Some("this.this$0.size"));
+    assert_eq!(anonymous("static"), None, "there is no object around it");
+    let nested = "class A {\n  static class B {\n    int size;\n    class C { void go() {\n      print(|size); // paused\n    } }\n  }\n}";
+    assert_eq!(path_at(nested).as_deref(), Some("this.this$0/this$1.size"), "javac's name and Eclipse's");
+    let of_static = "class A {\n  int size;\n  static class B { void go() {\n    print(|size); // paused\n  } }\n}";
+    assert_eq!(path_at(of_static), None);
+}
+
+#[test]
+fn an_object_made_in_a_method_has_copies_of_its_variables() {
+    let source = |code: &str| format!("class A {{\n  void a(Order order) {{\n    run(new Task() {{ public void go(int at) {{\n      {code} // paused\n    }} }});\n  }}\n}}");
+    assert_eq!(path_at(&source("print(order.|id);")).as_deref(), Some("this.val$order.id"));
+    assert_eq!(path_at(&source("print(|at);")).as_deref(), Some("at"));
+    assert_eq!(path_at(&source("each(it -> print(|order));")).as_deref(), Some("this.val$order"));
+    let lambda = "class A {\n  void a(Order order) {\n    run(() -> {\n      print(|order); // paused\n    });\n  }\n}";
+    assert_eq!(path_at(lambda).as_deref(), Some("order"), "a lambda's frame lists it");
+}
+
+/// Only the running program tells what a superclass from a library declares.
+#[test]
+fn what_an_inner_object_may_have_inherited_is_told_from_what_is_around_it() {
+    let source = "class A {\n  int size;\n  void a(Order order) {\n    run(new Task() { public void go() {\n      print(size + order); // paused\n    } });\n  }\n}";
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&tree_sitter_java::LANGUAGE.into()).expect("a bundled grammar must load");
+    let tree = parser.parse(source, None).expect("parse");
+    let paused = source.find("print").unwrap();
+    for (name, written) in [("size +", "size"), ("order);", "order")] {
+        let path = debug_variable_path(crate::JAVA, &tree, source, source.find(name).unwrap(), paused).unwrap();
+        assert_eq!((path.steps[1].written.as_str(), path.steps[1].unless_beside.as_deref()), (written, Some(written)));
+    }
+}
+
+#[test]
 fn a_records_component_is_its_field() {
     let source = "record Point(int x, int y) {\n  int sum() {\n    return |x + y; // paused\n  }\n}";
     assert_eq!(path_at(source).as_deref(), Some("this.x"));
@@ -119,6 +221,6 @@ fn each_language_is_read_by_its_own_grammar() {
     let tree = parser.parse(source, None).expect("parse");
     let byte = source.rfind("order").unwrap();
     let path_in = |language: &str| debug_variable_path(language, &tree, source, byte, byte);
-    assert_eq!(path_in(crate::KOTLIN), Some(vec!["order".to_string()]));
+    assert_eq!(path_in(crate::KOTLIN), Some(DebugVariablePath::listed(["order"])));
     assert_eq!(path_in("python"), None);
 }

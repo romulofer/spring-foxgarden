@@ -28,7 +28,7 @@ use std::process::Command;
 
 use fg_extension::{
     AnalyzerFinding, CallTarget, Capability, CommentTokens, AnalyzerRun, BuildProblem, BuildTask, BuildToolHandle, CodeGeneration, CommandSpec, ConfigProperty, Contributions, CoverageReport,
-    ArchiveKind, CompanionFile, Extension, ExtensionManifest, FileIcon, LatestVersionSource, ServerInstall, GrammarContribution, GrammarSource, DocStub, HttpRoute, ImportCandidate, ImportEdit, Snippet, InstalledRuntime, LanguageContribution,
+    ArchiveKind, CompanionFile, DebugVariablePath, Extension, ExtensionManifest, FileIcon, LatestVersionSource, ServerInstall, GrammarContribution, GrammarSource, DocStub, HttpRoute, ImportCandidate, ImportEdit, Snippet, InstalledRuntime, LanguageContribution,
     DebugAdapterContribution, DebugAttach, DebugTarget, HostRuntime, LanguageId, LanguageServerContribution, MemberStep, MemberView, NodeKinds, ProjectRelease, ReceiverType, ResolvedServerStart,
     RunSpec, RunTarget, ScaffoldSpec, ServerStartContext, TestCase, TestFailureLocation, TypeDeclaration, TypeFields, TypeLibrary,
     FreeMember, ProjectFix, TakenLambda, TypeMember, VirtualDocuments, CURRENT_SCHEMA_VERSION, ProfileRequest,
@@ -678,8 +678,12 @@ impl Extension for SpringExtension {
         source: &str,
         byte: usize,
         paused_byte: usize,
-    ) -> Option<Vec<String>> {
+    ) -> Option<DebugVariablePath> {
         debug_variables::debug_variable_path(language_id, tree, source, byte, paused_byte)
+    }
+
+    fn debug_element_count(&self, language_id: &str, kind: &str, elements: usize, name: &str) -> Option<String> {
+        debug_variables::element_count(language_id, kind, elements, name)
     }
 
     fn debug_source_names(&self, language_id: &str, path: &Path, source: &str) -> Vec<String> {

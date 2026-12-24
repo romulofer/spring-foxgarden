@@ -12,7 +12,10 @@ fn path_at(marked: &str) -> Option<String> {
     parser.set_language(&crate::kotlin_grammar::LANGUAGE.into()).unwrap();
     let tree = parser.parse(&source, None).unwrap();
     assert!(!tree.root_node().has_error(), "{source}");
-    variable_path(&tree, &source, byte, paused).map(|path| path.join("."))
+    variable_path(&tree, &source, byte, paused).map(|path| {
+        let names: Vec<String> = path.steps.iter().map(|step| step.names.join("/")).collect();
+        names.join(".")
+    })
 }
 
 /// `body` in a method of a class with the properties `last` and `items`, of
@@ -41,6 +44,11 @@ fn a_property_is_reached_through_this_whether_declared_or_inherited() {
         ("print(this.|items) // paused", "this.items"),
         ("print(|inherited) // paused", "this.inherited"),
         ("print(|this) // paused", "this"),
+        ("print(\"$|this\") // paused", "this"),
+        ("print(\"$|items\") // paused", "this.items"),
+        ("print(|this@Shop) // paused", "this"),
+        ("print(this@|Shop) // paused", "this"),
+        ("print(this@Shop.|items) // paused", "this.items"),
         ("print(last.|id) // paused", "this.last.id"),
         ("print(limit?.customer.|name) // paused", "limit.customer.name"),
         ("print(|last.save()) // paused", "this.last"),
@@ -57,7 +65,7 @@ fn what_needs_a_call_or_is_no_variable_has_no_path() {
         "print(find().|id) // paused",
         "print(|Status.ACTIVE) // paused",
         "print(super.|last) // paused",
-        "print(|this@Shop) // paused",
+        "print(|this@Mall) // paused",
         "save(|limit = 1) // paused",
         "print(1 |shl 2) // paused",
         "items.forEach { return@|forEach } // paused",
@@ -84,6 +92,7 @@ fn an_extension_functions_this_is_what_it_extends() {
     let in_extension = |body: &str| path_at(&format!("fun Order.toDto(limit: Int) {{\n  {body}\n}}\n"));
     assert_eq!(in_extension("print(|this) // paused").as_deref(), Some("this@toDto"));
     assert_eq!(in_extension("print(|id) // paused").as_deref(), Some("this@toDto.id"));
+    assert_eq!(in_extension("print(this@toDto.|id) // paused").as_deref(), Some("this@toDto.id"));
     assert_eq!(in_extension("print(|limit) // paused").as_deref(), Some("limit"));
     // In a class the name may be of either `this`.
     let in_class = |name: &str| path_at(&format!("class A {{\n  val id = 1\n  fun Order.toDto() {{\n    print({name}) // paused\n  }}\n}}\n"));
@@ -99,4 +108,34 @@ fn another_functions_variable_of_the_same_name_is_not_this_frames() {
     assert_eq!(path_at(&source("fun b() { print(|size) }")), None, "the frame's `size` is its parameter");
     let nested = "class A {\n  val task = object : Task {\n    val left = 1\n    fun go() { print(|left) }\n  }\n  fun a() {\n    print(1) // paused\n  }\n}\n";
     assert_eq!(path_at(nested), None, "another object's");
+}
+
+#[test]
+fn an_inner_object_leads_to_the_one_around_it() {
+    let inner = |modifiers: &str, name: &str| {
+        path_at(&format!("class A(val size: Int) {{\n  {modifiers} class B {{\n    val left = 1\n    fun go() {{\n      print({name}) // paused\n    }}\n  }}\n}}\n"))
+    };
+    assert_eq!(inner("inner", "|left").as_deref(), Some("this.left"));
+    assert_eq!(inner("inner", "|size").as_deref(), Some("this.this$0.size"));
+    assert_eq!(inner("inner", "this@A.|size").as_deref(), Some("this.this$0.size"));
+    assert_eq!(inner("inner", "|this@A").as_deref(), Some("this.this$0"));
+    assert_eq!(inner("private inner", "|this@B").as_deref(), Some("this"));
+    assert_eq!(inner("private", "|this@A"), None, "it has no object around it");
+
+    let object = |function: &str, name: &str| {
+        path_at(&format!("class A(val size: Int) {{\n  {function} {{\n    run(object : Task {{\n      override fun go(at: Int) {{\n        print({name}) // paused\n      }}\n    }})\n  }}\n}}\n"))
+    };
+    assert_eq!(object("fun a(limit: Int)", "|size").as_deref(), Some("this.this$0.size"));
+    assert_eq!(object("fun a(limit: Int)", "|limit").as_deref(), Some("this.$limit"));
+    assert_eq!(object("fun a(limit: Int)", "\"$|limit ${size}\"").as_deref(), Some("this.$limit"));
+    assert_eq!(object("fun a(limit: Int)", "|at").as_deref(), Some("at"));
+    assert_eq!(object("fun Order.a(limit: Int)", "|size"), None, "the order may have one too");
+    assert_eq!(object("fun Order.a(limit: Int)", "|limit").as_deref(), Some("this.$limit"));
+}
+
+#[test]
+fn a_variable_an_object_can_change_is_not_a_copy() {
+    let source = |keyword: &str| format!("fun a() {{\n  {keyword} sum = 0\n  run(object : Task {{\n    override fun go() {{\n      print(|sum) // paused\n    }}\n  }})\n}}\n");
+    assert_eq!(path_at(&source("val")).as_deref(), Some("this.$sum"));
+    assert_eq!(path_at(&source("var")), None);
 }
