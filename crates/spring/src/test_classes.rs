@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::class_file::{ABSTRACT, INTERFACE, PUBLIC, STATIC, SYNTHETIC, VARARGS};
 
-/// The class of `java`, a line `[interface] <name> [signature]`, then one for
+/// The class of `java`, a line `[hidden] [interface] <name> [signature]`, then one for
 /// each member: `[static] [abstract] [private] [varargs] [synthetic] <name> <signature>`,
 /// where the signature of a method starts with `(` or `<`, and `type <name>`
 /// for a type declared inside.
@@ -14,7 +14,8 @@ pub(crate) fn class(java: &str) -> Vec<u8> {
     let mut constants = Constants::default();
     let mut lines = java.trim().lines().map(str::trim);
     let head: Vec<&str> = lines.next().unwrap().split(' ').collect();
-    let (is_interface, head) = if head[0] == "interface" { (true, &head[1..]) } else { (false, &head[..]) };
+    let (is_public, head) = if head[0] == "hidden" { (false, &head[1..]) } else { (true, &head[..]) };
+    let (is_interface, head) = if head[0] == "interface" { (true, &head[1..]) } else { (false, head) };
     let name = head[0];
     let (mut fields, mut methods, mut nested) = (Vec::new(), Vec::new(), Vec::new());
     for line in lines {
@@ -47,7 +48,7 @@ pub(crate) fn class(java: &str) -> Vec<u8> {
     }
 
     let mut body = Vec::new();
-    let access = PUBLIC | if is_interface { INTERFACE } else { 0 };
+    let access = if is_public { PUBLIC } else { 0 } | if is_interface { INTERFACE } else { 0 };
     let superclass = if name == "java/lang/Object" { 0 } else { constants.class("java/lang/Object") };
     for number in [access, constants.class(name), superclass, 0] {
         body.extend(number.to_be_bytes());

@@ -10,11 +10,15 @@ use std::path::{Path, PathBuf};
 
 use flate2::read::DeflateDecoder;
 
+use crate::class_names::is_offered;
+
 #[derive(Default)]
 pub(crate) struct JarIndex {
     jars: Vec<PathBuf>,
     /// By `name`. Of one that several jars have, the first jar's comes first.
     classes: Vec<Entry>,
+    /// Those a file may import, until they are taken.
+    names: Vec<String>,
 }
 
 struct Entry {
@@ -66,13 +70,18 @@ impl JarIndex {
                 continue;
             }
             let number = index.jars.len() as u32;
-            let Some(found) = entries(&jar, number, &class_name) else { continue };
+            let Some(found) = entries(&jar, number, &class_name, &mut index.names) else { continue };
             index.classes.extend(found);
             index.jars.push(jar);
         }
         index.classes.sort_by_key(|entry| (entry.name, entry.jar));
         index.classes.shrink_to_fit();
         index
+    }
+
+    /// The names of the classes a file may import, which it keeps no longer.
+    pub fn take_names(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.names)
     }
 
     /// The class file of `class_name`, `java/util/Map$Entry`.
@@ -91,8 +100,8 @@ fn hash(name: &str) -> u64 {
 }
 
 /// What `jar`'s table of contents says of its classes, each named by
-/// `class_name`.
-fn entries(jar: &Path, number: u32, class_name: impl Fn(&str) -> Option<String>) -> Option<Vec<Entry>> {
+/// `class_name`. Adds to `names` those a file may import.
+fn entries(jar: &Path, number: u32, class_name: impl Fn(&str) -> Option<String>, names: &mut Vec<String>) -> Option<Vec<Entry>> {
     let mut file = File::open(jar).ok()?;
     let length = file.metadata().ok()?.len();
     // The end record, followed by a comment of up to 64 KB.
@@ -116,6 +125,9 @@ fn entries(jar: &Path, number: u32, class_name: impl Fn(&str) -> Option<String>)
                 compressed_size: u32_at(&table, at + 20)?,
                 is_compressed: length(10)? != 0,
             });
+            if is_offered(&name) {
+                names.push(name);
+            }
         }
         at += ENTRY_SIZE + name_length + extra + comment;
     }

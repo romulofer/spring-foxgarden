@@ -6,18 +6,22 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use fg_extension::{MemberKind, MemberStep, MemberView, TypeLibrary, TypeMember};
+use fg_extension::{FreeMember, MemberKind, MemberStep, MemberView, TypeLibrary, TypeMember, Visibility, match_name};
 
 use crate::KOTLIN;
 use crate::call_types::{self, Callee, Types};
 use crate::class_file::{
     self, ABSTRACT, ANNOTATION, ClassFile, ENUM, FINAL, INTERFACE, Member, PROTECTED, PUBLIC, STATIC, SYNTHETIC, VARARGS,
 };
+use crate::class_names::ClassNames;
+use crate::declared_types::type_named;
 use crate::jar_index::JarIndex;
 use crate::java_settings::{JavaSettings, jdk_major};
 use crate::jimage::JImage;
-use crate::kotlin_library::KotlinLibrary;
+use crate::kotlin_library::{self, KotlinLibrary};
+use crate::kotlin_metadata::Callable;
 use crate::kotlin_names::{in_java, shown_in_kotlin};
+use crate::kotlin_view::member_of;
 use crate::imported_functions::imported_from;
 use crate::library_types::{UNKNOWN, is_kotlins_own, name_and_arguments, without_wildcard};
 use crate::type_names::starts_with_a_capital;
@@ -44,6 +48,9 @@ pub(crate) struct JvmLibrary {
     kotlin: Option<KotlinLibrary>,
     /// The classes asked for so far, by their files' names.
     known: Mutex<HashMap<String, Option<Arc<ClassFile>>>>,
+    names: ClassNames,
+    /// Whether each class asked about can be used from any package.
+    public: Mutex<HashMap<String, bool>>,
 }
 
 /// A class with what its type parameters stand for.
@@ -69,13 +76,19 @@ impl JvmLibrary {
             Some(home) => vec![home],
             None => jdk_homes(),
         };
-        let jdk = open_jdk(&homes, release);
-        let jars = JarIndex::of_jars(classpath.iter().filter(|entry| entry.is_file()).cloned());
+        let mut jdk = open_jdk(&homes, release);
+        let mut jars = JarIndex::of_jars(classpath.iter().filter(|entry| entry.is_file()).cloned());
         if matches!(jdk, Jdk::Missing) && classpath.is_empty() {
             return None;
         }
         let kotlin = KotlinLibrary::open(classpath);
-        Some(Self { jdk, jars, kotlin, known: Mutex::default() })
+        let of_jdk = match &mut jdk {
+            Jdk::Image(image) => image.names(),
+            Jdk::Jar(jar) => jar.take_names(),
+            Jdk::Missing => Vec::new(),
+        };
+        let names = ClassNames::new(of_jdk, jars.take_names());
+        Some(Self { jdk, jars, kotlin, known: Mutex::default(), names, public: Mutex::default() })
     }
 
     /// The class of `class_name`, `java/util/Map$Entry`.
@@ -84,18 +97,54 @@ impl JvmLibrary {
         if let Some(class) = known.get(class_name) {
             return class.clone();
         }
-        let in_jdk = match &self.jdk {
-            Jdk::Image(image) => image.class(class_name),
-            Jdk::Jar(jar) => jar.class(class_name),
-            Jdk::Missing => None,
-        };
-        let class = in_jdk
-            .or_else(|| self.jars.class(class_name))
+        let class = self
+            .class_bytes(class_name)
             .and_then(|bytes| class_file::parse(&bytes))
             .filter(|class| class.name == class_name)
             .map(Arc::new);
         known.insert(class_name.to_string(), class.clone());
         class
+    }
+
+    fn class_bytes(&self, class_name: &str) -> Option<Vec<u8>> {
+        let in_jdk = match &self.jdk {
+            Jdk::Image(image) => image.class(class_name),
+            Jdk::Jar(jar) => jar.class(class_name),
+            Jdk::Missing => None,
+        };
+        in_jdk.or_else(|| self.jars.class(class_name))
+    }
+
+    fn is_public(&self, class_name: &str) -> bool {
+        let Ok(mut known) = self.public.lock() else { return false };
+        if let Some(is_public) = known.get(class_name) {
+            return *is_public;
+        }
+        let access = self.class_bytes(class_name).and_then(|bytes| class_file::access(&bytes));
+        let is_public = access.is_some_and(|access| access & PUBLIC != 0 && access & SYNTHETIC == 0);
+        known.insert(class_name.to_string(), is_public);
+        is_public
+    }
+
+    /// What Kotlin's library has in place of a class file's types, and its
+    /// functions, as `TypeLibrary::names` tells them.
+    fn kotlin_names(&self, typed: &str) -> Vec<FreeMember> {
+        let Some(kotlin) = &self.kotlin else { return Vec::new() };
+        let (types, functions) = kotlin.fitting(typed);
+        let function = |callables: &[Callable]| {
+            // Of several, one that is called with something.
+            let callable = callables.iter().find(|callable| !callable.arguments.is_empty()).or(callables.first())?;
+            let member = member_of(callable, &Vec::new(), false);
+            let qualified_name = format!("{}.{}", kotlin_library::PACKAGES[0], callable.name);
+            Some(FreeMember { member, extends: Vec::new(), qualified_name, visibility: Visibility::Everywhere })
+        };
+        let types = types.into_iter().map(|name| type_named(name.to_string(), Visibility::Everywhere));
+        let mut names: Vec<FreeMember> = types.chain(functions.into_iter().filter_map(function)).collect();
+        names.sort_by(|a, b| {
+            let key = |free: &FreeMember| (match_name(&free.member.name, typed), free.member.name.len());
+            key(a).cmp(&key(b)).then_with(|| a.qualified_name.cmp(&b.qualified_name))
+        });
+        names
     }
 
     /// The type `written` in full: `java.util.Map.Entry<Long, Order>`.
@@ -312,6 +361,25 @@ impl TypeLibrary for JvmLibrary {
             Some(kotlin) => kotlin.view(self).with_supertypes(type_name),
             None => Types::with_supertypes(self, &in_java(type_name)),
         }
+    }
+
+    fn names(&self, language_id: &str, typed: &str, limit: usize) -> Vec<FreeMember> {
+        let is_kotlin = language_id == KOTLIN;
+        let mut names = if is_kotlin { self.kotlin_names(typed) } else { Vec::new() };
+        names.truncate(limit);
+        let classes = self.names.fitting(typed).into_iter().filter_map(|(package, name, is_unlikely)| {
+            let class_name = format!("{package}/{name}");
+            let qualified_name = dotted(&class_name);
+            let is_another = is_kotlin && is_kotlins_own(&qualified_name);
+            if is_another || !self.is_public(&class_name) {
+                return None;
+            }
+            let mut free = type_named(qualified_name, Visibility::Everywhere);
+            free.member.is_common = is_unlikely;
+            Some(free)
+        });
+        names.extend(classes.take(limit - names.len()));
+        names
     }
 
     fn depends_on_arguments(&self, language_id: &str, type_name: &str, step: &MemberStep) -> bool {

@@ -22,11 +22,13 @@ fn every_class_is_found_by_its_name_in_whatever_module_has_it() {
     for other in ["java/util/Type1", "java/util/Type1$In", "java/none/Type0$In", "Type0$In", ""] {
         assert_eq!(image.class(other), None, "{other}");
     }
+    assert_eq!(image.names(), Vec::<String>::new(), "none can be imported");
 }
 
 #[test]
 fn another_file_or_one_cut_short_has_no_class() {
     let (_dir, path) = image(&[("java/util/List", vec![7; 40])]);
+    assert_eq!(JImage::open(&path).unwrap().names(), ["java/util/List"]);
     let whole = std::fs::read(&path).unwrap();
     for length in 0..whole.len() {
         std::fs::write(&path, &whole[..length]).unwrap();

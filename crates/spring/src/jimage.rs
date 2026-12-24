@@ -7,6 +7,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Mutex;
 
+use crate::class_names::is_offered;
+
 const MAGIC: u32 = 0xCAFE_DADA;
 const HEADER_SIZE: u64 = 28;
 pub(crate) const HASH_MULTIPLIER: i32 = 0x0100_0193;
@@ -63,6 +65,32 @@ impl JImage {
             let module = self.string(&mut file, (*name).into())?;
             self.contents_of(&mut file, &format!("/{module}/{class_name}.class"))
         })
+    }
+
+    /// The names of the classes a file may import. Reads the whole index, some
+    /// 3 MB.
+    pub fn names(&self) -> Vec<String> {
+        self.read_names().unwrap_or_default()
+    }
+
+    fn read_names(&self) -> Option<Vec<String>> {
+        let mut file = self.file.lock().ok()?;
+        let mut offsets = numbers(&read_at(&mut file, self.offsets, u64::from(self.slots) * 4)?);
+        // A slot without a file has that of another.
+        offsets.sort_unstable();
+        offsets.dedup();
+        let locations = read_at(&mut file, self.locations, self.strings - self.locations)?;
+        let strings = read_at(&mut file, self.strings, self.contents - self.strings)?;
+        let string = |at: u64| {
+            let rest = strings.get(usize::try_from(at).ok()?..)?;
+            std::str::from_utf8(&rest[..rest.iter().position(|byte| *byte == 0)?]).ok()
+        };
+        let name = |offset: u32| {
+            let location = location(locations.get(offset as usize..)?)?;
+            let is_class = string(location[EXTENSION])? == "class";
+            is_class.then(|| Some(format!("{}/{}", string(location[PARENT])?, string(location[BASE])?)))?
+        };
+        Some(offsets.into_iter().filter_map(name).filter(|name| is_offered(name)).collect())
     }
 
     fn contents_of(&self, file: &mut File, name: &str) -> Option<Vec<u8>> {

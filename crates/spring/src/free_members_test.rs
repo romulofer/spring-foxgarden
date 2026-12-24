@@ -68,11 +68,11 @@ fn what_is_declared_outside_of_a_type_is_told_with_the_type_it_extends() {
 #[test]
 fn a_member_is_imported_by_its_package_and_a_private_one_or_a_scripts_is_not() {
     assert_eq!(member("toDto").qualified_name, "com.example.shop.toDto");
-    assert!(!member("toDto").is_private);
-    assert!(member("secret").is_private);
+    assert_eq!(member("toDto").visibility, Visibility::Everywhere);
+    assert_eq!(member("secret").visibility, Visibility::File);
     assert_eq!(members("fun Order.toDto() = 1\n")[0].qualified_name, "toDto");
     let script = "fun Order.toDto() = 1\n";
-    assert!(free_members(KOTLIN, Path::new("build.gradle.kts"), &kotlin(script), script)[0].is_private);
+    assert_eq!(free_members(KOTLIN, Path::new("build.gradle.kts"), &kotlin(script), script)[0].visibility, Visibility::File);
 }
 
 #[test]

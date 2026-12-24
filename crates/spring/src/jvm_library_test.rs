@@ -338,3 +338,48 @@ fn a_real_jdk_tells_its_types_members() {
     assert!(of_date.iter().any(|listed| listed == "now(ZoneId): LocalDate"), "{of_date:#?}");
     assert!(library.has_type("java.util.Map.Entry") && library.has_type("java.sql.Connection"));
 }
+
+#[test]
+fn names_are_those_of_the_public_classes_a_file_can_import() {
+    let project = Project::new().with_jar(&[
+        ("org/lib/List", "org/lib/List"),
+        ("org/lib/Listing", "org/lib/Listing"),
+        ("org/lib/ListHelper", "hidden org/lib/ListHelper"),
+    ]);
+    let library = project.library();
+    let names = |language_id: &str, prefix: &str, limit: usize| -> Vec<String> {
+        library.names(language_id, prefix, limit).into_iter().map(|free| free.qualified_name).collect()
+    };
+
+    assert_eq!(names(JAVA, "Li", 9), ["java.util.List", "org.lib.List", "org.lib.Listing"]);
+    assert_eq!(names(JAVA, "Li", 2), ["java.util.List", "org.lib.List"]);
+    assert_eq!(names(JAVA, "Entry", 9), Vec::<String>::new());
+    // Kotlin has a `List` of its own.
+    assert_eq!(names(KOTLIN, "Li", 9), ["org.lib.List", "org.lib.Listing"]);
+}
+
+/// Run with `--release --ignored --nocapture`, `FOXGARDEN_JDK` a JDK's home and
+/// `FOXGARDEN_JARS` jars joined by `:`: what the names cost, and the first ones.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn the_cost_of_the_names_of_real_libraries() {
+    let home = PathBuf::from(std::env::var("FOXGARDEN_JDK").expect("FOXGARDEN_JDK"));
+    let jars: Vec<PathBuf> = std::env::var("FOXGARDEN_JARS").expect("FOXGARDEN_JARS").split(':').map(PathBuf::from).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let start = std::time::Instant::now();
+    let library = JvmLibrary::open(dir.path(), &jars, || vec![home.clone()]).unwrap();
+    println!("{} jars opened in {:?}", jars.len(), start.elapsed());
+    for language_id in [JAVA, KOTLIN] {
+        for prefix in ["Str", "List", "Lis", "Resp", "ResponseE", "Abs", "Com", "Arr", "lis", "listO", "pri", "NPE", "ResEn", "StBu", "lO"] {
+            let mut took = Vec::new();
+            let mut names = Vec::new();
+            for _ in 0..2 {
+                let start = std::time::Instant::now();
+                names = library.names(language_id, prefix, 30);
+                took.push(start.elapsed());
+            }
+            let first: Vec<&str> = names.iter().take(7).map(|free| free.qualified_name.as_str()).collect();
+            println!("{language_id} {prefix}: {took:?} {} {first:?}", names.len());
+        }
+    }
+}

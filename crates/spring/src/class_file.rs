@@ -42,6 +42,17 @@ pub(crate) const SYNTHETIC: u16 = 0x1000;
 
 const MAGIC: u32 = 0xCAFE_BABE;
 
+/// The access flags of a class file, by itself far less work than `parse`.
+pub(crate) fn access(bytes: &[u8]) -> Option<u16> {
+    let mut reader = Reader { bytes, at: 0 };
+    if reader.u32()? != MAGIC {
+        return None;
+    }
+    reader.skip(4)?;
+    Constants::read(&mut reader)?;
+    reader.u16()
+}
+
 /// `None` for anything that is no class file, or one cut short.
 pub(crate) fn parse(bytes: &[u8]) -> Option<ClassFile> {
     let mut reader = Reader { bytes, at: 0 };

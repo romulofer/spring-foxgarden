@@ -11,6 +11,7 @@ use std::ops::Range;
 use fg_extension::ImportEdit;
 use tree_sitter::{Node, Tree};
 
+use crate::kotlin_library;
 use crate::{JAVA, KOTLIN};
 
 /// The node kind of one import statement in `language_id`'s grammar. Both
@@ -135,14 +136,24 @@ fn names_a_method(qualified_name: &str) -> bool {
     starts_with(char::is_lowercase) && starts_with(char::is_uppercase)
 }
 
+/// The packages every file in `language_id` can use without an import.
+pub(crate) fn known_packages(language_id: &str) -> &'static [&'static str] {
+    match language_id {
+        JAVA => &["java.lang"],
+        KOTLIN => kotlin_library::PACKAGES,
+        _ => &[],
+    }
+}
+
 /// The edit that imports `qualified_name` into `source`, or `None` when it
-/// already is, `source` is of the same package or `language_id` is not a JVM
-/// language. A class's method gets
+/// already is, `source` is of the same package, every file knows it or
+/// `language_id` is not a JVM language. A class's method gets
 /// Java's `import static`. Static imports and the others are kept in blocks of
 /// their own, each in order.
 pub fn import_edit(tree: &Tree, source: &str, language_id: &str, qualified_name: &str) -> Option<ImportEdit> {
     import_kind(language_id)?;
-    if qualified_name.rsplit_once('.').is_some_and(|(package, _)| Some(package) == package_of(tree.root_node(), source)) {
+    let is_known = |package: &str| Some(package) == package_of(tree.root_node(), source) || known_packages(language_id).contains(&package);
+    if qualified_name.rsplit_once('.').is_some_and(|(package, _)| is_known(package)) {
         return None;
     }
     let is_static = language_id == JAVA && names_a_method(qualified_name);

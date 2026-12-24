@@ -7,13 +7,16 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use fg_extension::{match_name, split_name};
+
 use crate::class_file::parse_kotlin_file;
 use crate::jvm_library::JvmLibrary;
 use crate::kotlin_view::KotlinView;
 use crate::kotlin_metadata::{Callable, Class, builtins, package};
+use crate::type_names::starts_with_a_capital;
 
 /// Whose declarations a file has without an import.
-const PACKAGES: &[&str] = &[
+pub(crate) const PACKAGES: &[&str] = &[
     "kotlin", "kotlin.annotation", "kotlin.collections", "kotlin.comparisons", "kotlin.io", "kotlin.jvm", "kotlin.ranges",
     "kotlin.sequences", "kotlin.text",
 ];
@@ -58,6 +61,18 @@ impl KotlinLibrary {
     /// The functions called `name` that extend no type.
     pub fn functions(&self, name: &str) -> &[Callable] {
         self.functions.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// The types that no class file declares, not those inside another, and the
+    /// functions that extend none, whose names fit `typed` (`match_name`), its
+    /// first letter as it is.
+    pub fn fitting(&self, typed: &str) -> (Vec<&str>, Vec<&[Callable]>) {
+        let fits = |name: &str| name.chars().next() == typed.chars().next() && match_name(name, typed).is_some();
+        let is_outer = |name: &str| PACKAGES.contains(&split_name(name).0);
+        let classes = self.classes.keys().map(String::as_str).filter(|name| fits(split_name(name).1) && is_outer(name));
+        // `String(chars)` and `List(3) { }` read like the types they make.
+        let functions = self.functions.iter().filter(|(name, _)| fits(name) && !starts_with_a_capital(name)).map(|(_, functions)| functions.as_slice());
+        (classes.collect(), functions.collect())
     }
 
     /// The types of `jvm` as a Kotlin file sees them.

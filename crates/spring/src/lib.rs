@@ -49,7 +49,11 @@ pub mod config_metadata;
 pub mod coverage;
 mod debug_variables;
 mod fields;
+mod class_names;
+mod declared_names;
+mod declared_types;
 pub mod free_members;
+mod name_site;
 mod gradle;
 pub mod http_routes;
 mod identifier_type;
@@ -277,6 +281,7 @@ impl Extension for SpringExtension {
             http_route_languages: vec![JAVA.to_string(), KOTLIN.to_string()],
             type_library_languages: vec![JAVA.to_string(), KOTLIN.to_string()],
             free_member_languages: vec![KOTLIN.to_string()],
+            declared_type_languages: vec![JAVA.to_string(), KOTLIN.to_string()],
             source_root_dir_names: vec!["java".to_string(), "kotlin".to_string()],
             workspace_edit_commands: vec!["java.apply.workspaceEdit".to_string()],
             save_actions: Vec::new(),
@@ -504,6 +509,18 @@ impl Extension for SpringExtension {
 
     fn may_have_free_members(&self, language_id: &str, source: &str) -> bool {
         language_id != KOTLIN || free_members::may_have_any(source)
+    }
+
+    fn declared_types(&self, language_id: &str, path: &Path, source: &str) -> Vec<FreeMember> {
+        declared_types::declared_types(language_id, path, source)
+    }
+
+    fn name_site(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, byte: usize) -> Option<fg_extension::NameSite> {
+        name_site::name_site(language_id, tree, source, byte)
+    }
+
+    fn declared_names(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, byte: usize) -> Option<Vec<String>> {
+        declared_names::declared_names(language_id, tree, source, byte)
     }
 
     fn extended_type(&self, language_id: &str, member: &FreeMember, types: &[String]) -> Option<usize> {

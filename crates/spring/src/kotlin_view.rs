@@ -467,7 +467,7 @@ pub(crate) fn with_arguments(written: &str, arguments: &TypeArguments) -> String
 
 /// `callable` as a list shows it, `arguments` in place of its type's
 /// parameters.
-fn member_of(callable: &Callable, arguments: &TypeArguments, is_common: bool) -> TypeMember {
+pub(crate) fn member_of(callable: &Callable, arguments: &TypeArguments, is_common: bool) -> TypeMember {
     let shown = |written: &str| shown_in_kotlin(&with_arguments(written, arguments));
     let params = callable.arguments.iter().map(|argument| {
         let type_text = shown(&argument.type_);

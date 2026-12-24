@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use fg_extension::{FreeMember, MemberKind, MemberView, ReceiverType, TypeMember};
+use fg_extension::{FreeMember, MemberKind, MemberView, ReceiverType, TypeMember, Visibility};
 use tree_sitter::{Node, Tree};
 
 use crate::KOTLIN;
@@ -43,7 +43,7 @@ pub fn free_members(language_id: &str, path: &Path, tree: &Tree, source: &str) -
     // A script's are its own.
     let is_script = path.extension().is_some_and(|extension| extension == "kts");
     let mut members: Vec<FreeMember> = declared(language_id, tree, source).into_iter().map(|declared| declared.free).collect();
-    members.iter_mut().for_each(|member| member.is_private |= is_script);
+    members.iter_mut().filter(|_| is_script).for_each(|member| member.visibility = Visibility::File);
     members
 }
 
@@ -93,7 +93,7 @@ fn declared<'a>(language_id: &str, tree: &'a Tree, source: &str) -> Vec<Declared
             qualified_name: if package.is_empty() { name.clone() } else { format!("{package}.{name}") },
             member: TypeMember { name, kind, type_text: without_packages(&type_text), params, read_only, is_common },
             extends: extends.unwrap_or_default(),
-            is_private: has_private_modifier(node, source),
+            visibility: if has_private_modifier(node, source) { Visibility::File } else { Visibility::Everywhere },
         };
         Some(Declared { node, type_text, free })
     }).collect()

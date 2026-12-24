@@ -1,0 +1,112 @@
+//! The types a Java or Kotlin file declares outside of any other, read off its
+//! lines: every file of a project is asked, and parsing them all takes seconds.
+
+use std::path::Path;
+
+use fg_extension::{FreeMember, MemberKind, TypeMember, Visibility};
+
+use crate::{JAVA, KOTLIN};
+
+/// The words that come right before a type's name.
+const JAVA_KEYWORDS: &[&str] = &["class", "interface", "enum", "record", "@interface"];
+const KOTLIN_KEYWORDS: &[&str] = &["class", "interface", "object", "typealias"];
+
+/// A declaration is taken to start in the first column, as every formatter has
+/// it, so this can miss an indented one.
+pub fn declared_types(language_id: &str, path: &Path, source: &str) -> Vec<FreeMember> {
+    let keywords = match language_id {
+        JAVA => JAVA_KEYWORDS,
+        KOTLIN => KOTLIN_KEYWORDS,
+        _ => return Vec::new(),
+    };
+    // A script's are its own.
+    let is_script = path.extension().is_some_and(|extension| extension == "kts");
+    let mut package = "";
+    let mut types = Vec::new();
+    for line in lines_of_code(source).filter(|line| !line.starts_with(char::is_whitespace)) {
+        if let Some(name) = line.strip_prefix("package ") {
+            package = name.split([';', '/']).next().unwrap_or_default().trim();
+            continue;
+        }
+        let Some((modifiers, name)) = declared_name(line, keywords) else { continue };
+        let has = |modifier: &str| modifiers.split_whitespace().any(|word| word == modifier);
+        let visibility = match language_id {
+            _ if is_script || has("private") => Visibility::File,
+            JAVA if !has("public") => Visibility::Package,
+            _ => Visibility::Everywhere,
+        };
+        let qualified_name = if package.is_empty() { name.to_string() } else { format!("{package}.{name}") };
+        types.push(type_named(qualified_name, visibility));
+    }
+    types
+}
+
+/// The type `qualified_name` as other files know it.
+pub(crate) fn type_named(qualified_name: String, visibility: Visibility) -> FreeMember {
+    let (_, name) = fg_extension::split_name(&qualified_name);
+    let member = TypeMember {
+        name: name.to_string(),
+        kind: MemberKind::Type,
+        type_text: String::new(),
+        params: Vec::new(),
+        read_only: true,
+        is_common: false,
+    };
+    FreeMember { member, extends: Vec::new(), qualified_name, visibility }
+}
+
+/// What comes before the type `line` declares, and its name.
+fn declared_name<'a>(line: &'a str, keywords: &[&str]) -> Option<(&'a str, &'a str)> {
+    let mut rest = line;
+    loop {
+        rest = rest.trim_start();
+        let word = &rest[..rest.find(char::is_whitespace)?];
+        let after = rest[word.len()..].trim_start();
+        if keywords.contains(&word) {
+            let end = after.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(after.len());
+            let name = Some(&after[..end]).filter(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_'))?;
+            return Some((&line[..line.len() - rest.len()], name));
+        }
+        // Kotlin's `fun interface` alone goes on after it.
+        let is_function = word == "fun" && !after.starts_with("interface ");
+        if is_function || matches!(word, "import" | "val" | "var" | "=") || word.starts_with(['/', '}']) {
+            return None;
+        }
+        rest = after;
+    }
+}
+
+/// The lines of `source` that start neither in a comment nor in a string of
+/// several lines.
+fn lines_of_code(source: &str) -> impl Iterator<Item = &str> {
+    let mut inside: Option<&str> = None;
+    source.lines().filter(move |line| {
+        let starts_outside = inside.is_none();
+        let mut rest = *line;
+        loop {
+            let (end, length) = match inside {
+                Some(end) => match rest.find(end) {
+                    Some(at) => (None, at + end.len()),
+                    None => break,
+                },
+                None => {
+                    let comment = rest.find("/*").map(|at| (at, "*/", 2));
+                    let string = rest.find("\"\"\"").map(|at| (at, "\"\"\"", 3));
+                    let to_the_end = rest.find("//").unwrap_or(rest.len());
+                    let first = comment.into_iter().chain(string).min_by_key(|(at, ..)| *at);
+                    match first.filter(|(at, ..)| *at < to_the_end) {
+                        Some((at, end, length)) => (Some(end), at + length),
+                        None => break,
+                    }
+                }
+            };
+            inside = end;
+            rest = &rest[length..];
+        }
+        starts_outside
+    })
+}
+
+#[cfg(test)]
+#[path = "declared_types_test.rs"]
+mod declared_types_test;

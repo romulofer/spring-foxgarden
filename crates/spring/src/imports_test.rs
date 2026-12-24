@@ -275,3 +275,16 @@ fn a_name_of_the_files_own_package_needs_no_import() {
         assert!(import_edit(&tree, source, language_id, "com.example.Order").is_some());
     }
 }
+
+#[test]
+fn what_every_file_knows_is_not_imported() {
+    for (source, language_id, name) in [
+        ("package shop;\n", JAVA, "java.lang.String"),
+        ("package shop\n", KOTLIN, "kotlin.collections.List"),
+        ("package shop\n", KOTLIN, "kotlin.text.Regex"),
+    ] {
+        assert_eq!(import_edit(&parsed(language_id, source), source, language_id, name), None, "{name}");
+    }
+    let source = "package shop;\n";
+    assert!(import_edit(&parsed(JAVA, source), source, JAVA, "java.lang.reflect.Method").is_some());
+}

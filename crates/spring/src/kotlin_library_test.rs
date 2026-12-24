@@ -31,3 +31,22 @@ fn another_jar_is_not_the_standard_library() {
     std::fs::rename(kotlin_stdlib(dir.path()), dir.path().join("other.jar")).unwrap();
     assert!(KotlinLibrary::open(&[dir.path().join("other.jar")]).is_none());
 }
+
+#[test]
+fn what_a_word_may_start_is_found_by_its_first_letters() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = KotlinLibrary::open(&[kotlin_stdlib(dir.path())]).unwrap();
+    let starting = |prefix: &str| {
+        let (types, functions) = library.fitting(prefix);
+        let functions = functions.into_iter().map(|functions| functions[0].name.as_str());
+        types.into_iter().chain(functions).collect::<Vec<_>>()
+    };
+
+    assert!(starting("Li").contains(&"kotlin.collections.List"));
+    assert_eq!(starting("LISTO"), Vec::<&str>::new());
+    assert_eq!(starting("lISTO"), ["listOf"]);
+    assert_eq!(starting("lO"), ["listOf"]);
+    // Neither one that extends a type nor a letter of more than one byte.
+    assert_eq!(starting("trim"), Vec::<&str>::new());
+    assert_eq!(starting("lí"), Vec::<&str>::new());
+}
