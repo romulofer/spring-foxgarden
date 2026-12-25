@@ -422,7 +422,7 @@ impl Extension for SpringExtension {
         test_report::matches_filter(case, filter)
     }
 
-    fn failed_tests_filter(&self, _tool_id: &str, _project_root: &Path, failed: &[&TestCase]) -> Option<String> {
+    fn failed_tests_filter(&self, _tool_id: &str, _project_root: &Path, failed: &[&TestCase], _ran: Option<&str>) -> Option<String> {
         test_report::failed_filter(failed)
     }
 
