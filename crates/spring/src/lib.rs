@@ -29,7 +29,7 @@ use std::time::SystemTime;
 
 use fg_extension::{
     AnalyzerFinding, CallTarget, Capability, CommentTokens, AnalyzerRun, BuildProblem, BuildTask, BuildToolHandle, CodeGeneration, CommandSpec, ConfigProperty, Contributions, CoverageReport,
-    ArchiveKind, CompanionFile, DebugVariablePath, Extension, ExtensionManifest, FileIcon, LatestVersionSource, ServerInstall, GrammarContribution, GrammarSource, DocStub, HttpRoute, ImportCandidate, ImportEdit, Snippet, InstalledRuntime, LanguageContribution,
+    ArchiveKind, CompanionFile, DebugVariablePath, ServerCommand, Extension, ExtensionManifest, FileIcon, LatestVersionSource, ServerInstall, GrammarContribution, GrammarSource, DocStub, HttpRoute, ImportCandidate, ImportEdit, Snippet, InstalledRuntime, LanguageContribution,
     DebugAdapterContribution, DebugAdapterStart, DebugAttach, DebugTarget, HostRuntime, LanguageId, LanguageServerContribution, MemberStep, MemberView, NodeKinds, ProjectRelease, ReceiverType, ResolvedServerStart,
     RunSpec, RunTarget, ScaffoldSpec, ServerStartContext, TestCase, TestFailureLocation, TypeDeclaration, TypeFields, TypeLibrary,
     FreeMember, ProjectFix, TakenLambda, TypeMember, VirtualDocuments, CURRENT_SCHEMA_VERSION, ProfileRequest,
@@ -51,6 +51,7 @@ mod codegen;
 mod constructors;
 pub mod config_metadata;
 pub mod coverage;
+mod debug_exceptions;
 mod debug_stand_in;
 mod debug_variables;
 mod debug_variables_kotlin;
@@ -212,6 +213,7 @@ impl Extension for SpringExtension {
                 adapter_id: "java".to_string(),
                 start: DebugAdapterStart::LanguageServer { command: "vscode.java.startDebugSession".to_string() },
                 also_debugs: vec![KOTLIN.to_string()],
+                exception_filters: debug_exceptions::filters(),
             }],
             language_servers: vec![
                 LanguageServerContribution {
@@ -784,6 +786,10 @@ impl Extension for SpringExtension {
 
     fn debug_attach_arguments(&self, adapter_id: &str, attach: &DebugAttach) -> Option<String> {
         (adapter_id == "java").then(|| java_debug_attach_arguments(attach))
+    }
+
+    fn debug_exception_settings(&self, adapter_id: &str, filters: &[String]) -> Option<ServerCommand> {
+        (adapter_id == "java").then(|| debug_exceptions::settings(filters))
     }
 
     fn debug_log_message(&self, adapter_id: &str, message: &str) -> Option<String> {

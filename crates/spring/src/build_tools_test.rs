@@ -172,7 +172,7 @@ fn builds_the_batch_mode_compile_and_test_invocations_each_tool_needs() {
     assert_eq!(maven.cwd, dir.path());
 
     let gradle = command(GRADLE, dir.path(), BuildTask::Test).unwrap();
-    assert_eq!(gradle.args, vec!["--console=plain", "test"]);
+    assert_eq!(gradle.args, vec!["--console=plain", "--continue", "test"]);
 
     let rebuilt = |tool| command(tool, dir.path(), BuildTask::Rebuild).unwrap().args;
     assert_eq!(rebuilt(MAVEN), ["-B", "clean", "compile"]);
@@ -264,6 +264,7 @@ fn maven_runs_one_test_through_surefires_filter() {
         one.args,
         [
             "-B",
+            "--fail-at-end",
             "-Dtest=com.example.CalcTest#adds",
             "-Dsurefire.failIfNoSpecifiedTests=false",
             "-DfailIfNoSpecifiedTests=false",
@@ -272,16 +273,16 @@ fn maven_runs_one_test_through_surefires_filter() {
     );
     assert_eq!(one.cwd, dir.path());
     let spaced = test_command(MAVEN, dir.path(), "com.example.CalcTest#subtracts two").unwrap();
-    assert_eq!(spaced.args[1], "-Dtest=com.example.CalcTest#subtracts*two");
+    assert_eq!(spaced.args[2], "-Dtest=com.example.CalcTest#subtracts*two");
 }
 
 #[test]
 fn gradle_writes_the_method_after_a_dot() {
     let dir = tempfile::tempdir().unwrap();
     let one = test_command(GRADLE, dir.path(), "com.example.CalcTest#adds").unwrap();
-    assert_eq!(one.args[3..], ["test", "--tests", "com.example.CalcTest.adds"]);
+    assert_eq!(one.args[4..], ["test", "--tests", "com.example.CalcTest.adds"]);
     let class = test_command(GRADLE, dir.path(), "com.example.CalcTest").unwrap();
-    assert_eq!(class.args[5], "com.example.CalcTest");
+    assert_eq!(class.args[6], "com.example.CalcTest");
 }
 
 #[test]
@@ -289,8 +290,8 @@ fn a_gradle_filtered_run_tolerates_modules_without_a_match() {
     let dir = tempfile::tempdir().unwrap();
     let one = test_command(GRADLE, dir.path(), "com.example.CalcTest").unwrap();
 
-    assert_eq!(one.args[..2], ["--console=plain", "--init-script"]);
-    let script = std::fs::read_to_string(&one.args[2]).expect("the init script is on disk when the command is built");
+    assert_eq!(one.args[..3], ["--console=plain", "--continue", "--init-script"]);
+    let script = std::fs::read_to_string(&one.args[3]).expect("the init script is on disk when the command is built");
     assert!(script.contains("filter.failOnNoMatchingTests = false"), "{script}");
     assert!(script.contains("tasks.withType(Test)"), "{script}");
 }
@@ -304,7 +305,7 @@ fn gradle_uses_jvm_test_where_a_multiplatform_module_has_no_test_task() {
     )
     .unwrap();
     let one = test_command(GRADLE, dir.path(), "a.B#c").unwrap();
-    assert_eq!(one.args[3], "jvmTest");
+    assert_eq!(one.args[4], "jvmTest");
 }
 
 #[test]
@@ -328,7 +329,7 @@ fn a_debugged_test_run_is_the_filtered_one_with_the_jvms_dialing_the_debugger() 
     let gradle = debug_test_command(GRADLE, dir.path(), Some("a.B#c"), 45871).unwrap().unwrap();
     assert_eq!(gradle.args[..plain.args.len()], plain.args);
     assert_eq!(gradle.args[plain.args.len()..], [format!("-Dfoxgarden.test.jvm.option.0={AGENT}")]);
-    let script = std::fs::read_to_string(&gradle.args[2]).unwrap();
+    let script = std::fs::read_to_string(&gradle.args[3]).unwrap();
     assert!(script.contains("System.getProperty('foxgarden.test.jvm.option.' + "), "{script}");
 }
 
@@ -411,7 +412,7 @@ fn the_tests_jvm_options_join_those_of_the_project_and_of_the_debugger() {
     let with_options = |tool: &str, command| with_test_jvm_options(tool, command, &options).unwrap().unwrap().args;
 
     let maven = with_options(MAVEN, command(MAVEN, dir.path(), BuildTask::Test).unwrap());
-    assert_eq!(maven, ["-B", "test", "-Dmaven.surefire.debug=-Xmx300m '-Dgreet=hi there' \"-Dquoted=it's\""]);
+    assert_eq!(maven, ["-B", "--fail-at-end", "test", "-Dmaven.surefire.debug=-Xmx300m '-Dgreet=hi there' \"-Dquoted=it's\""]);
     let debugged = with_options(MAVEN, debug_test_command(MAVEN, dir.path(), None, 45871).unwrap().unwrap());
     let surefire: Vec<_> = debugged.iter().filter(|arg| arg.starts_with("-Dmaven.surefire.debug=")).collect();
     assert_eq!(surefire.len(), 1, "{debugged:?}");
@@ -421,8 +422,8 @@ fn the_tests_jvm_options_join_those_of_the_project_and_of_the_debugger() {
         options.iter().enumerate().map(|(index, option)| format!("-Dfoxgarden.test.jvm.option.{}={option}", from + index)).collect()
     };
     let gradle = with_options(GRADLE, command(GRADLE, dir.path(), BuildTask::Test).unwrap());
-    assert_eq!(gradle[..3], ["--console=plain", "test", "--init-script"]);
-    assert_eq!(gradle[4..], numbered(0));
+    assert_eq!(gradle[..4], ["--console=plain", "--continue", "test", "--init-script"]);
+    assert_eq!(gradle[5..], numbered(0));
     let debugged = with_options(GRADLE, debug_test_command(GRADLE, dir.path(), None, 45871).unwrap().unwrap());
     assert!(debugged.ends_with(&numbered(1)), "{debugged:?}");
     assert_eq!(debugged.iter().filter(|arg| *arg == "--init-script").count(), 1, "{debugged:?}");
@@ -436,7 +437,7 @@ fn a_multiplatform_builds_tests_run_through_the_task_of_each_jvm_target() {
         std::fs::create_dir_all(dir.path().join(name)).unwrap();
         std::fs::write(dir.path().join(name).join("build.gradle.kts"), script).unwrap();
     };
-    let test_args = || command(GRADLE, dir.path(), BuildTask::Test).unwrap().args[1..].to_vec();
+    let test_args = || command(GRADLE, dir.path(), BuildTask::Test).unwrap().args[2..].to_vec();
     module("shared", "plugins { kotlin(\"multiplatform\") }\nkotlin {\n    jvmToolchain(21)\n    jvm(\"desktop\") {\n    }\n}\n");
     assert_eq!(test_args(), ["desktopTest"]);
     module("core", "plugins { kotlin(\"multiplatform\") }\nkotlin { jvm() }\n");
@@ -447,7 +448,7 @@ fn a_multiplatform_builds_tests_run_through_the_task_of_each_jvm_target() {
     std::fs::create_dir_all(dir.path().join("server/src/test/kotlin")).unwrap();
     assert_eq!(test_args(), ["desktopTest", "jvmTest", "test"]);
     let one = test_command(GRADLE, dir.path(), "a.B#c").unwrap();
-    assert_eq!(one.args[3..], ["desktopTest", "--tests", "a.B.c", "jvmTest", "--tests", "a.B.c", "test", "--tests", "a.B.c"]);
+    assert_eq!(one.args[4..], ["desktopTest", "--tests", "a.B.c", "jvmTest", "--tests", "a.B.c", "test", "--tests", "a.B.c"]);
 
     let reports = dir.path().join("shared/build/test-results/desktopTest");
     std::fs::create_dir_all(&reports).unwrap();

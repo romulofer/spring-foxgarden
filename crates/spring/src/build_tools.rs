@@ -101,6 +101,11 @@ pub(crate) fn gradle_program(project_root: &Path) -> PathBuf {
     }
 }
 
+/// Have a failed test in one module not keep the others from being tested.
+/// Maven still skips the modules that depend on that one.
+const MAVEN_GO_ON: &str = "--fail-at-end";
+const GRADLE_GO_ON: &str = "--continue";
+
 /// The process for one standard task. Verified against real `mvn 3.9.3`/
 /// `gradle 9.6.1` runs, not assumed: `-B` (Maven's own batch/non-interactive
 /// mode) and `--console=plain` (Gradle) both keep the output free of the
@@ -127,6 +132,7 @@ pub fn command(tool_id: &str, project_root: &Path, task: BuildTask) -> Option<Co
         (MAVEN, BuildTask::Test) => Some(
             CommandSpec::new(maven_program(project_root), project_root)
                 .arg("-B")
+                .arg(MAVEN_GO_ON)
                 .arg("test"),
         ),
         (MAVEN, BuildTask::Coverage) => Some(coverage::command(project_root)),
@@ -143,6 +149,7 @@ pub fn command(tool_id: &str, project_root: &Path, task: BuildTask) -> Option<Co
         (GRADLE, BuildTask::Test) => Some(
             CommandSpec::new(gradle_program(project_root), project_root)
                 .arg("--console=plain")
+                .arg(GRADLE_GO_ON)
                 .args(gradle_test_tasks(project_root)),
         ),
         _ => None,
@@ -174,13 +181,14 @@ fn tests_command(tool_id: &str, project_root: &Path, filter: Option<&str>) -> Op
         MAVEN => Some(
             CommandSpec::new(maven_program(project_root), project_root)
                 .arg("-B")
+                .arg(MAVEN_GO_ON)
                 .args(filter.map(|filter| format!("-Dtest={}", filter.replace(' ', "*"))))
                 .arg("-Dsurefire.failIfNoSpecifiedTests=false")
                 .arg("-DfailIfNoSpecifiedTests=false")
                 .arg("test"),
         ),
         GRADLE => {
-            let mut command = CommandSpec::new(gradle_program(project_root), project_root).arg("--console=plain");
+            let mut command = CommandSpec::new(gradle_program(project_root), project_root).args(["--console=plain", GRADLE_GO_ON]);
             // Without it the run still works in a single-module build, so a
             // temp directory that cannot be written only costs multi-module.
             if let Ok(script) = crate::gradle::test_run_script() {
