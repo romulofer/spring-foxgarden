@@ -1,14 +1,27 @@
 use super::*;
 
-/// The classes java-debug is told to pass over.
-fn passed_over(filters: &[&str]) -> Vec<String> {
-    let filters: Vec<String> = filters.iter().map(|filter| filter.to_string()).collect();
-    let told = settings(&filters);
+/// What java-debug is told of the exceptions of `classes`.
+fn told(filters: &[&str], classes: &[&str]) -> serde_json::Value {
+    let owned = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+    let told = settings(&ExceptionChoice { filters: owned(filters), classes: owned(classes) });
     assert_eq!((told.command.as_str(), told.arguments.len()), ("vscode.java.updateDebugSettings", 1));
     let text: String = serde_json::from_str(&told.arguments[0]).expect("a string");
     let settings: serde_json::Value = serde_json::from_str(&text).expect("that holds JSON");
     assert_eq!(settings["exceptionFiltersUpdated"], true);
-    serde_json::from_value(settings["exceptionFilters"]["skipClasses"].clone()).unwrap()
+    settings["exceptionFilters"].clone()
+}
+
+/// The classes java-debug is told to pass over.
+fn passed_over(filters: &[&str]) -> Vec<String> {
+    serde_json::from_value(told(filters, &[])["skipClasses"].clone()).unwrap()
+}
+
+#[test]
+fn exceptions_chosen_by_name_count_wherever_they_are_thrown() {
+    let told_of = told(&["caught"], &["java.io.IOException", "shop.Orders.Missing.Line", "Lost", "shop.Orders$Late"]);
+    assert_eq!(told_of["exceptionTypes"], json!(["java.io.IOException", "shop.Orders$Missing$Line", "Lost", "shop.Orders$Late"]));
+    assert_eq!(told_of["skipClasses"], json!(["org.springframework.boot.devtools.*"]));
+    assert_eq!(told(&["caught"], &[])["exceptionTypes"], json!([]), "all of them");
 }
 
 #[test]

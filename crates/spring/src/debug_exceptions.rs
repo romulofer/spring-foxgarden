@@ -2,7 +2,7 @@
 //! told where they are thrown, by class name, and the same names count for the
 //! caught ones and the others.
 
-use fg_extension::{ExceptionFilter, LocalizedText, ServerCommand};
+use fg_extension::{ExceptionChoice, ExceptionFilter, LocalizedText, ServerCommand};
 use serde_json::json;
 
 const CAUGHT: &str = "caught";
@@ -78,14 +78,19 @@ pub(crate) fn filters() -> Vec<ExceptionFilter> {
     ]
 }
 
-/// Tells java-debug which classes' exceptions to pass over. All its settings go
-/// at once; those not named are its defaults, which are what it had.
-pub(crate) fn settings(filters: &[String]) -> ServerCommand {
-    let caught = filters.iter().any(|filter| filter == CAUGHT);
-    let passed_over = ALWAYS_PASSED_OVER.iter().chain(caught.then_some(PASSED_OVER_IF_CAUGHT).into_iter().flatten());
+/// Tells java-debug which exceptions to pause on, and which classes' to pass
+/// over: none of the frameworks' once the exceptions are chosen by name, as
+/// Spring itself throws its `DataIntegrityViolationException`. All its settings
+/// go at once; those not named are its defaults, which are what it had.
+pub(crate) fn settings(chosen: &ExceptionChoice) -> ServerCommand {
+    let any_caught = chosen.classes.is_empty() && chosen.filters.iter().any(|filter| filter == CAUGHT);
+    let passed_over = ALWAYS_PASSED_OVER.iter().chain(any_caught.then_some(PASSED_OVER_IF_CAUGHT).into_iter().flatten());
     // `exceptionFiltersUpdated` is what makes a session that runs follow.
     let settings = json!({
-        "exceptionFilters": { "skipClasses": passed_over.collect::<Vec<_>>() },
+        "exceptionFilters": {
+            "exceptionTypes": chosen.classes.iter().map(|class| binary_name(class)).collect::<Vec<_>>(),
+            "skipClasses": passed_over.collect::<Vec<_>>(),
+        },
         "exceptionFiltersUpdated": true,
     });
     ServerCommand {
@@ -93,6 +98,21 @@ pub(crate) fn settings(filters: &[String]) -> ServerCommand {
         // The settings are a string that holds JSON.
         arguments: vec![json!(settings.to_string()).to_string()],
     }
+}
+
+/// What the JVM calls the class written `shop.Orders.Missing`:
+/// `shop.Orders$Missing`. A package's name starts with a small letter.
+fn binary_name(class: &str) -> String {
+    let mut name = String::with_capacity(class.len());
+    let mut is_in_class = false;
+    for part in class.split('.') {
+        if !name.is_empty() {
+            name.push(if is_in_class { '$' } else { '.' });
+        }
+        name.push_str(part);
+        is_in_class |= part.starts_with(char::is_uppercase);
+    }
+    name
 }
 
 #[cfg(test)]
