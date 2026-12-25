@@ -1,0 +1,15 @@
+[package]
+name = "foxgarden-gradle-logic"
+version.workspace = true
+edition.workspace = true
+description = "What a Gradle module's build file and the project's own build logic say, read as text"
+
+[lib]
+name = "foxgarden_gradle_logic"
+path = "src/lib.rs"
+
+# A crate of its own because two extensions read the same build files: this
+# workspace's and `kmp-foxgarden`, which does not depend on the rest of it.
+
+[dev-dependencies]
+tempfile = "3.27.0"

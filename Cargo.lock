@@ -115,12 +115,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "foxgarden-gradle-logic"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "foxgarden-spring"
 version = "0.1.0"
 dependencies = [
  "directories",
  "fg-extension",
  "flate2",
+ "foxgarden-gradle-logic",
  "quick-xml",
  "serde",
  "serde_json",

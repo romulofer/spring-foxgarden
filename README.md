@@ -10,6 +10,10 @@ generic machinery — a text buffer, a tree-sitter parse, an LSP client, a
 process runner — and learns about the JVM only through what this crate
 contributes.
 
+The extension is `crates/spring`. `crates/gradle-logic` reads what a Gradle
+module's build file and the project's own build logic (`buildSrc`,
+`includeBuild`) say, as text; [`kmp-foxgarden`](../kmp-foxgarden) uses it too.
+
 ## The seam
 
 One dependency, `fg-extension`, and nothing else of FoxGarden's. No
@@ -36,7 +40,7 @@ impl Extension for SpringExtension {
 | Language servers | jdt.ls and `kotlin-language-server`: descriptions, `initializationOptions`, JDK discovery, launcher resolution |
 | Build tools | Maven and Gradle: detection, build/test/coverage commands, classpaths, compiler-output parsing, JUnit and JaCoCo report reading (the project root and its subprojects, two levels deep), and failure jumps to Java and Kotlin test sources |
 | Scaffolds | New Maven/Gradle projects in Java or Kotlin |
-| Run and debug | Run markers on `main` entry points, and on JUnit/TestNG test classes and `@Test`-style methods (Java and Kotlin; nested classes as `Outer$Inner`); a marker's single test or class runs through Maven's `-Dtest` or Gradle's `--tests` (`jvmTest` in a multiplatform module). A run of all tests goes on past a module with failures. Debug support for Java and Kotlin, pausing on exceptions included |
+| Run and debug | Run markers on `main` entry points, and on JUnit/TestNG test classes and `@Test`-style methods (Java and Kotlin; nested classes as `Outer$Inner`); a marker's single test or class runs through Maven's `-Dtest` or Gradle's `--tests` (`jvmTest` in a multiplatform module, also where only the project's build logic declares the JVM target). A run of all tests goes on past a module with failures. Debug support for Java and Kotlin, pausing on exceptions included |
 | Type model | Enclosing type, supertype, members, receiver resolution (dot-completion), and code generation: accessors, constructor, `toString`, `equals`/`hashCode`, overrides |
 | Java and Kotlin together | A type's members as the project's other language writes them: Java getters and record components are Kotlin properties; Kotlin properties are getters and setters, with `Companion`, `INSTANCE`, `const`, `@JvmField` and `@JvmStatic` |
 | Library types | Members of the JDK's and the dependencies' types, read from their class files when asked for (`lib/modules`, `rt.jar`, `ct.sym` for an older release, jars), with type arguments filled in; Kotlin sees getters as properties, its own types (`String`, `List`) in place of the JDK's, and the functions of its standard library that extend a type (`orders.filter { }`), read from the metadata in the project's `kotlin-stdlib` |

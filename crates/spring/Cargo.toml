@@ -19,6 +19,7 @@ path = "src/lib.rs"
 # its tree. Phase B replaces this edge with a manifest and a loader.
 [dependencies]
 fg-extension = { path = "../../../foxgarden/crates/extension" }
+foxgarden-gradle-logic = { path = "../gradle-logic" }
 tree-sitter = "0.26.11"
 tree-sitter-language = "0.1"
 quick-xml = "0.39.4"

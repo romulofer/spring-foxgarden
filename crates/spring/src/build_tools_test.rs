@@ -455,3 +455,54 @@ fn a_multiplatform_builds_tests_run_through_the_task_of_each_jvm_target() {
     std::fs::write(reports.join("TEST-a.B.xml"), "<testsuite><testcase name='c[desktop]' classname='a.B'/></testsuite>").unwrap();
     assert_eq!(crate::test_report::scan_test_reports(GRADLE, dir.path()).len(), 1);
 }
+
+/// A module whose build file only names a plugin of the project's own.
+#[test]
+fn a_jvm_target_that_build_logic_declares_gives_its_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| {
+        let file = dir.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    let test_args = || command(GRADLE, dir.path(), BuildTask::Test).unwrap().args[2..].to_vec();
+    write("settings.gradle.kts", "pluginManagement { includeBuild(\"build-logic\") }\ninclude(\":shared\", \":server\")\n");
+    write("build.gradle.kts", "");
+    write("build-logic/build.gradle.kts", "plugins { `kotlin-dsl` }\n");
+    write("build-logic/src/test/kotlin/PluginTest.kt", "class PluginTest\n");
+    write(
+        "build-logic/src/main/kotlin/app.library.gradle.kts",
+        "plugins { id(\"org.jetbrains.kotlin.multiplatform\") }\nkotlin {\n    jvm(\"desktop\")\n}\n",
+    );
+    // Applied by no module, so no module has its target.
+    write(
+        "build-logic/src/main/kotlin/app.unused.gradle.kts",
+        "plugins { id(\"org.jetbrains.kotlin.multiplatform\") }\nkotlin {\n    jvm(\"other\")\n}\n",
+    );
+    write("shared/build.gradle.kts", "plugins { id(\"app.library\") }\n");
+    write("server/build.gradle.kts", "plugins { kotlin(\"jvm\") }\n");
+    assert_eq!(test_args(), ["desktopTest"], "`test` would be the included build's");
+    assert_eq!(gradle_compile_args(&dir), ["--console=plain", "desktopMainClasses"]);
+
+    write("server/src/test/kotlin/ServerTest.kt", "class ServerTest\n");
+    assert_eq!(test_args(), ["desktopTest", "test"]);
+}
+
+#[test]
+fn an_ordinary_module_beside_multiplatform_ones_is_compiled_too() {
+    let dir = gradle_project("");
+    let write = |path: &str, text: &str| {
+        let file = dir.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write("shared/build.gradle.kts", "plugins { kotlin(\"multiplatform\") }\nkotlin { jvm() }\n");
+    write("app/build.gradle.kts", "plugins { id(\"com.android.application\") }\n");
+    write("app/src/main/kotlin/App.kt", "class App\n");
+    write("app/src/main/AndroidManifest.xml", "<manifest/>\n");
+    assert_eq!(gradle_compile_args(&dir), ["--console=plain", "jvmMainClasses"], "Android has no `compileJava`");
+
+    write("server/build.gradle.kts", "plugins { kotlin(\"jvm\") }\n");
+    write("server/src/main/kotlin/Server.kt", "class Server\n");
+    assert_eq!(gradle_compile_args(&dir), ["--console=plain", "jvmMainClasses", "compileJava"]);
+}

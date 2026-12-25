@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use fg_extension::{BuildProblem, BuildTask, BuildToolContribution, CommandSpec, ProblemSeverity};
+use foxgarden_gradle_logic::{BuildLogic, names_multiplatform};
 
 use crate::coverage;
 use crate::java_settings::JavaSettings;
@@ -281,10 +282,15 @@ fn with_gradle_test_jvm_options(mut command: CommandSpec, options: &[String]) ->
 /// such task (`compileJava` is ambiguous there) and compiles through
 /// `jvmMainClasses`, after the target's name. Selected by name from the root,
 /// that task runs in every module that has it, so a root applying no plugin
-/// over `:shared` and `:composeApp` compiles both.
+/// over `:shared` and `:composeApp` compiles both. An ordinary module beside
+/// them (`:server`) has only `compileJava`, which is not ambiguous then.
 fn gradle_compile_tasks(project_root: &Path) -> Vec<String> {
-    let targets = GradleModules::below(project_root).jvm_targets;
-    if targets.is_empty() { vec!["compileJava".to_string()] } else { targets.iter().map(|target| format!("{target}MainClasses")).collect() }
+    let modules = GradleModules::below(project_root);
+    let mut tasks: Vec<String> = modules.jvm_targets.iter().map(|target| format!("{target}MainClasses")).collect();
+    if tasks.is_empty() || modules.has_other_code {
+        tasks.push("compileJava".to_string());
+    }
+    tasks
 }
 
 /// The Gradle tasks that run the tests on the JVM: `test`, or in a build with
@@ -306,12 +312,15 @@ const MODULE_SEARCH_DEPTH: usize = 2;
 /// Directories that are never modules.
 const NOT_MODULES: [&str; 7] = [".git", ".gradle", ".idea", "build", "node_modules", "out", "target"];
 
-/// What a build's scripts say of its modules.
+/// What a build's scripts say of its modules, the build logic they use included.
 #[derive(Default)]
 struct GradleModules {
     /// The names of the JVM targets of its Kotlin Multiplatform modules, each
     /// once, sorted.
     jvm_targets: Vec<String>,
+    /// Whether another kind of module has code that `compileJava` compiles. An
+    /// Android one has no such task.
+    has_other_code: bool,
     /// Whether another kind of module has tests.
     has_other_tests: bool,
 }
@@ -320,30 +329,34 @@ impl GradleModules {
     /// Those of `project_root` and the directories below it.
     fn below(project_root: &Path) -> Self {
         let mut found = Self::default();
-        found.add(project_root, 0);
+        found.add(&BuildLogic::new(project_root), project_root, 0);
         found.jvm_targets.sort();
         found.jvm_targets.dedup();
         found
     }
 
-    fn add(&mut self, dir: &Path, depth: usize) {
-        let build_file = ["build.gradle.kts", "build.gradle"].iter().find_map(|name| std::fs::read_to_string(dir.join(name)).ok());
-        if let Some(build_file) = build_file {
-            let code: Vec<&str> = build_file.lines().map(str::trim).filter(|line| !line.starts_with("//")).collect();
-            let targets: Vec<String> = code.iter().filter_map(|line| jvm_target_name(line)).collect();
-            if !targets.is_empty() && code.iter().any(|line| line.contains("multiplatform")) {
-                self.jvm_targets.extend(targets);
-            } else if dir.join("src/test").is_dir() {
-                self.has_other_tests = true;
+    fn add(&mut self, logic: &BuildLogic, dir: &Path, depth: usize) {
+        if ["build.gradle.kts", "build.gradle"].iter().any(|name| dir.join(name).is_file()) {
+            // The build logic of a module with an ordinary one's sources is not
+            // read, so that most builds never wait for it.
+            let is_ordinary = ["src/main", "src/test"].iter().any(|sources| dir.join(sources).is_dir());
+            let build = if is_ordinary && !names_multiplatform(dir) { None } else { logic.multiplatform_build(dir) };
+            let targets: Vec<String> = build.iter().flat_map(|build| build.lines()).filter_map(jvm_target_name).collect();
+            if targets.is_empty() {
+                let main = dir.join("src/main");
+                let has_code = ["java", "kotlin"].iter().any(|sources| main.join(sources).is_dir());
+                self.has_other_code |= has_code && !main.join("AndroidManifest.xml").is_file();
+                self.has_other_tests |= dir.join("src/test").is_dir();
             }
+            self.jvm_targets.extend(targets);
         }
         if depth == MODULE_SEARCH_DEPTH {
             return;
         }
         for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path.is_dir()) {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            if !name.starts_with('.') && !NOT_MODULES.contains(&name) {
-                self.add(&path, depth + 1);
+            if !name.starts_with('.') && !NOT_MODULES.contains(&name) && !logic.is_other_build(&path) {
+                self.add(logic, &path, depth + 1);
             }
         }
     }
