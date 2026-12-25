@@ -1,4 +1,7 @@
 use fg_extension::{TakenLambda, Walk, walk_tree};
+use std::num::NonZeroU16 as FieldId;
+use std::sync::OnceLock;
+
 use tree_sitter::{Node, Tree};
 
 use crate::fields::{body_members, has_modifier, record_components, type_body_java};
@@ -98,15 +101,34 @@ pub fn superclass_name(tree: &Tree, source: &str, class_name: &str) -> Option<St
     Some(simple_name(&source[first_type.byte_range()]))
 }
 
+/// The ids of the fields a signature is read from. `child_by_field_name` looks
+/// for the name among all of the grammar's each time, and a large class has
+/// thousands of methods.
+struct SignatureFields {
+    of_type: Option<FieldId>,
+    name: Option<FieldId>,
+    parameters: Option<FieldId>,
+}
+
+/// The child of `node`, of a Java tree, in the field `which`.
+fn field<'t>(node: Node<'t>, which: impl Fn(&SignatureFields) -> Option<FieldId>) -> Option<Node<'t>> {
+    static FIELDS: OnceLock<SignatureFields> = OnceLock::new();
+    let fields = FIELDS.get_or_init(|| {
+        let java = tree_sitter::Language::new(tree_sitter_java::LANGUAGE);
+        let id = |name: &str| java.field_id_for_name(name);
+        SignatureFields { of_type: id("type"), name: id("name"), parameters: id("parameters") }
+    });
+    node.child_by_field_id(which(fields)?.get())
+}
+
 /// One method's signature, if `node` is a `method_declaration`.
 pub(crate) fn method_signature(node: Node, source: &str) -> Option<MethodSignature> {
     if node.kind() != "method_declaration" {
         return None;
     }
-    let type_node = node.child_by_field_name("type")?;
-    let name_node = node.child_by_field_name("name")?;
-
-    let params_node = node.child_by_field_name("parameters")?;
+    let type_node = field(node, |fields| fields.of_type)?;
+    let name_node = field(node, |fields| fields.name)?;
+    let params_node = field(node, |fields| fields.parameters)?;
 
     Some(MethodSignature {
         name: source[name_node.byte_range()].to_string(),
@@ -129,8 +151,8 @@ pub(crate) fn parameters(list: Node, source: &str) -> Vec<(String, String)> {
 }
 
 pub(crate) fn formal_parameter(param: Node, source: &str) -> Option<(String, String)> {
-    let ptype = param.child_by_field_name("type")?;
-    let pname = param.child_by_field_name("name")?;
+    let ptype = field(param, |fields| fields.of_type)?;
+    let pname = field(param, |fields| fields.name)?;
     Some((source[ptype.byte_range()].to_string(), source[pname.byte_range()].to_string()))
 }
 
@@ -189,17 +211,18 @@ pub fn all_methods_in_type(tree: &Tree, source: &str, type_name: &str) -> Vec<Me
 fn methods_without(tree: &Tree, source: &str, type_name: &str, hidden: &[&str]) -> Vec<MethodSignature> {
     let type_node = JAVA_TYPES.find(tree, source, type_name);
     let members = type_node.and_then(type_body_java).map(body_members).unwrap_or_default();
-    let signature = |member: &Node| method_signature(*member, source);
     // A hidden one still keeps Lombok from adding its own.
-    let written: Vec<MethodSignature> = members.iter().filter_map(signature).collect();
+    let (nodes, written): (Vec<Node>, Vec<MethodSignature>) =
+        members.into_iter().filter_map(|member| Some((member, method_signature(member, source)?))).unzip();
     let generated = generated_methods(tree, source, type_name, &written)
         .into_iter()
         .filter(|method| !hidden.iter().any(|modifier| method.has_modifier(modifier)))
         .map(|generated| generated.method);
-    let declared: Vec<MethodSignature> = members
-        .iter()
-        .filter(|member| !hidden.iter().any(|modifier| has_modifier(**member, modifier)))
-        .filter_map(signature)
+    let declared: Vec<MethodSignature> = nodes
+        .into_iter()
+        .zip(written)
+        .filter(|(node, _)| !hidden.iter().any(|modifier| has_modifier(*node, modifier)))
+        .map(|(_, method)| method)
         .collect();
     let is_declared = |name: &str| declared.iter().any(|method| method.name == name && method.params.is_empty());
     let mut methods: Vec<MethodSignature> = type_node

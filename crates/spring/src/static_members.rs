@@ -25,7 +25,8 @@ pub fn static_members(tree: &Tree, source: &str, type_name: &str, is_inside: boo
     fields.extend(enum_constants(type_node, source));
     let is_utility = is_utility_class(tree, source, type_node);
     let members = type_body_java(type_node).map(body_members).unwrap_or_default();
-    let written: Vec<MethodSignature> = members.iter().filter_map(|member| method_signature(*member, source)).collect();
+    let signatures: Vec<Option<MethodSignature>> = members.iter().map(|member| method_signature(*member, source)).collect();
+    let written: Vec<MethodSignature> = signatures.iter().flatten().cloned().collect();
     let generated = generated_methods(tree, source, type_name, &written);
     methods.extend(
         generated
@@ -33,12 +34,12 @@ pub fn static_members(tree: &Tree, source: &str, type_name: &str, is_inside: boo
             .filter(|method| method.has_modifier("static") && (is_inside || !method.has_modifier("private")))
             .map(|generated| generated.method),
     );
-    for member in members {
+    for (member, signature) in members.into_iter().zip(signatures) {
         // An interface's constant is static without saying so.
         let is_static = member.kind() == "constant_declaration" || has_modifier(member, "static") || is_utility;
         if is_static && (is_inside || !has_modifier(member, "private")) {
             fields.extend(fields_of_declaration(member, source));
-            methods.extend(method_signature(member, source));
+            methods.extend(signature);
         }
     }
     // A type declared for them has those it lacks added.
