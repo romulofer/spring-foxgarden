@@ -30,7 +30,7 @@ use std::time::SystemTime;
 use fg_extension::{
     AnalyzerFinding, CallTarget, Capability, CommentTokens, AnalyzerRun, BuildProblem, BuildTask, BuildToolHandle, CodeGeneration, CommandSpec, ConfigProperty, Contributions, CoverageReport,
     ArchiveKind, CompanionFile, DebugVariablePath, Extension, ExtensionManifest, FileIcon, LatestVersionSource, ServerInstall, GrammarContribution, GrammarSource, DocStub, HttpRoute, ImportCandidate, ImportEdit, Snippet, InstalledRuntime, LanguageContribution,
-    DebugAdapterContribution, DebugAttach, DebugTarget, HostRuntime, LanguageId, LanguageServerContribution, MemberStep, MemberView, NodeKinds, ProjectRelease, ReceiverType, ResolvedServerStart,
+    DebugAdapterContribution, DebugAdapterStart, DebugAttach, DebugTarget, HostRuntime, LanguageId, LanguageServerContribution, MemberStep, MemberView, NodeKinds, ProjectRelease, ReceiverType, ResolvedServerStart,
     RunSpec, RunTarget, ScaffoldSpec, ServerStartContext, TestCase, TestFailureLocation, TypeDeclaration, TypeFields, TypeLibrary,
     FreeMember, ProjectFix, TakenLambda, TypeMember, VirtualDocuments, CURRENT_SCHEMA_VERSION, ProfileRequest,
 };
@@ -210,7 +210,7 @@ impl Extension for SpringExtension {
             debug_adapters: vec![DebugAdapterContribution {
                 language_id: JAVA.to_string(),
                 adapter_id: "java".to_string(),
-                start_command: "vscode.java.startDebugSession".to_string(),
+                start: DebugAdapterStart::LanguageServer { command: "vscode.java.startDebugSession".to_string() },
                 also_debugs: vec![KOTLIN.to_string()],
             }],
             language_servers: vec![
