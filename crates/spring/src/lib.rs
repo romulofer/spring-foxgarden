@@ -215,6 +215,7 @@ impl Extension for SpringExtension {
                 also_debugs: vec![KOTLIN.to_string()],
                 exception_filters: debug_exceptions::filters(),
                 pauses_by_class: true,
+                known_exceptions: Vec::new(),
             }],
             language_servers: vec![
                 LanguageServerContribution {
