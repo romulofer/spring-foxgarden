@@ -71,14 +71,16 @@ fn empty_report_directory_yields_no_cases() {
 }
 
 #[test]
-fn failure_line_finds_the_first_frame_naming_the_tests_own_class() {
+fn failure_frame_finds_the_first_frame_naming_the_tests_own_class() {
     let detail = "org.opentest4j.AssertionFailedError: expected: <99> but was: <5>\n\tat org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:531)\n\tat com.example.CalcTest.addIsBroken(CalcTest.java:14)\n\tat java.base/java.lang.reflect.Method.invoke(Method.java:568)\n";
-    assert_eq!(failure_line(detail, "com.example.CalcTest"), Some(14));
+    assert_eq!(failure_frame(detail, "com.example.CalcTest"), Some(("CalcTest.java", 14)));
 }
 
 #[test]
-fn failure_line_is_none_without_a_matching_frame() {
-    assert_eq!(failure_line("no stack trace here", "com.example.CalcTest"), None);
+fn failure_frame_is_none_without_a_matching_frame() {
+    assert_eq!(failure_frame("no stack trace here", "com.example.CalcTest"), None);
+    // Another class whose name only begins like it.
+    assert_eq!(failure_frame("\tat com.example.CalcTests.add(CalcTests.java:3)\n", "com.example.CalcTest"), None);
 }
 
 #[test]
@@ -124,9 +126,9 @@ fn test_source_file_resolves_a_nested_class_to_its_outer_file() {
 }
 
 #[test]
-fn failure_line_reads_a_kotlin_frame() {
+fn failure_frame_reads_a_kotlin_frame() {
     let detail = "org.opentest4j.AssertionFailedError: expected: <99> but was: <5>\n\tat org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:531)\n\tat com.example.CalcTest.addIsBroken(CalcTest.kt:21)\n";
-    assert_eq!(failure_line(detail, "com.example.CalcTest"), Some(21));
+    assert_eq!(failure_frame(detail, "com.example.CalcTest"), Some(("CalcTest.kt", 21)));
 }
 
 #[test]
@@ -298,4 +300,36 @@ fn a_test_class_is_found_in_any_folder_of_tests() {
     assert_eq!(test_source_file(dir.path(), "a.Main"), None);
     let unit = write("src/test/java/a/ShopTest.java");
     assert_eq!(test_source_file(dir.path(), "a.ShopTest"), Some(unit), "the unit tests' folder first");
+}
+
+/// Kotlin lets a file hold several test classes, under any name, and its folders
+/// leave out the packages.
+#[test]
+fn a_failure_leads_to_the_file_its_trace_names_whatever_the_class_is_called() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = |path: &str, package: &str| {
+        let file = dir.path().join("core/src/test/kotlin").join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!("// tests\npackage {package}\n\nclass ShopTest\n")).unwrap();
+        file
+    };
+    let failed = |classname: &str, frame: &str| {
+        let detail = Some(format!("java.lang.AssertionError: no\n\tat org.junit.Assert.fail(Assert.java:89)\n\tat {frame}\n"));
+        let case = TestCase { classname: classname.to_string(), name: "sells".to_string(), outcome: TestOutcome::Failed, detail };
+        failure_location(dir.path(), &case).map(|at| (at.path, at.line))
+    };
+    source("other/AllTests.kt", "com.other");
+    let flat = source("shop/AllTests.kt", "com.example.shop");
+    assert_eq!(failed("com.example.shop.ShopTest", "com.example.shop.ShopTest.sells(AllTests.kt:7)"), Some((flat.clone(), 7)));
+    assert_eq!(
+        failed("com.example.shop.ShopTest$Open", "app//com.example.shop.ShopTest$Open$sells$1.invoke(AllTests.kt:9)"),
+        Some((flat, 9)),
+    );
+    let in_its_package = source("com/example/shop/AllTests.kt", "com.example.shop");
+    assert_eq!(failed("com.example.shop.ShopTest", "com.example.shop.ShopTest.sells(AllTests.kt:7)"), Some((in_its_package, 7)));
+    assert_eq!(failed("com.example.shop.ShopTest", "com.example.shop.ShopTest.sells(Gone.kt:7)"), None);
+
+    // With a file of its own name, that one still counts where the trace tells nothing.
+    let named = source("com/example/shop/ShopTest.kt", "com.example.shop");
+    assert_eq!(failed("com.example.shop.ShopTest", "com.example.shop.Base.sells(Base.kt:7)"), Some((named, 1)));
 }

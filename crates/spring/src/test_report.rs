@@ -314,7 +314,8 @@ const TEST_SOURCES: [(&str, &str); 4] = [("java", "java"), ("kotlin", "kt"), ("k
 /// scaffolding uses, in the project root or one of its modules, then in their
 /// other folders of tests (`test_source_sets`). `None` when no such file exists rather than guessing
 /// further (a nonstandard source layout, a generated class, or a Kotlin file
-/// named after something other than its class) — the caller shows the
+/// named after something other than its class, which only a failure's stack trace
+/// tells: `test_source_file_named`) — the caller shows the
 /// pass/fail summary regardless, just without a click-to-jump for that one row.
 pub fn test_source_file(project_root: &Path, classname: &str) -> Option<PathBuf> {
     let relative = classname.split('$').next().unwrap_or(classname).replace('.', "/");
@@ -338,44 +339,79 @@ fn test_source_sets(module: &Path) -> Vec<PathBuf> {
     sets
 }
 
-/// The 1-based line a failing/errored test's own stack trace blames,
-/// within its own class — the first stack-frame line naming `classname`'s
-/// own simple (unqualified) name followed by `.java:<line>` (`.kt:` for Kotlin), e.g. `at
-/// com.example.CalcTest.addIsBroken(CalcTest.java:14)`. Verified against
-/// real JUnit 5 traces from both a real `mvn test`/`gradle test` failure
-/// (both tools produce this exact frame shape — a JUnit/AssertionFailedError
-/// stack trace, not a tool-specific format): the *first* such frame is the
+/// The file and the 1-based line a failing/errored test's own stack trace
+/// blames: those of the first frame in its class or in one nested there, e.g. `at
+/// com.example.CalcTest.addIsBroken(CalcTest.java:14)`. JUnit under Maven and
+/// under Gradle both print this shape. The *first* such frame is the
 /// right one, since every frame above it in the trace belongs to the
 /// assertion framework's own internals, not the test itself. `None` when no
 /// such frame is found (an exception with no stack trace, or one that never
-/// actually re-enters the test's own class — both possible, if rare).
-pub fn failure_line(detail: &str, classname: &str) -> Option<usize> {
-    let simple_name = classname.split('$').next().unwrap_or(classname).rsplit('.').next().unwrap_or(classname);
-    ["java", "kt"]
-        .iter()
-        .filter_map(|extension| {
-            let marker = format!("({simple_name}.{extension}:");
-            let start = detail.find(&marker)?;
-            Some((start, start + marker.len()))
-        })
-        .min()
-        .and_then(|(_, start)| {
-            let rest = &detail[start..];
-            rest[..rest.find(')')?].trim().parse().ok()
-        })
+/// actually re-enters the test's own class, both possible, if rare).
+pub fn failure_frame<'d>(detail: &'d str, classname: &str) -> Option<(&'d str, usize)> {
+    let class = classname.split('$').next().unwrap_or(classname);
+    detail.lines().find_map(|line| {
+        let (method, rest) = line.trim_start().strip_prefix("at ")?.split_once('(')?;
+        // `app//com.example.CalcTest.add`, after the class loader and the module.
+        let method = method.rsplit('/').next()?;
+        method.strip_prefix(class).filter(|rest| rest.starts_with(['.', '$']))?;
+        let (file, line) = rest.split_once(')')?.0.rsplit_once(':')?;
+        Some((file, line.parse().ok()?))
+    })
 }
 
-/// Where a failing `case` actually lives, for click-to-jump: the standard
-/// Maven/Gradle test source path for its class, plus the line its own stack
-/// trace blames (falling back to line 1 when the trace names none).
+/// The source file named `file` of the tests' class `classname`, which has
+/// another name: a Kotlin file may declare several classes. Looked for in the
+/// folder of the class's package, then in every other one, since Kotlin's folders
+/// may leave out the packages' common root, or all of them.
+fn test_source_file_named(project_root: &Path, classname: &str, file: &str) -> Option<PathBuf> {
+    let package = classname.rsplit_once('.').map_or("", |(package, _)| package);
+    let folder: PathBuf = package.split('.').collect();
+    let roots: Vec<PathBuf> = module_dirs(project_root)
+        .iter()
+        .flat_map(|module| test_source_sets(module))
+        .flat_map(|sources| ["kotlin", "java"].map(|dir| sources.join(dir)))
+        .collect();
+    let in_package = roots.iter().map(|root| root.join(&folder).join(file)).find(|path| path.is_file());
+    in_package.or_else(|| roots.iter().find_map(|root| file_of_package(root, file, package)))
+}
+
+/// The file named `name` anywhere below `dir` that says it is in `package`.
+fn file_of_package(dir: &Path, name: &str, package: &str) -> Option<PathBuf> {
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            // Not through a link, which may lead back up.
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push(entry.path());
+            } else if entry.file_name() == name && declared_package(&entry.path()) == package {
+                return Some(entry.path());
+            }
+        }
+    }
+    None
+}
+
+/// The package `file` says it is in; empty where it says none.
+fn declared_package(file: &Path) -> String {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let declared = text.lines().find_map(|line| line.trim().strip_prefix("package "));
+    declared.map_or_else(String::new, |package| package.trim().trim_end_matches(';').replace('`', ""))
+}
+
+/// Where a failing `case` actually lives, for click-to-jump: the file and the
+/// line its own stack trace blames, else the standard Maven/Gradle test source
+/// path for its class, at line 1.
 pub fn failure_location(project_root: &Path, case: &TestCase) -> Option<TestFailureLocation> {
-    let path = test_source_file(project_root, &case.classname)?;
-    let line = case
-        .detail
-        .as_deref()
-        .and_then(|detail| failure_line(detail, &case.classname))
-        .unwrap_or(1);
-    Some(TestFailureLocation { path, line })
+    let frame = case.detail.as_deref().and_then(|detail| failure_frame(detail, &case.classname));
+    let of_class = test_source_file(project_root, &case.classname);
+    let Some((file, line)) = frame else { return of_class.map(|path| TestFailureLocation { path, line: 1 }) };
+    if let Some(path) = of_class.as_ref().filter(|path| path.file_name().is_some_and(|name| name == file)) {
+        return Some(TestFailureLocation { path: path.clone(), line });
+    }
+    match test_source_file_named(project_root, &case.classname, file) {
+        Some(path) => Some(TestFailureLocation { path, line }),
+        None => of_class.map(|path| TestFailureLocation { path, line: 1 }),
+    }
 }
 
 #[cfg(test)]
