@@ -251,3 +251,51 @@ fn too_many_failed_tests_run_by_their_classes_and_far_too_many_not_at_all() {
     assert_eq!(filter_of(&of_many), None);
     assert_eq!(filter_of(&[]), None);
 }
+
+#[test]
+fn a_tasks_tests_are_those_reported_since_it_began_integration_tests_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let began = SystemTime::now();
+    let report = |at: &str, class: &str, written: SystemTime| {
+        let path = dir.path().join(at).join(format!("TEST-{class}.xml"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("<testsuite><testcase name='works' classname='{class}'/></testsuite>")).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(written).unwrap();
+    };
+    let classes = |tool: &str| {
+        let mut classes: Vec<String> = scan_task_reports(tool, dir.path(), began).into_iter().map(|case| case.classname).collect();
+        classes.sort();
+        classes
+    };
+    report("api/target/surefire-reports", "a.Old", began - Duration::from_secs(60));
+    assert!(classes(MAVEN).is_empty(), "no test ran");
+    report("api/target/surefire-reports", "a.CalcTest", began);
+    report("target/failsafe-reports", "a.CalcIT", began);
+    assert_eq!(classes(MAVEN), ["a.CalcIT", "a.CalcTest"]);
+    assert_eq!(scan_test_reports(MAVEN, dir.path()).len(), 2, "a test run has no integration tests");
+
+    report("build/test-results/integrationTest", "a.ShopTest", began);
+    report("libs/core/build/test-results/jvmTest", "a.CoreTest", began);
+    assert_eq!(classes(GRADLE), ["a.CoreTest", "a.ShopTest"]);
+}
+
+#[test]
+fn a_test_class_is_found_in_any_folder_of_tests() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |at: &str| {
+        let path = dir.path().join(at);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        path
+    };
+    let jvm = write("shared/src/jvmTest/kotlin/a/CoreTest.kt");
+    let integration = write("src/integrationTest/java/a/ShopTest.java");
+    let failsafe = write("src/it/java/a/CalcIT.java");
+    write("src/main/java/a/Main.java");
+    assert_eq!(test_source_file(dir.path(), "a.CoreTest"), Some(jvm));
+    assert_eq!(test_source_file(dir.path(), "a.ShopTest"), Some(integration));
+    assert_eq!(test_source_file(dir.path(), "a.CalcIT"), Some(failsafe));
+    assert_eq!(test_source_file(dir.path(), "a.Main"), None);
+    let unit = write("src/test/java/a/ShopTest.java");
+    assert_eq!(test_source_file(dir.path(), "a.ShopTest"), Some(unit), "the unit tests' folder first");
+}

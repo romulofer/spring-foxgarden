@@ -133,16 +133,17 @@ pub fn command(tool_id: &str, project_root: &Path, task: BuildTask) -> Option<Co
         (GRADLE, BuildTask::Compile) => Some(
             CommandSpec::new(gradle_program(project_root), project_root)
                 .arg("--console=plain")
-                .arg(gradle_compile_task(project_root)),
+                .args(gradle_compile_tasks(project_root)),
         ),
         (GRADLE, BuildTask::Rebuild) => Some(
             CommandSpec::new(gradle_program(project_root), project_root)
-                .args(["--console=plain", "clean", gradle_compile_task(project_root)]),
+                .args(["--console=plain", "clean"])
+                .args(gradle_compile_tasks(project_root)),
         ),
         (GRADLE, BuildTask::Test) => Some(
             CommandSpec::new(gradle_program(project_root), project_root)
                 .arg("--console=plain")
-                .arg("test"),
+                .args(gradle_test_tasks(project_root)),
         ),
         _ => None,
     };
@@ -158,8 +159,7 @@ pub fn command(tool_id: &str, project_root: &Path, task: BuildTask) -> Option<Co
 /// where a module has no match, since a multi-module run only matches in one of
 /// them. Gradle gets the same through an init script
 /// (`gradle::test_run_script`); its `--tests` writes the method after
-/// a dot, and a build with a Kotlin Multiplatform JVM target has `jvmTest`
-/// where others have `test`.
+/// a dot, after each task it is meant for (`gradle_test_tasks`).
 pub fn test_command(tool_id: &str, project_root: &Path, filter: &str) -> Option<CommandSpec> {
     tests_command(tool_id, project_root, Some(filter))
 }
@@ -180,16 +180,17 @@ fn tests_command(tool_id: &str, project_root: &Path, filter: Option<&str>) -> Op
                 .arg("test"),
         ),
         GRADLE => {
-            let task = if multiplatform_jvm_module_below(project_root, 0) { "jvmTest" } else { "test" };
             let mut command = CommandSpec::new(gradle_program(project_root), project_root).arg("--console=plain");
             // Without it the run still works in a single-module build, so a
             // temp directory that cannot be written only costs multi-module.
             if let Ok(script) = crate::gradle::test_run_script() {
                 command = command.arg("--init-script").arg(script.to_string_lossy());
             }
-            command = command.arg(task);
-            for test in filter.into_iter().flat_map(|filter| filter.split(',')) {
-                command = command.arg("--tests").arg(test.replace('#', "."));
+            for task in gradle_test_tasks(project_root) {
+                command = command.arg(task);
+                for test in filter.into_iter().flat_map(|filter| filter.split(',')) {
+                    command = command.arg("--tests").arg(test.replace('#', "."));
+                }
             }
             Some(command)
         }
@@ -220,22 +221,75 @@ pub fn task_command(tool_id: &str, project_root: &Path, arguments: &[String]) ->
 pub fn debug_test_command(tool_id: &str, project_root: &Path, filter: Option<&str>, port: u16) -> Option<Result<CommandSpec, String>> {
     let command = tests_command(tool_id, project_root, filter)?;
     Some(match tool_id {
-        MAVEN => Ok(command.arg(format!("-Dmaven.surefire.debug={}", crate::jdwp_agent(port)))),
-        _ => match crate::gradle::test_run_script() {
-            Ok(_) => Ok(command.arg(format!("-D{}={}", crate::gradle::TEST_JVM_OPTION_PROPERTY, crate::jdwp_agent(port)))),
-            Err(error) => Err(format!("could not write the Gradle init script: {error}")),
-        },
+        MAVEN => Ok(command.arg(format!("{SUREFIRE_JVM_OPTIONS}{}", crate::jdwp_agent(port)))),
+        _ => with_gradle_test_jvm_options(command, &[crate::jdwp_agent(port)]),
     })
 }
 
-/// The Gradle task that compiles the main code: `compileJava`, except in a
+/// `command`, a test run of this extension's, debugged or not, with `options`
+/// for the JVMs the tests run in, added to those the project's build gives
+/// them. `None` for a tool this extension does not own.
+pub fn with_test_jvm_options(tool_id: &str, mut command: CommandSpec, options: &[String]) -> Option<Result<CommandSpec, String>> {
+    match tool_id {
+        MAVEN => {
+            let options = options.iter().map(|option| surefire_quoted(option)).collect::<Vec<_>>().join(" ");
+            match command.args.iter_mut().find(|arg| arg.starts_with(SUREFIRE_JVM_OPTIONS)) {
+                Some(debugged) => *debugged = format!("{debugged} {options}"),
+                None => command = command.arg(format!("{SUREFIRE_JVM_OPTIONS}{options}")),
+            }
+            Some(Ok(command))
+        }
+        GRADLE => Some(with_gradle_test_jvm_options(command, options)),
+        _ => None,
+    }
+}
+
+/// What Surefire adds to the command line of each test JVM, after the
+/// `argLine` of the POM. `-DargLine` instead does nothing where the POM has one.
+const SUREFIRE_JVM_OPTIONS: &str = "-Dmaven.surefire.debug=";
+
+/// `option` as Surefire, which splits its line of options again, takes it for
+/// one. Its quotes have no escapes; an option with both kinds goes as it is.
+fn surefire_quoted(option: &str) -> String {
+    let quote = if option.contains('\'') { '"' } else { '\'' };
+    if option.contains([' ', '\'', '"']) && !option.contains(quote) { format!("{quote}{option}{quote}") } else { option.to_string() }
+}
+
+/// `command`, a Gradle one, with `options` where `gradle::test_run_script`
+/// looks for them: a property for each, numbered from 0.
+fn with_gradle_test_jvm_options(mut command: CommandSpec, options: &[String]) -> Result<CommandSpec, String> {
+    let script = crate::gradle::test_run_script().map_err(|error| format!("could not write the Gradle init script: {error}"))?;
+    let script = script.to_string_lossy().into_owned();
+    if !command.args.contains(&script) {
+        command = command.arg("--init-script").arg(script);
+    }
+    let property = format!("-D{}.", crate::gradle::TEST_JVM_OPTION_PROPERTY);
+    let given = command.args.iter().filter(|arg| arg.starts_with(&property)).count();
+    Ok(command.args(options.iter().enumerate().map(|(index, option)| format!("{property}{}={option}", given + index))))
+}
+
+/// The Gradle tasks that compile the main code: `compileJava`, except in a
 /// build with a Kotlin Multiplatform module that has a JVM target, which has no
 /// such task (`compileJava` is ambiguous there) and compiles through
-/// `jvmMainClasses`. Selected by name from the root, that task runs in every
-/// module that has it, so a root applying no plugin over `:shared` and
-/// `:composeApp` compiles both.
-fn gradle_compile_task(project_root: &Path) -> &'static str {
-    if multiplatform_jvm_module_below(project_root, 0) { "jvmMainClasses" } else { "compileJava" }
+/// `jvmMainClasses`, after the target's name. Selected by name from the root,
+/// that task runs in every module that has it, so a root applying no plugin
+/// over `:shared` and `:composeApp` compiles both.
+fn gradle_compile_tasks(project_root: &Path) -> Vec<String> {
+    let targets = GradleModules::below(project_root).jvm_targets;
+    if targets.is_empty() { vec!["compileJava".to_string()] } else { targets.iter().map(|target| format!("{target}MainClasses")).collect() }
+}
+
+/// The Gradle tasks that run the tests on the JVM: `test`, or in a build with
+/// Kotlin Multiplatform modules `jvmTest`, after the name of each JVM target,
+/// and `test` only if one of the other modules has tests. Gradle refuses a task
+/// no module has.
+pub(crate) fn gradle_test_tasks(project_root: &Path) -> Vec<String> {
+    let modules = GradleModules::below(project_root);
+    let mut tasks: Vec<String> = modules.jvm_targets.iter().map(|target| format!("{target}Test")).collect();
+    if tasks.is_empty() || modules.has_other_tests {
+        tasks.push("test".to_string());
+    }
+    tasks
 }
 
 /// How far below the root a Gradle module is looked for, as in `:libs:core`.
@@ -244,37 +298,64 @@ const MODULE_SEARCH_DEPTH: usize = 2;
 /// Directories that are never modules.
 const NOT_MODULES: [&str; 7] = [".git", ".gradle", ".idea", "build", "node_modules", "out", "target"];
 
-/// Whether `dir`, or a module below it, applies the multiplatform plugin and
-/// declares a JVM target.
-fn multiplatform_jvm_module_below(dir: &Path, depth: usize) -> bool {
-    if is_multiplatform_jvm_build(dir) {
-        return true;
-    }
-    if depth == MODULE_SEARCH_DEPTH {
-        return false;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else { return false };
-    entries.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).any(|path| {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        !name.starts_with('.') && !NOT_MODULES.contains(&name) && multiplatform_jvm_module_below(&path, depth + 1)
-    })
+/// What a build's scripts say of its modules.
+#[derive(Default)]
+struct GradleModules {
+    /// The names of the JVM targets of its Kotlin Multiplatform modules, each
+    /// once, sorted.
+    jvm_targets: Vec<String>,
+    /// Whether another kind of module has tests.
+    has_other_tests: bool,
 }
 
-fn is_multiplatform_jvm_build(dir: &Path) -> bool {
-    let build_file = ["build.gradle.kts", "build.gradle"]
-        .iter()
-        .find_map(|name| std::fs::read_to_string(dir.join(name)).ok())
-        .unwrap_or_default();
-    let code: Vec<&str> = build_file.lines().map(str::trim).filter(|line| !line.starts_with("//")).collect();
-    code.iter().any(|line| line.contains("multiplatform")) && code.iter().any(|line| declares_jvm_target(line))
+impl GradleModules {
+    /// Those of `project_root` and the directories below it.
+    fn below(project_root: &Path) -> Self {
+        let mut found = Self::default();
+        found.add(project_root, 0);
+        found.jvm_targets.sort();
+        found.jvm_targets.dedup();
+        found
+    }
+
+    fn add(&mut self, dir: &Path, depth: usize) {
+        let build_file = ["build.gradle.kts", "build.gradle"].iter().find_map(|name| std::fs::read_to_string(dir.join(name)).ok());
+        if let Some(build_file) = build_file {
+            let code: Vec<&str> = build_file.lines().map(str::trim).filter(|line| !line.starts_with("//")).collect();
+            let targets: Vec<String> = code.iter().filter_map(|line| jvm_target_name(line)).collect();
+            if !targets.is_empty() && code.iter().any(|line| line.contains("multiplatform")) {
+                self.jvm_targets.extend(targets);
+            } else if dir.join("src/test").is_dir() {
+                self.has_other_tests = true;
+            }
+        }
+        if depth == MODULE_SEARCH_DEPTH {
+            return;
+        }
+        for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path.is_dir()) {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if !name.starts_with('.') && !NOT_MODULES.contains(&name) {
+                self.add(&path, depth + 1);
+            }
+        }
+    }
 }
 
-/// Whether `line` calls the `jvm` target function (`jvm()`, `jvm("desktop")`,
-/// `jvm { }`), not `jvmToolchain(...)` or a name that merely ends in `jvm`.
-fn declares_jvm_target(line: &str) -> bool {
-    line.match_indices("jvm").any(|(at, _)| {
+/// The name of the target `line` declares by a call of the `jvm` function:
+/// `jvm` for `jvm()` and `jvm { }`, `desktop` for `jvm("desktop")`. Not
+/// `jvmToolchain(...)` or a name that merely ends in `jvm`.
+fn jvm_target_name(line: &str) -> Option<String> {
+    line.match_indices("jvm").find_map(|(at, _)| {
         let before_ok = line[..at].chars().next_back().is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '.'));
-        before_ok && line[at + 3..].trim_start().starts_with(['(', '{'])
+        let after = line[at + 3..].trim_start();
+        if !before_ok || !after.starts_with(['(', '{']) {
+            return None;
+        }
+        let named = after.strip_prefix('(').map(str::trim_start).and_then(|rest| {
+            let quote = rest.chars().next().filter(|c| ['"', '\''].contains(c))?;
+            rest[1..].split_once(quote).map(|(name, _)| name)
+        });
+        Some(named.filter(|name| !name.is_empty()).unwrap_or("jvm").to_string())
     })
 }
 

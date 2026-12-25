@@ -381,21 +381,26 @@ fn write_temp_script(label: &str, content: &str) -> std::io::Result<PathBuf> {
 /// `failOnNoMatchingTests` has no command-line flag; an init script sets it
 /// without touching the user's build files. KMP's `jvmTest` is a `Test` too.
 ///
-/// It also hands the test JVMs the option named by `TEST_JVM_OPTION_PROPERTY`,
-/// how a debug run attaches: Gradle has no command-line counterpart either.
+/// It also hands the test JVMs the options `TEST_JVM_OPTION_PROPERTY` names,
+/// such as how a debug run attaches: Gradle has no command-line counterpart
+/// either.
 const TEST_RUN_SCRIPT: &str = "\
-def foxgardenJvmOption = System.getProperty('foxgarden.test.jvm.option')
+def foxgardenJvmOptions = []
+while (System.getProperty('foxgarden.test.jvm.option.' + foxgardenJvmOptions.size()) != null) {
+    foxgardenJvmOptions << System.getProperty('foxgarden.test.jvm.option.' + foxgardenJvmOptions.size())
+}
 allprojects {
     tasks.withType(Test).configureEach {
         filter.failOnNoMatchingTests = false
-        if (foxgardenJvmOption) {
-            jvmArgs(foxgardenJvmOption)
+        if (foxgardenJvmOptions) {
+            jvmArgs(foxgardenJvmOptions)
         }
     }
 }
 ";
 
-/// The system property (`-D`) `TEST_RUN_SCRIPT` reads a JVM option from.
+/// The system properties (`-D`) `TEST_RUN_SCRIPT` reads JVM options from: this
+/// name with `.0`, `.1` and so on after it.
 pub(crate) const TEST_JVM_OPTION_PROPERTY: &str = "foxgarden.test.jvm.option";
 
 /// Writes `TEST_RUN_SCRIPT` to a fixed path in the temp directory and

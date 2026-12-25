@@ -25,6 +25,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 use fg_extension::{
     AnalyzerFinding, CallTarget, Capability, CommentTokens, AnalyzerRun, BuildProblem, BuildTask, BuildToolHandle, CodeGeneration, CommandSpec, ConfigProperty, Contributions, CoverageReport,
@@ -421,6 +422,14 @@ impl Extension for SpringExtension {
 
     fn test_results(&self, tool_id: &str, project_root: &Path) -> Vec<TestCase> {
         test_report::scan_test_reports(tool_id, project_root)
+    }
+
+    fn task_tests(&self, tool_id: &str, dir: &Path, since: SystemTime) -> Vec<TestCase> {
+        test_report::scan_task_reports(tool_id, dir, since)
+    }
+
+    fn with_test_runtime_arguments(&self, tool_id: &str, command: CommandSpec, arguments: &[String]) -> Option<Result<CommandSpec, String>> {
+        build_tools::with_test_jvm_options(tool_id, command, arguments)
     }
 
     fn test_case_matches(&self, _tool_id: &str, case: &TestCase, filter: &str) -> bool {

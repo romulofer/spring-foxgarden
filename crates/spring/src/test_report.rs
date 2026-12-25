@@ -21,6 +21,7 @@
 //!   regardless of which tool produced the report.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use fg_extension::{TestCase, TestFailureLocation, TestOutcome};
 use quick_xml::Reader;
@@ -29,15 +30,36 @@ use quick_xml::events::Event;
 use crate::build_tools::{GRADLE, MAVEN};
 use crate::xml::attr;
 
-/// Where `tool` writes its own JUnit-XML reports, relative to
-/// `project_root` — verified against a real `mvn -B test`/`gradle
-/// --console=plain test` run each (`TEST-<FQCN>.xml` per test class, both
-/// tools, not just one directory guessed from the other's).
-fn test_report_dir(tool_id: &str, project_root: &Path) -> Option<PathBuf> {
+/// Where a test run of `tool_id` writes its JUnit-XML reports in `module`, one
+/// of `project_root`'s: `TEST-<FQCN>.xml` per test class for both tools. Gradle
+/// has a directory for each task.
+fn test_report_dirs(tool_id: &str, project_root: &Path) -> Vec<PathBuf> {
+    let within: Vec<PathBuf> = match tool_id {
+        MAVEN => vec![Path::new("target").join("surefire-reports")],
+        GRADLE => {
+            let results = Path::new("build").join("test-results");
+            crate::build_tools::gradle_test_tasks(project_root).iter().map(|task| results.join(task)).collect()
+        }
+        _ => return Vec::new(),
+    };
+    module_dirs(project_root).iter().flat_map(|module| within.iter().map(|dir| module.join(dir))).collect()
+}
+
+/// Where any task of `tool_id` run in `dir` may have written such reports:
+/// Failsafe's of the integration tests too, and those of each Gradle task.
+fn task_report_dirs(tool_id: &str, dir: &Path) -> Vec<PathBuf> {
+    let modules = module_dirs(dir);
     match tool_id {
-        MAVEN => Some(project_root.join("target").join("surefire-reports")),
-        GRADLE => Some(project_root.join("build").join("test-results").join("test")),
-        _ => None,
+        MAVEN => modules
+            .iter()
+            .flat_map(|module| ["surefire-reports", "failsafe-reports"].map(|name| module.join("target").join(name)))
+            .collect(),
+        GRADLE => modules
+            .iter()
+            .flat_map(|module| std::fs::read_dir(module.join("build").join("test-results")).into_iter().flatten().flatten())
+            .map(|entry| entry.path())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -77,34 +99,38 @@ fn module_dirs(project_root: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Reads and parses every `TEST-*.xml` report `tool`'s own last test run
+/// Reads and parses every `TEST-*.xml` report the last test run of `tool_id`
 /// left behind. A report that can't be read or fails to parse is silently
 /// skipped rather than failing the whole scan — a leftover file from a
 /// differently-shaped older run shouldn't hide every other class's real
 /// results. Empty (no reports directory at all, e.g. the test task never
 /// ran) degrades to an empty `Vec`, not an error.
 pub fn scan_test_reports(tool_id: &str, project_root: &Path) -> Vec<TestCase> {
-    let mut cases = Vec::new();
-    for module in module_dirs(project_root) {
-        let Some(dir) = test_report_dir(tool_id, &module) else {
-            return Vec::new();
-        };
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !is_report(&path) {
-                continue;
-            }
-            if let Ok(xml) = std::fs::read_to_string(&path)
-                && let Ok(mut parsed) = parse_junit_xml(&xml)
-            {
-                cases.append(&mut parsed);
-            }
-        }
-    }
-    cases
+    reports_in(&test_report_dirs(tool_id, project_root)).filter_map(|path| read_report(&path)).flatten().collect()
+}
+
+/// How far a file's time may be behind the clock: Linux takes it from the last
+/// timer tick.
+const FILE_CLOCK_LAG: Duration = Duration::from_millis(50);
+
+/// The tests a task of `tool_id`, run in `dir` from `since` on, reported. Those
+/// of an earlier run stay out: a task need not run any (`package -DskipTests`).
+pub fn scan_task_reports(tool_id: &str, dir: &Path, since: SystemTime) -> Vec<TestCase> {
+    let since = since.checked_sub(FILE_CLOCK_LAG).unwrap_or(since);
+    reports_in(&task_report_dirs(tool_id, dir))
+        .filter(|path| std::fs::metadata(path).and_then(|file| file.modified()).is_ok_and(|written| written >= since))
+        .filter_map(|path| read_report(&path))
+        .flatten()
+        .collect()
+}
+
+/// The report files in `dirs`.
+fn reports_in(dirs: &[PathBuf]) -> impl Iterator<Item = PathBuf> {
+    dirs.iter().flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten()).map(|entry| entry.path()).filter(|path| is_report(path))
+}
+
+fn read_report(path: &Path) -> Option<Vec<TestCase>> {
+    parse_junit_xml(&std::fs::read_to_string(path).ok()?).ok()
 }
 
 /// The longest [`failed_filter`]: Windows takes a command line of 8,191.
@@ -154,10 +180,8 @@ fn method_of(case: &TestCase) -> Option<&str> {
 /// testing, its code not compiling, shows no results. Gradle then runs tests
 /// again that it would otherwise take as done.
 pub fn remove_reports(tool_id: &str, project_root: &Path) {
-    for dir in module_dirs(project_root).iter().filter_map(|module| test_report_dir(tool_id, module)) {
-        for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| is_report(path)) {
-            let _ = std::fs::remove_file(path);
-        }
+    for path in reports_in(&test_report_dirs(tool_id, project_root)) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -287,18 +311,31 @@ const TEST_SOURCES: [(&str, &str); 4] = [("java", "java"), ("kotlin", "kt"), ("k
 /// The most likely source file for `classname`'s own test — standard
 /// Maven/Gradle layout (`src/test/java/<package/path>/<ClassName>.java`, or
 /// `src/test/kotlin/...` with `.kt`), the convention both tools' own
-/// scaffolding uses, in the project root or one of its modules. `None` when no such file exists rather than guessing
+/// scaffolding uses, in the project root or one of its modules, then in their
+/// other folders of tests (`test_source_sets`). `None` when no such file exists rather than guessing
 /// further (a nonstandard source layout, a generated class, or a Kotlin file
 /// named after something other than its class) — the caller shows the
 /// pass/fail summary regardless, just without a click-to-jump for that one row.
 pub fn test_source_file(project_root: &Path, classname: &str) -> Option<PathBuf> {
     let relative = classname.split('$').next().unwrap_or(classname).replace('.', "/");
     module_dirs(project_root).into_iter().find_map(|module| {
-        TEST_SOURCES
-            .iter()
-            .map(|(dir, extension)| module.join("src").join("test").join(dir).join(format!("{relative}.{extension}")))
-            .find(|candidate| candidate.is_file())
+        test_source_sets(&module).iter().find_map(|sources| {
+            TEST_SOURCES
+                .iter()
+                .map(|(dir, extension)| sources.join(dir).join(format!("{relative}.{extension}")))
+                .find(|candidate| candidate.is_file())
+        })
     })
+}
+
+/// The folders of `module` that hold tests: `src/test` first, then `src/it`,
+/// `src/integrationTest`, a Multiplatform module's `src/jvmTest`.
+fn test_source_sets(module: &Path) -> Vec<PathBuf> {
+    let named = |path: &Path| path.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_lowercase();
+    let folders = std::fs::read_dir(module.join("src")).into_iter().flatten().flatten().map(|entry| entry.path());
+    let mut sets: Vec<PathBuf> = folders.filter(|path| named(path).contains("test") || named(path) == "it").collect();
+    sets.sort_by_key(|path| (named(path) != "test", named(path)));
+    sets
 }
 
 /// The 1-based line a failing/errored test's own stack trace blames,

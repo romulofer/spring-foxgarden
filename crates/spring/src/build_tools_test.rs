@@ -221,9 +221,10 @@ fn a_plain_gradle_project_compiles_with_compile_java() {
 
 #[test]
 fn a_multiplatform_module_with_a_jvm_target_compiles_through_its_jvm_classes_task() {
-    for target in ["    jvm()", "    jvm(\"desktop\")", "    jvm {", "kotlin { jvm(); iosArm64() }"] {
+    let targets = [("    jvm()", "jvm"), ("    jvm(\"desktop\")", "desktop"), ("    jvm {", "jvm"), ("kotlin { jvm(); iosArm64() }", "jvm")];
+    for (target, name) in targets {
         let dir = gradle_project(&format!("plugins {{ kotlin(\"multiplatform\") }}\nkotlin {{\n{target}\n}}\n"));
-        assert_eq!(gradle_compile_args(&dir), ["--console=plain", "jvmMainClasses"], "{target}");
+        assert_eq!(gradle_compile_args(&dir), ["--console=plain".to_string(), format!("{name}MainClasses")], "{target}");
     }
 }
 
@@ -326,9 +327,9 @@ fn a_debugged_test_run_is_the_filtered_one_with_the_jvms_dialing_the_debugger() 
     let plain = test_command(GRADLE, dir.path(), "a.B#c").unwrap();
     let gradle = debug_test_command(GRADLE, dir.path(), Some("a.B#c"), 45871).unwrap().unwrap();
     assert_eq!(gradle.args[..plain.args.len()], plain.args);
-    assert_eq!(gradle.args[plain.args.len()..], [format!("-Dfoxgarden.test.jvm.option={AGENT}")]);
+    assert_eq!(gradle.args[plain.args.len()..], [format!("-Dfoxgarden.test.jvm.option.0={AGENT}")]);
     let script = std::fs::read_to_string(&gradle.args[2]).unwrap();
-    assert!(script.contains("System.getProperty('foxgarden.test.jvm.option')"), "{script}");
+    assert!(script.contains("System.getProperty('foxgarden.test.jvm.option.' + "), "{script}");
 }
 
 #[test]
@@ -401,4 +402,55 @@ fn a_task_is_the_tools_own_command_line_after_the_projects_settings() {
     let gradle = task_command(GRADLE, dir.path(), &arguments).unwrap();
     assert!(gradle.args.ends_with(&["--console=plain".to_string(), "clean".to_string(), "verify".to_string()]), "{:?}", gradle.args);
     assert!(task_command("bazel", dir.path(), &arguments).is_none());
+}
+
+#[test]
+fn the_tests_jvm_options_join_those_of_the_project_and_of_the_debugger() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = ["-Xmx300m", "-Dgreet=hi there", "-Dquoted=it's"].map(String::from);
+    let with_options = |tool: &str, command| with_test_jvm_options(tool, command, &options).unwrap().unwrap().args;
+
+    let maven = with_options(MAVEN, command(MAVEN, dir.path(), BuildTask::Test).unwrap());
+    assert_eq!(maven, ["-B", "test", "-Dmaven.surefire.debug=-Xmx300m '-Dgreet=hi there' \"-Dquoted=it's\""]);
+    let debugged = with_options(MAVEN, debug_test_command(MAVEN, dir.path(), None, 45871).unwrap().unwrap());
+    let surefire: Vec<_> = debugged.iter().filter(|arg| arg.starts_with("-Dmaven.surefire.debug=")).collect();
+    assert_eq!(surefire.len(), 1, "{debugged:?}");
+    assert!(surefire[0].starts_with("-Dmaven.surefire.debug=-agentlib:jdwp") && surefire[0].contains(" -Xmx300m '-D"), "{surefire:?}");
+
+    let numbered = |from: usize| -> Vec<String> {
+        options.iter().enumerate().map(|(index, option)| format!("-Dfoxgarden.test.jvm.option.{}={option}", from + index)).collect()
+    };
+    let gradle = with_options(GRADLE, command(GRADLE, dir.path(), BuildTask::Test).unwrap());
+    assert_eq!(gradle[..3], ["--console=plain", "test", "--init-script"]);
+    assert_eq!(gradle[4..], numbered(0));
+    let debugged = with_options(GRADLE, debug_test_command(GRADLE, dir.path(), None, 45871).unwrap().unwrap());
+    assert!(debugged.ends_with(&numbered(1)), "{debugged:?}");
+    assert_eq!(debugged.iter().filter(|arg| *arg == "--init-script").count(), 1, "{debugged:?}");
+    assert!(with_test_jvm_options("bazel", CommandSpec::new("bazel", dir.path()), &options).is_none());
+}
+
+#[test]
+fn a_multiplatform_builds_tests_run_through_the_task_of_each_jvm_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = |name: &str, script: &str| {
+        std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        std::fs::write(dir.path().join(name).join("build.gradle.kts"), script).unwrap();
+    };
+    let test_args = || command(GRADLE, dir.path(), BuildTask::Test).unwrap().args[1..].to_vec();
+    module("shared", "plugins { kotlin(\"multiplatform\") }\nkotlin {\n    jvmToolchain(21)\n    jvm(\"desktop\") {\n    }\n}\n");
+    assert_eq!(test_args(), ["desktopTest"]);
+    module("core", "plugins { kotlin(\"multiplatform\") }\nkotlin { jvm() }\n");
+    module("server", "plugins { kotlin(\"jvm\") }\n");
+    assert_eq!(test_args(), ["desktopTest", "jvmTest"], "the server has no tests");
+    assert_eq!(gradle_compile_args(&dir), ["--console=plain", "desktopMainClasses", "jvmMainClasses"]);
+
+    std::fs::create_dir_all(dir.path().join("server/src/test/kotlin")).unwrap();
+    assert_eq!(test_args(), ["desktopTest", "jvmTest", "test"]);
+    let one = test_command(GRADLE, dir.path(), "a.B#c").unwrap();
+    assert_eq!(one.args[3..], ["desktopTest", "--tests", "a.B.c", "jvmTest", "--tests", "a.B.c", "test", "--tests", "a.B.c"]);
+
+    let reports = dir.path().join("shared/build/test-results/desktopTest");
+    std::fs::create_dir_all(&reports).unwrap();
+    std::fs::write(reports.join("TEST-a.B.xml"), "<testsuite><testcase name='c[desktop]' classname='a.B'/></testsuite>").unwrap();
+    assert_eq!(crate::test_report::scan_test_reports(GRADLE, dir.path()).len(), 1);
 }
