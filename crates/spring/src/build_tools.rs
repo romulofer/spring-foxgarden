@@ -161,6 +161,11 @@ pub fn command(tool_id: &str, project_root: &Path, task: BuildTask) -> Option<Co
 /// a dot, and a build with a Kotlin Multiplatform JVM target has `jvmTest`
 /// where others have `test`.
 pub fn test_command(tool_id: &str, project_root: &Path, filter: &str) -> Option<CommandSpec> {
+    tests_command(tool_id, project_root, Some(filter))
+}
+
+/// [`test_command`], or all of the project's tests without a `filter`.
+fn tests_command(tool_id: &str, project_root: &Path, filter: Option<&str>) -> Option<CommandSpec> {
     // The command is built to be run at once.
     crate::test_report::remove_reports(tool_id, project_root);
     let command = match tool_id {
@@ -169,7 +174,7 @@ pub fn test_command(tool_id: &str, project_root: &Path, filter: &str) -> Option<
         MAVEN => Some(
             CommandSpec::new(maven_program(project_root), project_root)
                 .arg("-B")
-                .arg(format!("-Dtest={}", filter.replace(' ', "*")))
+                .args(filter.map(|filter| format!("-Dtest={}", filter.replace(' ', "*"))))
                 .arg("-Dsurefire.failIfNoSpecifiedTests=false")
                 .arg("-DfailIfNoSpecifiedTests=false")
                 .arg("test"),
@@ -183,7 +188,7 @@ pub fn test_command(tool_id: &str, project_root: &Path, filter: &str) -> Option<
                 command = command.arg("--init-script").arg(script.to_string_lossy());
             }
             command = command.arg(task);
-            for test in filter.split(',') {
+            for test in filter.into_iter().flat_map(|filter| filter.split(',')) {
                 command = command.arg("--tests").arg(test.replace('#', "."));
             }
             Some(command)
@@ -193,15 +198,27 @@ pub fn test_command(tool_id: &str, project_root: &Path, filter: &str) -> Option<
     command.map(|command| JavaSettings::load(project_root).apply(tool_id, command))
 }
 
-/// [`test_command`], with every test JVM waiting for a debugger on `port`.
+/// Maven or Gradle with `arguments`, the goals or tasks and options a user
+/// would write after its name. `None` for a tool this extension does not own.
+pub fn task_command(tool_id: &str, project_root: &Path, arguments: &[String]) -> Option<CommandSpec> {
+    let command = match tool_id {
+        MAVEN => CommandSpec::new(maven_program(project_root), project_root).arg("-B"),
+        GRADLE => CommandSpec::new(gradle_program(project_root), project_root).arg("--console=plain"),
+        _ => return None,
+    };
+    Some(JavaSettings::load(project_root).apply(tool_id, command.args(arguments)))
+}
+
+/// [`test_command`], or all of the project's tests without a `filter`, with
+/// every test JVM waiting for a debugger on `port`.
 /// `None` for a tool this extension does not own.
 ///
 /// Surefire takes the agent as `maven.surefire.debug`, added to whatever
 /// `argLine` the POM has. Gradle has only `--debug-jvm`, tied to port 5005 and
 /// a listening JVM, so the init script adds the option instead; the port being
 /// new each time also keeps the test task from being up to date.
-pub fn debug_test_command(tool_id: &str, project_root: &Path, filter: &str, port: u16) -> Option<Result<CommandSpec, String>> {
-    let command = test_command(tool_id, project_root, filter)?;
+pub fn debug_test_command(tool_id: &str, project_root: &Path, filter: Option<&str>, port: u16) -> Option<Result<CommandSpec, String>> {
+    let command = tests_command(tool_id, project_root, filter)?;
     Some(match tool_id {
         MAVEN => Ok(command.arg(format!("-Dmaven.surefire.debug={}", crate::jdwp_agent(port)))),
         _ => match crate::gradle::test_run_script() {

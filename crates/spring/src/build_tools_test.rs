@@ -310,7 +310,7 @@ fn gradle_uses_jvm_test_where_a_multiplatform_module_has_no_test_task() {
 fn a_filtered_test_run_is_not_offered_for_a_tool_it_does_not_own() {
     let dir = tempfile::tempdir().unwrap();
     assert!(test_command("bazel", dir.path(), "a.B").is_none());
-    assert!(debug_test_command("bazel", dir.path(), "a.B", 5005).is_none());
+    assert!(debug_test_command("bazel", dir.path(), Some("a.B"), 5005).is_none());
 }
 
 #[test]
@@ -319,12 +319,12 @@ fn a_debugged_test_run_is_the_filtered_one_with_the_jvms_dialing_the_debugger() 
     let dir = tempfile::tempdir().unwrap();
 
     let plain = test_command(MAVEN, dir.path(), "a.B#c").unwrap();
-    let maven = debug_test_command(MAVEN, dir.path(), "a.B#c", 45871).unwrap().unwrap();
+    let maven = debug_test_command(MAVEN, dir.path(), Some("a.B#c"), 45871).unwrap().unwrap();
     assert_eq!(maven.args[..plain.args.len()], plain.args);
     assert_eq!(maven.args[plain.args.len()..], [format!("-Dmaven.surefire.debug={AGENT}")]);
 
     let plain = test_command(GRADLE, dir.path(), "a.B#c").unwrap();
-    let gradle = debug_test_command(GRADLE, dir.path(), "a.B#c", 45871).unwrap().unwrap();
+    let gradle = debug_test_command(GRADLE, dir.path(), Some("a.B#c"), 45871).unwrap().unwrap();
     assert_eq!(gradle.args[..plain.args.len()], plain.args);
     assert_eq!(gradle.args[plain.args.len()..], [format!("-Dfoxgarden.test.jvm.option={AGENT}")]);
     let script = std::fs::read_to_string(&gradle.args[2]).unwrap();
@@ -377,4 +377,28 @@ fn a_test_run_starts_without_the_reports_of_earlier_ones() {
         assert!(crate::test_report::scan_test_reports(tool, dir.path()).is_empty());
         assert!(reports.join("a.CalcTest.txt").is_file());
     }
+}
+
+#[test]
+fn all_tests_are_debugged_without_a_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let maven = debug_test_command(MAVEN, dir.path(), None, 45871).unwrap().unwrap();
+    assert!(!maven.args.iter().any(|arg| arg.starts_with("-Dtest=")), "{:?}", maven.args);
+    assert!(maven.args.iter().any(|arg| arg.starts_with("-Dmaven.surefire.debug=")), "{:?}", maven.args);
+    let gradle = debug_test_command(GRADLE, dir.path(), None, 45871).unwrap().unwrap();
+    assert!(gradle.args.iter().any(|arg| arg == "test") && !gradle.args.iter().any(|arg| arg == "--tests"), "{:?}", gradle.args);
+}
+
+#[test]
+fn a_task_is_the_tools_own_command_line_after_the_projects_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".foxgarden")).unwrap();
+    std::fs::write(dir.path().join(".foxgarden/project.json"), r#"{"settings":{"java.language_level":"21"}}"#).unwrap();
+    let arguments = ["clean".to_string(), "verify".to_string()];
+    let maven = task_command(MAVEN, dir.path(), &arguments).unwrap();
+    assert!(maven.args.ends_with(&["-B".to_string(), "clean".to_string(), "verify".to_string()]), "{:?}", maven.args);
+    assert!(maven.args.iter().any(|arg| arg == "-Dmaven.compiler.release=21"), "{:?}", maven.args);
+    let gradle = task_command(GRADLE, dir.path(), &arguments).unwrap();
+    assert!(gradle.args.ends_with(&["--console=plain".to_string(), "clean".to_string(), "verify".to_string()]), "{:?}", gradle.args);
+    assert!(task_command("bazel", dir.path(), &arguments).is_none());
 }

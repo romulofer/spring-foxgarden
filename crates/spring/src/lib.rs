@@ -370,6 +370,10 @@ impl Extension for SpringExtension {
         build_tools::test_command(tool_id, project_root, filter)
     }
 
+    fn task_command(&self, tool_id: &str, project_root: &Path, arguments: &[String]) -> Option<CommandSpec> {
+        build_tools::task_command(tool_id, project_root, arguments)
+    }
+
     fn run_command(&self, tool_id: &str, project_root: &Path, run: &RunSpec) -> Option<Result<CommandSpec, String>> {
         run::command(tool_id, project_root, run)
     }
@@ -383,7 +387,8 @@ impl Extension for SpringExtension {
     ) -> Option<Result<CommandSpec, String>> {
         match target {
             DebugTarget::Program(run) => run::debug_command(tool_id, project_root, run, port),
-            DebugTarget::Tests(filter) => build_tools::debug_test_command(tool_id, project_root, filter, port),
+            DebugTarget::Tests(filter) => build_tools::debug_test_command(tool_id, project_root, Some(filter), port),
+            DebugTarget::AllTests => build_tools::debug_test_command(tool_id, project_root, None, port),
         }
     }
 
