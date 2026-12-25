@@ -47,7 +47,10 @@ pub(super) fn everything_declared() -> Contributions {
         debug_adapters: vec![DebugAdapterContribution {
             language_id: JAVA.to_string(),
             adapter_id: "java".to_string(),
-            start: DebugAdapterStart::LanguageServer { command: "vscode.java.startDebugSession".to_string() },
+            start: DebugAdapterStart::LanguageServer {
+                command: "vscode.java.startDebugSession".to_string(),
+                arguments: vec![crate::java_debugger::start_options()],
+            },
             also_debugs: vec![KOTLIN.to_string()],
             exception_filters: crate::debug_exceptions::filters(),
             pauses_by_class: true,

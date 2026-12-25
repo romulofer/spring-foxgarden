@@ -20,14 +20,14 @@ pub(super) const KOTLIN_LANGUAGE_SERVER_URL: &str =
 pub(super) const KOTLIN_LANGUAGE_SERVER_SHA256: &str = "4fe7d71d087b307c7869036171bd9d8c6a4284cd7c25b89098b0a24eb2d9b6d2";
 
 /// `com.microsoft.java.debug.plugin` is not on Maven Central past 0.53.1;
-/// 0.53.2 ships inside `vscjava/vscode-java-debug` 0.59.0's `.vsix` on Open
+/// 0.53.2 ships inside `vscjava/vscode-java-debug` 0.60.1's `.vsix` on Open
 /// VSX, so the pin is the `.vsix` and the jar one entry of it.
 const JAVA_DEBUG_PLUGIN_VERSION: &str = "0.53.2";
 
 pub(super) const JAVA_DEBUG_VSIX_URL: &str =
-    "https://open-vsx.org/api/vscjava/vscode-java-debug/0.59.0/file/vscjava.vscode-java-debug-0.59.0.vsix";
+    "https://open-vsx.org/api/vscjava/vscode-java-debug/0.60.1/file/vscjava.vscode-java-debug-0.60.1.vsix";
 
-pub(super) const JAVA_DEBUG_VSIX_SHA256: &str = "87627e24dbb5b01137decc0265f043cb08adad22af3c195f1ba39898dafb1588";
+pub(super) const JAVA_DEBUG_VSIX_SHA256: &str = "358acd8d7fc78bbaeb0149098ebd312aa6b39a60b7fa4ead20f3b2f8d4b826b2";
 
 pub(super) const JAVA_DEBUG_VSIX_ENTRY: &str = "extension/server/com.microsoft.java.debug.plugin-0.53.2.jar";
 

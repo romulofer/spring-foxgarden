@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use fg_extension::{DebugAttach, ServerStartContext};
+use fg_extension::{DebugAdapterAddress, DebugAttach, ServerStartContext};
 
 use super::kotlin_server::lsp_cache_dir;
 use super::server_pins::java_debug_plugin_file_name;
@@ -27,6 +27,24 @@ pub(super) fn java_debug_log_message(message: &str) -> String {
     }
     let has_expression = !sent.is_empty();
     sent + &text(rest, has_expression)
+}
+
+/// The argument of `vscode.java.startDebugSession`: JSON within a JSON string.
+/// java-debug refuses a client of the protocol before 2, whose port anyone on
+/// this machine could connect to, since `vscode-java-debug` 0.60; older ones
+/// take no argument and pass over it.
+pub(super) fn start_options() -> String {
+    serde_json::json!(serde_json::json!({ "protocolVersion": 2 }).to_string()).to_string()
+}
+
+/// Where java-debug listens, by its `answer`: `{"host", "port", "authToken"}`,
+/// the token to be sent first on each connection. `None` for the bare port an
+/// older one answers with.
+pub(super) fn java_debug_address(answer: &str) -> Option<DebugAdapterAddress> {
+    let answer: serde_json::Value = serde_json::from_str(answer).ok()?;
+    let port = answer.get("port")?.as_u64().and_then(|port| u16::try_from(port).ok()).filter(|port| *port != 0)?;
+    let token = answer.get("authToken")?.as_str().filter(|token| !token.is_empty() && !token.contains(['\r', '\n']))?;
+    Some(DebugAdapterAddress { port, greeting: format!("JavaDebug-Auth: {token}\r\n\r\n") })
 }
 
 /// The `attach` arguments java-debug takes. No `projectName`: the name jdt.ls

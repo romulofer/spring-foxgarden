@@ -283,6 +283,18 @@ fn detecting_a_nonexistent_binary_is_an_error_not_a_panic() {
 }
 
 #[test]
+fn java_debug_is_greeted_with_the_token_it_answered_with() {
+    assert_eq!(crate::java_debugger::start_options(), r#""{\"protocolVersion\":2}""#);
+    let address = |answer: &str| SpringExtension.debug_adapter_address("java", answer);
+    let found = address(r#"{"host":"127.0.0.1","port":33267,"authToken":"aB3","protocolVersion":2}"#).unwrap();
+    assert_eq!((found.port, found.greeting.as_str()), (33267, "JavaDebug-Auth: aB3\r\n\r\n"));
+    // An older one answers with the port alone, which needs no reading.
+    for other in ["33267", r#"{"port":33267}"#, r#"{"port":33267,"authToken":"a\r\nb"}"#] {
+        assert_eq!(address(other), None, "{other}");
+    }
+}
+
+#[test]
 fn java_debug_attaches_to_the_address_it_is_given_and_names_no_project() {
     let attach = DebugAttach { host: "127.0.0.1".to_string(), port: 45871, source_roots: vec!["/tmp/a".into()] };
     let json = SpringExtension

@@ -124,7 +124,7 @@ use installed_jdks::{
     scan_installed_runtimes,
 };
 pub(crate) use java_debugger::jdwp_agent;
-use java_debugger::{java_debug_attach_arguments, java_debug_log_message};
+use java_debugger::{java_debug_address, java_debug_attach_arguments, java_debug_log_message};
 pub(crate) use jdtls::FAVORITE_STATIC_MEMBERS;
 use jdtls::{resolve_jdtls, resolve_jdtls_java};
 use kotlin_server::resolve_kotlin_ls;
@@ -627,6 +627,10 @@ impl Extension for SpringExtension {
 
     fn new_file_template(&self, language_id: &str, project_root: &Path, file_path: &Path) -> Option<String> {
         boilerplate::generate(language_id, project_root, file_path)
+    }
+
+    fn debug_adapter_address(&self, adapter_id: &str, answer: &str) -> Option<fg_extension::DebugAdapterAddress> {
+        (adapter_id == "java").then(|| java_debug_address(answer)).flatten()
     }
 
     fn debug_attach_arguments(&self, adapter_id: &str, attach: &DebugAttach) -> Option<String> {
