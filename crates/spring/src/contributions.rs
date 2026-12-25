@@ -2,7 +2,7 @@
 
 use fg_extension::{
     ArchiveKind, CompanionFile, Contributions, DebugAdapterContribution, DebugAdapterStart, FileIcon,
-    GrammarContribution, GrammarSource, HostRuntime, LanguageServerContribution, LatestVersionSource, ServerInstall,
+    GrammarContribution, GrammarSource, HostRuntime, InstallMethod, LanguageServerContribution, LatestVersionSource, ServerInstall,
     VirtualDocuments,
 };
 
@@ -85,17 +85,19 @@ pub(super) fn everything_declared() -> Contributions {
                 // Python launcher), so the newest version comes from tags.
                 install: Some(ServerInstall {
                     version: JDTLS_VERSION.to_string(),
-                    download_url: JDTLS_URL.to_string(),
-                    sha256: JDTLS_SHA256.to_string(),
-                    archive: ArchiveKind::TarGz,
+                    method: InstallMethod::Archive {
+                        download_url: JDTLS_URL.to_string(),
+                        sha256: JDTLS_SHA256.to_string(),
+                        kind: ArchiveKind::TarGz,
+                        // The debugger runs inside jdt.ls as this bundle.
+                        companions: vec![CompanionFile {
+                            download_url: JAVA_DEBUG_VSIX_URL.to_string(),
+                            sha256: JAVA_DEBUG_VSIX_SHA256.to_string(),
+                            zip_entry: Some(JAVA_DEBUG_VSIX_ENTRY.to_string()),
+                            file_name: java_debug_plugin_file_name(),
+                        }],
+                    },
                     launcher: vec!["bin".to_string(), "jdtls".to_string()],
-                    // The debugger runs inside jdt.ls as this bundle.
-                    companions: vec![CompanionFile {
-                        download_url: JAVA_DEBUG_VSIX_URL.to_string(),
-                        sha256: JAVA_DEBUG_VSIX_SHA256.to_string(),
-                        zip_entry: Some(JAVA_DEBUG_VSIX_ENTRY.to_string()),
-                        file_name: java_debug_plugin_file_name(),
-                    }],
                     github_repo: "eclipse-jdtls/eclipse.jdt.ls".to_string(),
                     latest_version_source: LatestVersionSource::Tags,
                     note: "Downloads Eclipse's own prebuilt distribution (about 51 MB) and the java-debug \
@@ -115,11 +117,13 @@ pub(super) fn everything_declared() -> Contributions {
                 virtual_documents: None,
                 install: Some(ServerInstall {
                     version: KOTLIN_LANGUAGE_SERVER_VERSION.to_string(),
-                    download_url: KOTLIN_LANGUAGE_SERVER_URL.to_string(),
-                    sha256: KOTLIN_LANGUAGE_SERVER_SHA256.to_string(),
-                    archive: ArchiveKind::Zip,
+                    method: InstallMethod::Archive {
+                        download_url: KOTLIN_LANGUAGE_SERVER_URL.to_string(),
+                        sha256: KOTLIN_LANGUAGE_SERVER_SHA256.to_string(),
+                        kind: ArchiveKind::Zip,
+                        companions: Vec::new(),
+                    },
                     launcher: vec!["server".to_string(), "bin".to_string(), "kotlin-language-server".to_string()],
-                    companions: Vec::new(),
                     github_repo: "fwcd/kotlin-language-server".to_string(),
                     latest_version_source: LatestVersionSource::Releases,
                     note: "Downloads the server's own release (about 87 MB), checked against a pinned \
