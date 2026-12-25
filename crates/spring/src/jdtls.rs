@@ -1,5 +1,6 @@
 //! How jdt.ls is started: its Java, its settings, its workspace.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use fg_extension::{InstalledRuntime, ResolvedServerStart, ServerStartContext};
@@ -18,6 +19,7 @@ const JDTLS_START_RECHECK: std::time::Duration = std::time::Duration::from_secs(
 
 /// The last jdt.ls start worked out, and what it was worked out from.
 struct CachedJdtlsStart {
+    project_root: Option<PathBuf>,
     inputs: String,
     checked_at: std::time::Instant,
     /// Whether this start can change without `inputs` changing: an error
@@ -28,13 +30,14 @@ struct CachedJdtlsStart {
 
 /// The core asks for a server's start every frame (`LspState::sync`), and
 /// working out jdt.ls' runs `java -version` (about 25 ms) and reads build
-/// files, so the answer is kept until what it depends on changes.
-static JDTLS_START: std::sync::Mutex<Option<CachedJdtlsStart>> = std::sync::Mutex::new(None);
+/// files, so the answer is kept until what it depends on changes, one for each
+/// folder of the project it is started on.
+static JDTLS_START: std::sync::Mutex<BTreeMap<Option<PathBuf>, CachedJdtlsStart>> = std::sync::Mutex::new(BTreeMap::new());
 
 pub(super) fn resolve_jdtls(ctx: &ServerStartContext) -> Result<ResolvedServerStart, String> {
     let inputs = jdtls_start_inputs(ctx);
     let mut cache = JDTLS_START.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let reusable = cache.as_ref().is_some_and(|cached| {
+    let reusable = cache.get(&ctx.server_root).is_some_and(|cached| {
         cached.inputs == inputs && !(cached.provisional && cached.checked_at.elapsed() >= JDTLS_START_RECHECK)
     });
     if !reusable {
@@ -54,14 +57,13 @@ pub(super) fn resolve_jdtls(ctx: &ServerStartContext) -> Result<ResolvedServerSt
             }
             Err(e) => (Err(e), true),
         };
-        *cache = Some(CachedJdtlsStart {
-            inputs,
-            checked_at: std::time::Instant::now(),
-            provisional,
-            start,
-        });
+        // Those of another project are of no more use.
+        cache.retain(|_, cached| cached.project_root == ctx.project_root);
+        let project_root = ctx.project_root.clone();
+        let checked_at = std::time::Instant::now();
+        cache.insert(ctx.server_root.clone(), CachedJdtlsStart { project_root, inputs, checked_at, provisional, start });
     }
-    cache.as_ref().map_or_else(|| Err("jdt.ls start not resolved".to_string()), |cached| cached.start.clone())
+    cache.get(&ctx.server_root).map_or_else(|| Err("jdt.ls start not resolved".to_string()), |cached| cached.start.clone())
 }
 
 /// Everything `resolve_jdtls`' answer is derived from that can be read
@@ -99,7 +101,7 @@ pub(super) fn jdtls_start(
     if let Some(jar) = lombok_jar {
         args.push(format!("--jvm-arg=-javaagent:{}", jar.display()));
     }
-    if let Some(root) = &ctx.project_root {
+    if let Some(root) = ctx.root() {
         args.extend(settings.jdtls_workspace_args(root, lombok_jar.is_some()));
     }
     let lombok_key = lombok_jar.map(|jar| jar.display().to_string()).unwrap_or_default();

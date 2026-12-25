@@ -58,6 +58,23 @@ fn a_project_with_lombok_has_a_server_workspace_of_its_own() {
 }
 
 #[test]
+fn each_folder_jdtls_is_started_on_has_a_workspace_of_its_own() {
+    let dir = project("{}");
+    let settings = JavaSettings { level: Some(17), ..Default::default() };
+    let workspace = |server_root: Option<PathBuf>| {
+        let ctx = fg_extension::ServerStartContext {
+            project_root: Some(dir.path().to_path_buf()),
+            server_root,
+            ..Default::default()
+        };
+        crate::jdtls::jdtls_start(&ctx, Path::new("java"), &[], None, &settings).args
+    };
+    let billing = Some(dir.path().join("billing"));
+    assert_ne!(workspace(None), workspace(billing.clone()));
+    assert_ne!(workspace(Some(dir.path().join("orders"))), workspace(billing));
+}
+
+#[test]
 fn every_setting_is_read_from_the_project_file() {
     let jdk = fake_jdk("21.0.3");
     let dir = project(&format!(
