@@ -5,6 +5,8 @@ use crate::fields::fields_in_type;
 use crate::methods::{all_methods_in_type, methods_in_type, methods_of_a_value};
 use crate::static_members::{nested_types, static_members};
 
+use crate::lombok_members::names::singular_of;
+
 fn parse(source: &str) -> Tree {
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&tree_sitter_java::LANGUAGE.into()).expect("a bundled grammar must load");

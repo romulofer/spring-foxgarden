@@ -4,6 +4,9 @@ use crate::library_types::call;
 use crate::test_classes::{class, jar, jdk};
 use crate::lambda_names::lambda_names_test::as_written;
 
+use crate::class_file::{Member, PROTECTED};
+use crate::jvm_library::types::is_written;
+
 const OBJECT_CLASS: &str = "java/lang/Object
     equals (Ljava/lang/Object;)Z
     toString ()Ljava/lang/String;

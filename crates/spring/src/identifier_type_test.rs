@@ -1,6 +1,8 @@
 use super::*;
 use crate::type_names::type_path;
 
+use tree_sitter::Tree;
+
 /// The type the declaration of `name` tells by itself.
 fn type_of_identifier_java(tree: &Tree, source: &str, byte: usize, name: &str) -> Option<String> {
     match declared_java(tree, source, byte, name)? {

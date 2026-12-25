@@ -4,6 +4,10 @@ use fg_extension::ProjectFix;
 
 use super::*;
 
+use crate::maven::parse_pom;
+use crate::missing_dependency::build::mentions;
+use crate::missing_dependency::libraries::{BOOT, LOMBOK_VERSION, TEST_STARTER};
+
 const BOOT_4_PARENT: &str = "  <parent>
     <groupId>org.springframework.boot</groupId>
     <artifactId>spring-boot-starter-parent</artifactId>

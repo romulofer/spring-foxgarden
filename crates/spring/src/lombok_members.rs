@@ -7,6 +7,9 @@
 //! is also one of Spring's. What the project's `lombok.config` files
 //! say counts (`lombok_config`).
 
+mod builders;
+mod names;
+
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -15,10 +18,12 @@ use tree_sitter::{Node, Tree};
 use crate::JAVA;
 use crate::fields::{FieldInfo, body_members, declared_type, has_modifier, type_body_java};
 use crate::imports::imported_paths;
-use crate::library_types::name_and_arguments;
 use crate::lombok_config::{self, LombokConfig};
 use crate::methods::{MethodSignature, formal_parameter};
 use crate::type_names::{JAVA_TYPES, declared_name, type_path};
+
+pub(crate) use builders::{extended_builder, returns_its_builder};
+use names::Names;
 
 /// A method no source declares.
 pub(crate) struct Generated {
@@ -85,23 +90,6 @@ impl Accessors {
     }
 }
 
-/// What one `@Builder` generates.
-struct Builder<'a> {
-    annotation: Node<'a>,
-    /// The type, constructor or method it is on, whose fields or parameters it
-    /// sets.
-    declaration: Node<'a>,
-    /// The builder's own name, without the type it is declared in.
-    class_name: String,
-    /// The type arguments it is written with.
-    type_arguments: String,
-    /// The type `build()` returns.
-    built: String,
-    is_static: bool,
-    /// `@SuperBuilder`'s, which extends the builder of the superclass.
-    is_open: bool,
-}
-
 /// The type `@FieldNameConstants` adds, with a constant for each field.
 struct FieldNames {
     /// Its own name, without the type it is declared in.
@@ -109,15 +97,6 @@ struct FieldNames {
     is_enum: bool,
     access: Access,
     names: Vec<String>,
-}
-
-/// The builder that a builder extends.
-pub(crate) struct ExtendedBuilder {
-    /// The type the builder that extends it is in.
-    pub owner: String,
-    /// The type it is in itself, as `owner` names its superclass.
-    pub superclass: String,
-    pub class_name: String,
 }
 
 /// A Java source that uses Lombok.
@@ -200,30 +179,6 @@ pub(crate) fn field_name_constants(tree: &Tree, source: &str, type_name: &str) -
     let java_type = if names.is_enum { names.class_name } else { "String".to_string() };
     let constant = |name| FieldInfo { name, java_type: java_type.clone(), is_final: true };
     Some((names.names.into_iter().map(constant).collect(), names.is_enum))
-}
-
-/// What the builder `type_name` of a `@SuperBuilder` extends. `None` for any
-/// other type, and when the type it is in extends none.
-pub(crate) fn extended_builder(tree: &Tree, source: &str, type_name: &str) -> Option<ExtendedBuilder> {
-    let lombok = Lombok::of(tree, source)?;
-    let (owner, _) = lombok.builder_named(tree, type_name).filter(|(_, builder)| builder.is_open)?;
-    let superclass = owner.child_by_field_name("superclass")?.named_child(0)?;
-    let superclass = source[superclass.byte_range()].split('<').next()?.trim().to_string();
-    let pattern = lombok.config.builder.as_deref().unwrap_or("*Builder");
-    let class_name = pattern.replace('*', &capitalized(simple_type_name(&superclass)));
-    Some(ExtendedBuilder { owner: JAVA_TYPES.name_of(owner, source)?, superclass, class_name })
-}
-
-/// Whether a method of the builder `type_name` that returns `returned` gives the
-/// builder it is called on, which may be one that extends it: a
-/// `@SuperBuilder`'s do.
-pub(crate) fn returns_its_builder(tree: &Tree, source: &str, type_name: &str, returned: &str) -> bool {
-    // Before the file's annotations are read: most methods are no builder's.
-    if type_name.rsplit('.').next() != Some(type_path(returned).as_str()) {
-        return false;
-    }
-    let builder = Lombok::of(tree, source).and_then(|lombok| lombok.builder_named(tree, type_name));
-    builder.is_some_and(|(_, builder)| builder.is_open)
 }
 
 /// A type whose methods `@Delegate` gives to another, as written there.
@@ -567,110 +522,6 @@ impl<'a> Lombok<'a> {
         ["NonNull", "Nonnull", "NotNull"].iter().any(|name| has_annotation_written(declaration, self.source, name))
     }
 
-    /// `builder()` and `toBuilder()`.
-    fn ways_to_builders(&self, type_node: Node) -> Vec<Generated> {
-        let mut methods = Vec::new();
-        for builder in self.builders(type_node) {
-            let Some(access) = self.access(builder.annotation, "access") else {
-                continue;
-            };
-            let returned = format!("{}{}", builder.class_name, builder.type_arguments);
-            let name = self.text(builder.annotation, "builderMethodName").unwrap_or("builder");
-            if !name.is_empty() {
-                methods.push(Generated::new(access, builder.is_static, returned.clone(), name.to_string(), Vec::new()));
-            }
-            let builds_this = Some(type_path(&builder.built)) == declared_name(type_node, self.source);
-            if builds_this && self.flag(builder.annotation, "toBuilder") == Some(true) {
-                methods.push(Generated::new(access, false, returned, "toBuilder".to_string(), Vec::new()));
-            }
-        }
-        methods
-    }
-
-    /// The builders of `type_node`: its own, and those of its constructors and
-    /// methods.
-    fn builders<'t>(&self, type_node: Node<'t>) -> Vec<Builder<'t>> {
-        let mut builders = Vec::new();
-        if let Some(annotation) = self.annotation(type_node, "Builder").or_else(|| self.annotation(type_node, "SuperBuilder")) {
-            builders.extend(self.builder(annotation, type_node, type_node));
-        }
-        let members = type_body_java(type_node).map(body_members).unwrap_or_default();
-        for member in members.into_iter().filter(|member| matches!(member.kind(), "constructor_declaration" | "method_declaration")) {
-            if let Some(annotation) = self.annotation(member, "Builder") {
-                builders.extend(self.builder(annotation, member, type_node));
-            }
-        }
-        builders
-    }
-
-    fn builder<'t>(&self, annotation: Node<'t>, declaration: Node<'t>, type_node: Node) -> Option<Builder<'t>> {
-        let method = Some(declaration).filter(|declaration| declaration.kind() == "method_declaration");
-        let built = match method {
-            Some(method) => self.source[method.child_by_field_name("type")?.byte_range()].to_string(),
-            None => self.written_type(type_node),
-        };
-        let named = self.text(annotation, "builderClassName").filter(|name| !name.is_empty());
-        let is_open = type_path(&self.source[annotation.child_by_field_name("name")?.byte_range()]) == "SuperBuilder";
-        let pattern = self.config.builder.as_deref().unwrap_or("*Builder");
-        Some(Builder {
-            annotation,
-            declaration,
-            class_name: named.map_or_else(|| pattern.replace('*', &capitalized(&type_path(&built))), str::to_string),
-            is_open,
-            type_arguments: if is_open { "<?, ?>".to_string() } else { self.type_arguments(method.unwrap_or(type_node)) },
-            built,
-            is_static: method.is_none_or(|method| has_modifier(method, "static")),
-        })
-    }
-
-    /// What `builder` sets, each with what declares it.
-    fn fields_of_builder<'t>(&self, builder: &Builder<'t>) -> Vec<(Node<'t>, Field)> {
-        if matches!(builder.declaration.kind(), "constructor_declaration" | "method_declaration") {
-            let parameters = builder.declaration.child_by_field_name("parameters");
-            return parameters.map(|list| self.parameters(list)).unwrap_or_default();
-        }
-        let is_set = |(declaration, field): &(Node, Field)| {
-            let is_set_for_good = field.is_final && field.is_initialized;
-            !field.is_static
-                && !field.name.starts_with('$')
-                && (!is_set_for_good || self.annotation(*declaration, "Builder.Default").is_some())
-        };
-        self.fields(builder.declaration).into_iter().filter(is_set).collect()
-    }
-
-    /// The builder `type_name` (`Order.OrderBuilder`) and the type it is in.
-    fn builder_named<'t>(&self, tree: &'t Tree, type_name: &str) -> Option<(Node<'t>, Builder<'t>)> {
-        let (owner, class_name) = type_name.rsplit_once('.')?;
-        let owner = JAVA_TYPES.find(tree, self.source, owner)?;
-        let builder = self.builders(owner).into_iter().find(|builder| builder.class_name == class_name)?;
-        Some((owner, builder))
-    }
-
-    /// A method per field, and `build()`.
-    fn methods_of_builder(&self, builder: &Builder) -> Vec<Generated> {
-        let returned = format!("{}{}", builder.class_name, builder.type_arguments);
-        let prefix = self.text(builder.annotation, "setterPrefix").unwrap_or_default();
-        let named = |name: &str| if prefix.is_empty() { name.to_string() } else { format!("{prefix}{}", capitalized(name)) };
-        let method = |name: String, params: Vec<(String, String)>| Generated::new(Access::Wider, false, returned.clone(), name, params);
-        let mut methods = Vec::new();
-        let around = self.style_of_type(builder.declaration);
-        for (declaration, field) in &self.fields_of_builder(builder) {
-            let prefixes = self.style_or(*declaration, around.clone(), true).prefixes;
-            let name = without_prefix(&field.name, prefixes.as_deref()).unwrap_or_else(|| field.name.clone());
-            let Some(singular) = self.annotation(*declaration, "Singular") else {
-                methods.push(method(named(&name), vec![(field.java_type.clone(), name)]));
-                continue;
-            };
-            let one = self.text(singular, "value").map(str::to_string).or_else(|| singular_of(&name));
-            methods.extend(one.map(|one| method(named(&one), one_of_collection(&field.java_type, &one))));
-            methods.push(method(named(&name), vec![(all_of_collection(&field.java_type), name.clone())]));
-            methods.push(method(format!("clear{}", capitalized(&name)), Vec::new()));
-        }
-        let build = self.text(builder.annotation, "buildMethodName").unwrap_or("build").to_string();
-        methods.push(Generated::new(Access::Wider, false, builder.built.clone(), build, Vec::new()));
-        methods
-    }
-
     /// What `@FieldNameConstants` adds to `type_node`.
     fn field_names(&self, type_node: Node) -> Option<FieldNames> {
         let annotation = self.annotation(type_node, "FieldNameConstants")?;
@@ -750,51 +601,6 @@ impl<'a> Lombok<'a> {
     }
 }
 
-/// What a field's accessors are named after.
-struct Names {
-    name: String,
-    /// `open` for a `boolean isOpen`.
-    without_is: Option<String>,
-    is_flag: bool,
-    is_fluent: bool,
-}
-
-impl Names {
-    /// `None` when the field has none of the prefixes `@Accessors` names.
-    fn of(field: &Field, style: &Accessors) -> Option<Self> {
-        let name = without_prefix(&field.name, style.prefixes.as_deref())?;
-        let is_flag = field.java_type == "boolean";
-        let without_is = name.strip_prefix("is").filter(|rest| is_flag && rest.starts_with(|c: char| !c.is_lowercase()));
-        Some(Self {
-            without_is: without_is.map(str::to_string),
-            is_flag,
-            is_fluent: style.is_fluent == Some(true),
-            name,
-        })
-    }
-
-    fn after(&self, prefix: &str) -> String {
-        if self.is_fluent {
-            return self.name.clone();
-        }
-        prefix.to_string() + &capitalized(self.without_is.as_ref().unwrap_or(&self.name))
-    }
-
-    /// Whether the type declares an accessor itself, under any name Lombok
-    /// could have given it.
-    fn is_declared(&self, declared: &[MethodSignature], prefixes: &[&str], arguments: usize) -> bool {
-        let bases = || std::iter::once(&self.name).chain(&self.without_is);
-        let names: Vec<String> = if self.is_fluent {
-            bases().cloned().collect()
-        } else {
-            let prefixes = prefixes.iter().filter(|prefix| **prefix != "is" || self.is_flag);
-            prefixes.flat_map(|prefix| bases().map(move |base| prefix.to_string() + base)).collect()
-        };
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        is_declared(declared, &names, Some(arguments))
-    }
-}
-
 /// Whether one of `declared` has one of `names`, in any case as Lombok compares
 /// them, and takes that many `arguments`.
 fn is_declared(declared: &[MethodSignature], names: &[&str], arguments: Option<usize>) -> bool {
@@ -822,126 +628,9 @@ fn has_annotation_written(declaration: Node, source: &str, name: &str) -> bool {
     annotations(declaration).into_iter().filter_map(written).any(|range| type_path(&source[range]) == name)
 }
 
-/// `name` without the first of `prefixes` it has. One that ends in a letter
-/// needs a capital after it: `m` is none of `mother`'s.
-fn without_prefix(name: &str, prefixes: Option<&[String]>) -> Option<String> {
-    let Some(prefixes) = prefixes.filter(|prefixes| !prefixes.is_empty()) else {
-        return Some(name.to_string());
-    };
-    prefixes.iter().find_map(|prefix| {
-        let rest = name.strip_prefix(prefix.as_str()).filter(|rest| !rest.is_empty())?;
-        if prefix.is_empty() {
-            return Some(rest.to_string());
-        }
-        let goes_on = prefix.ends_with(char::is_alphabetic) && rest.starts_with(char::is_lowercase);
-        (!goes_on).then(|| with_first(rest, |first| first.to_lowercase().collect()))
-    })
-}
-
 /// `Order` of `shop.Order`.
 fn simple_type_name(path: &str) -> &str {
     path.rsplit('.').next().unwrap_or(path)
-}
-
-fn capitalized(name: &str) -> String {
-    with_first(name, |first| first.to_uppercase().collect())
-}
-
-fn with_first(name: &str, change: fn(char) -> String) -> String {
-    let mut rest = name.chars();
-    rest.next().map(|first| change(first) + rest.as_str()).unwrap_or_default()
-}
-
-/// What a `@Singular` field of `java_type` takes for `one` of its values: a map
-/// a key and a value.
-fn one_of_collection(java_type: &str, one: &str) -> Vec<(String, String)> {
-    let arguments = name_and_arguments(java_type).map(|(_, arguments)| arguments).unwrap_or_default();
-    let part = |at: usize, name: &str| (arguments.get(at).unwrap_or(&"Object").to_string(), name.to_string());
-    if is_map(java_type) { vec![part(0, "key"), part(1, "value")] } else { vec![part(0, one)] }
-}
-
-/// What it takes for several.
-fn all_of_collection(java_type: &str) -> String {
-    let holder = if is_map(java_type) { "Map" } else { "Collection" };
-    let Some((_, arguments)) = name_and_arguments(java_type) else {
-        return holder.to_string();
-    };
-    let arguments: Vec<String> = arguments.iter().map(|argument| format!("? extends {argument}")).collect();
-    format!("{holder}<{}>", arguments.join(", "))
-}
-
-fn is_map(java_type: &str) -> bool {
-    type_path(java_type).ends_with("Map")
-}
-
-/// The name `@Singular` gives one of `plural`, by Lombok's rules for English.
-/// `None` where it asks for the name to be written.
-fn singular_of(plural: &str) -> Option<String> {
-    /// The end of a word, lowercase, and what replaces it. The first that fits
-    /// counts; `None` when that end tells nothing.
-    const ENDS: &[(&str, Option<&str>)] = &[
-        ("quizzes", Some("quiz")),
-        ("matrices", Some("matrix")),
-        ("indices", Some("index")),
-        ("vertices", Some("vertex")),
-        ("statuses", Some("status")),
-        ("aliases", Some("alias")),
-        ("octopodes", Some("octopus")),
-        ("species", None),
-        ("series", None),
-        ("movies", Some("movie")),
-        ("zombies", Some("zombie")),
-        ("buses", Some("bus")),
-        ("shoes", Some("shoe")),
-        ("bases", Some("base")),
-        ("moves", Some("move")),
-        ("saves", Some("save")),
-        ("hives", Some("hive")),
-        ("children", Some("child")),
-        ("minutiae", Some("minutia")),
-        ("analyses", Some("analysis")),
-        ("diagnoses", Some("diagnosis")),
-        ("prognoses", Some("prognosis")),
-        ("synopses", Some("synopsis")),
-        ("theses", Some("thesis")),
-        ("quies", Some("quy")),
-        ("tives", Some("tive")),
-        ("ies", Some("y")),
-        ("oes", Some("o")),
-        ("sses", Some("ss")),
-        ("ches", Some("ch")),
-        ("shes", Some("sh")),
-        ("axes", Some("axe")),
-        ("xes", Some("x")),
-        ("lves", Some("lf")),
-        ("rves", Some("rf")),
-        ("ves", None),
-        ("ss", None),
-        ("us", None),
-        ("is", None),
-        ("s", Some("")),
-    ];
-    /// Ends of other words too, so these must be whole ones.
-    const WORDS: &[(&str, Option<&str>)] = &[
-        ("axes", None),
-        ("crises", Some("crisis")),
-        ("leaves", Some("leaf")),
-        ("lice", Some("louse")),
-        ("men", Some("man")),
-        ("mice", Some("mouse")),
-        ("news", None),
-        ("testes", Some("testis")),
-        ("women", Some("woman")),
-    ];
-    let lowercase = plural.to_ascii_lowercase();
-    let last_word = plural.rfind(|c: char| c.is_ascii_uppercase()).unwrap_or(0);
-    let of_words = WORDS.iter().find(|(word, _)| *word == &lowercase[last_word..]);
-    let (end, singular) = of_words.or_else(|| ENDS.iter().find(|(end, _)| lowercase.ends_with(end)))?;
-    let start = plural.len() - end.len();
-    let singular = (*singular)?;
-    let starts_a_word = plural[start..].starts_with(|c: char| c.is_ascii_uppercase());
-    let ending = if starts_a_word { capitalized(singular) } else { singular.to_string() };
-    Some(format!("{}{ending}", &plural[..start])).filter(|one| !one.is_empty())
 }
 
 #[cfg(test)]

@@ -1,6 +1,11 @@
 use fg_extension::{DebugAttach, Extension, GrammarSource, Registry};
 
-use super::{detect_major_version_at, find_debug_plugin_jar, java_debug_plugin_file_name, java_command, java_major_version, jdk_home_candidates, jdtls_start, version_hint, SpringExtension, JAVA, JDK, KOTLIN};
+use super::{JAVA, JDK, KOTLIN, SpringExtension, detect_major_version_at};
+
+use crate::installed_jdks::{java_command, java_major_version, jdk_home_candidates, version_hint};
+use crate::java_debugger::find_debug_plugin_jar;
+use crate::jdtls::jdtls_start;
+use crate::server_pins::java_debug_plugin_file_name;
 
 fn registry() -> Registry {
     let mut registry = Registry::new();
@@ -368,7 +373,7 @@ fn a_project_jdk_replaces_jdtls_own_of_that_release_and_becomes_the_default() {
         ..Default::default()
     };
     let listed = |settings: &crate::java_settings::JavaSettings| -> Vec<(String, bool)> {
-        crate::jdtls_runtimes(&ctx, settings)
+        crate::jdtls::jdtls_runtimes(&ctx, settings)
             .iter()
             .map(|r| (r["path"].as_str().unwrap().to_string(), r["default"].as_bool().unwrap()))
             .collect()
@@ -385,7 +390,7 @@ fn a_project_jdk_replaces_jdtls_own_of_that_release_and_becomes_the_default() {
 #[test]
 fn project_settings_join_jdtls_own_without_replacing_them() {
     let mut java = serde_json::json!({ "configuration": { "runtimes": [] }, "completion": 1 });
-    crate::merge_json(&mut java, serde_json::json!({ "configuration": { "maven": 2 }, "import": 3 }));
+    crate::jdtls::merge_json(&mut java, serde_json::json!({ "configuration": { "maven": 2 }, "import": 3 }));
     assert_eq!(
         java,
         serde_json::json!({ "configuration": { "runtimes": [], "maven": 2 }, "completion": 1, "import": 3 })
@@ -401,7 +406,7 @@ fn a_jre_is_listed_after_the_jdks_and_says_what_it_is() {
         std::fs::write(home.join("bin/javac"), "").unwrap();
     }
     let mut homes = vec![jre.clone(), first.clone(), second.clone()];
-    crate::compilers_first(&mut homes);
+    crate::installed_jdks::compilers_first(&mut homes);
     assert_eq!(homes, [first.clone(), second, jre.clone()]);
     assert_eq!(crate::jdk_install(first, 21).label, "Java 21");
     assert_eq!(crate::jdk_install(jre, 21).label, "Java 21 (JRE)");
