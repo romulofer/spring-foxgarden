@@ -36,6 +36,7 @@ pub fn contributions() -> Vec<ScaffoldContribution> {
                 language_id: LanguageId::from(language),
                 template_id: String::new(),
                 template_name: String::new(),
+                has_namespace: true,
                 runtime_versions: JAVA_RELEASES.to_vec(),
                 notes: if tool == GRADLE { gradle_notes() } else { Vec::new() },
                 runtime_label: vec![LocalizedText::new("pt-BR", "Versão do Java"), LocalizedText::new("en-US", "Java release")],
