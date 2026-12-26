@@ -107,3 +107,10 @@ fn unfinished_code_is_no_problem() {
         }
     }
 }
+
+#[test]
+fn an_argument_may_name_its_parameter_in_kotlin() {
+    let name = |argument| argument_name(KOTLIN, argument);
+    assert_eq!([name(" id = 1, a)"), name("id=x"), name("id == x"), name("id"), name("id.a = 1"), name("= 1")], [Some("id"), Some("id"), None, None, None, None]);
+    assert_eq!(argument_name(JAVA, "id = 1"), None, "an assignment");
+}

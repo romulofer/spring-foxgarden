@@ -194,3 +194,13 @@ sealed interface Event {
     ];
     assert_eq!(told(KOTLIN, "Order.kt", kotlin), expected(&all));
 }
+
+#[test]
+fn a_comment_or_a_long_string_starts_only_outside_of_what_a_slash_slash_leaves_out() {
+    assert_eq!(opening("int a; /* b"), Some(("*/", 9)));
+    assert_eq!(opening("String s = \"\"\"a"), Some(("\"\"\"", 14)));
+    assert_eq!(opening("a / b; // /* c"), None);
+    assert_eq!(opening("\"a\" + \"\" // \"\"\""), None);
+    assert_eq!(opening("//*"), None);
+    assert_eq!(opening("/*// \"\"\""), Some(("*/", 2)));
+}

@@ -8,8 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
-use fg_extension::{BuildProblem, BuildTask, BuildToolContribution, CommandSpec, ProblemSeverity};
-use foxgarden_gradle_logic::{BuildLogic, names_multiplatform};
+use fg_extension::{BuildProblem, BuildTask, BuildToolContribution, CommandSpec, ProblemSeverity, RunKind, RunTarget};
+use foxgarden_gradle_logic::{BuildLogic, Kind};
 
 use crate::coverage;
 use crate::java_settings::JavaSettings;
@@ -32,7 +32,8 @@ pub fn contributions() -> Vec<BuildToolContribution> {
         BuildToolContribution {
             id: GRADLE.to_string(),
             display_name: "Gradle".to_string(),
-            marker_files: vec!["build.gradle.kts".to_string(), "build.gradle".to_string()],
+            // The root of several modules needs no build file of its own.
+            marker_files: ["build.gradle.kts", "build.gradle", "settings.gradle.kts", "settings.gradle"].map(str::to_string).to_vec(),
         },
     ]
 }
@@ -113,12 +114,10 @@ const GRADLE_GO_ON: &str = "--continue";
 /// interactive progress noise a piped, non-TTY stdout doesn't automatically
 /// get stripped of in every configuration.
 ///
-/// `None` for Gradle + [`BuildTask::Coverage`]: coverage is JaCoCo invoked as
-/// a bare Maven plugin goal (see [`crate::coverage`]), which has no Gradle
-/// counterpart that works without editing the project's own build script.
+/// Coverage is JaCoCo's, without a change to the project ([`crate::coverage`]).
 pub fn command(tool_id: &str, project_root: &Path, task: BuildTask) -> Option<CommandSpec> {
     // The command is built to be run at once.
-    if task == BuildTask::Test {
+    if [BuildTask::Test, BuildTask::Coverage].contains(&task) {
         crate::test_report::remove_reports(tool_id, project_root);
     }
     let command = match (tool_id, task) {
@@ -136,7 +135,7 @@ pub fn command(tool_id: &str, project_root: &Path, task: BuildTask) -> Option<Co
                 .arg(MAVEN_GO_ON)
                 .arg("test"),
         ),
-        (MAVEN, BuildTask::Coverage) => Some(coverage::command(project_root)),
+        (_, BuildTask::Coverage) => coverage::command(tool_id, project_root),
         (GRADLE, BuildTask::Compile) => Some(
             CommandSpec::new(gradle_program(project_root), project_root)
                 .arg("--console=plain")
@@ -219,6 +218,26 @@ pub fn task_command(tool_id: &str, project_root: &Path, arguments: &[String]) ->
     Some(JavaSettings::load(project_root).apply(tool_id, command.args(arguments)))
 }
 
+/// The tasks a Gradle build file declares. A target's tests are
+/// `kmp-foxgarden`'s to mark.
+pub fn task_targets(file: &Path, source: &str) -> Vec<RunTarget> {
+    if !foxgarden_gradle_logic::is_build_file(file) {
+        return Vec::new();
+    }
+    let tasks = foxgarden_gradle_logic::declared_tasks(source).into_iter();
+    tasks.map(|(line, name)| RunTarget { line, kind: RunKind::Task, entry_point: name.clone(), label: name }).collect()
+}
+
+/// `command` with the project's Java settings, if it starts the project's Maven
+/// or Gradle.
+pub fn with_project_settings(project_root: &Path, command: CommandSpec) -> CommandSpec {
+    let tools = [(MAVEN, maven_program(project_root)), (GRADLE, gradle_program(project_root))];
+    match tools.into_iter().find(|(_, program)| *program == command.program) {
+        Some((tool_id, _)) => JavaSettings::load(project_root).apply(tool_id, command),
+        None => command,
+    }
+}
+
 /// [`test_command`], or all of the project's tests without a `filter`, with
 /// every test JVM waiting for a debugger on `port`.
 /// `None` for a tool this extension does not own.
@@ -286,7 +305,7 @@ fn with_gradle_test_jvm_options(mut command: CommandSpec, options: &[String]) ->
 /// them (`:server`) has only `compileJava`, which is not ambiguous then.
 fn gradle_compile_tasks(project_root: &Path) -> Vec<String> {
     let modules = GradleModules::below(project_root);
-    let mut tasks: Vec<String> = modules.jvm_targets.iter().map(|target| format!("{target}MainClasses")).collect();
+    let mut tasks = modules.compile_tasks;
     if tasks.is_empty() || modules.has_other_code {
         tasks.push("compileJava".to_string());
     }
@@ -295,11 +314,12 @@ fn gradle_compile_tasks(project_root: &Path) -> Vec<String> {
 
 /// The Gradle tasks that run the tests on the JVM: `test`, or in a build with
 /// Kotlin Multiplatform modules `jvmTest`, after the name of each JVM target,
-/// and `test` only if one of the other modules has tests. Gradle refuses a task
-/// no module has.
+/// and `test` only if one of the other modules has tests. An Android module's run
+/// in `testDebugUnitTest`: its `test` is all variants', and takes no filter. Gradle
+/// refuses a task no module has.
 pub(crate) fn gradle_test_tasks(project_root: &Path) -> Vec<String> {
     let modules = GradleModules::below(project_root);
-    let mut tasks: Vec<String> = modules.jvm_targets.iter().map(|target| format!("{target}Test")).collect();
+    let mut tasks = modules.test_tasks;
     if tasks.is_empty() || modules.has_other_tests {
         tasks.push("test".to_string());
     }
@@ -315,9 +335,11 @@ const NOT_MODULES: [&str; 7] = [".git", ".gradle", ".idea", "build", "node_modul
 /// What a build's scripts say of its modules, the build logic they use included.
 #[derive(Default)]
 struct GradleModules {
-    /// The names of the JVM targets of its Kotlin Multiplatform modules, each
-    /// once, sorted.
-    jvm_targets: Vec<String>,
+    /// The tasks that compile its Kotlin Multiplatform modules for the JVM, else
+    /// for Android, each once, sorted.
+    compile_tasks: Vec<String>,
+    /// The tasks that run the tests of those and of Android modules, likewise.
+    test_tasks: Vec<String>,
     /// Whether another kind of module has code that `compileJava` compiles. An
     /// Android one has no such task.
     has_other_code: bool,
@@ -330,8 +352,10 @@ impl GradleModules {
     fn below(project_root: &Path) -> Self {
         let mut found = Self::default();
         found.add(&BuildLogic::new(project_root), project_root, 0);
-        found.jvm_targets.sort();
-        found.jvm_targets.dedup();
+        for tasks in [&mut found.compile_tasks, &mut found.test_tasks] {
+            tasks.sort();
+            tasks.dedup();
+        }
         found
     }
 
@@ -340,15 +364,23 @@ impl GradleModules {
             // The build logic of a module with an ordinary one's sources is not
             // read, so that most builds never wait for it.
             let is_ordinary = ["src/main", "src/test"].iter().any(|sources| dir.join(sources).is_dir());
-            let build = if is_ordinary && !names_multiplatform(dir) { None } else { logic.multiplatform_build(dir) };
-            let targets: Vec<String> = build.iter().flat_map(|build| build.lines()).filter_map(jvm_target_name).collect();
-            if targets.is_empty() {
-                let main = dir.join("src/main");
-                let has_code = ["java", "kotlin"].iter().any(|sources| main.join(sources).is_dir());
-                self.has_other_code |= has_code && !main.join("AndroidManifest.xml").is_file();
-                self.has_other_tests |= dir.join("src/test").is_dir();
+            let build = if is_ordinary && !logic.names_multiplatform(dir) { None } else { logic.multiplatform_build(dir) };
+            let targets = build.map(|build| foxgarden_gradle_logic::targets(&build)).unwrap_or_default();
+            let has_jvm = targets.iter().any(|target| target.kind == Kind::Jvm);
+            let has_android_tests = ["androidUnitTest", "androidHostTest"].iter().any(|set| dir.join("src").join(set).is_dir());
+            for target in &targets {
+                // What runs on the JVM is not compiled for Android as well.
+                let is_android = target.kind == Kind::Android;
+                if target.kind == Kind::Jvm || (is_android && !has_jvm) {
+                    self.compile_tasks.push(target.compile_task.clone());
+                }
+                if target.kind == Kind::Jvm || (is_android && (!has_jvm || has_android_tests)) {
+                    self.test_tasks.extend(target.test_task().map(str::to_string));
+                }
             }
-            self.jvm_targets.extend(targets);
+            if !targets.iter().any(|target| [Kind::Jvm, Kind::Android].contains(&target.kind)) {
+                self.add_ordinary(dir);
+            }
         }
         if depth == MODULE_SEARCH_DEPTH {
             return;
@@ -360,24 +392,27 @@ impl GradleModules {
             }
         }
     }
-}
 
-/// The name of the target `line` declares by a call of the `jvm` function:
-/// `jvm` for `jvm()` and `jvm { }`, `desktop` for `jvm("desktop")`. Not
-/// `jvmToolchain(...)` or a name that merely ends in `jvm`.
-fn jvm_target_name(line: &str) -> Option<String> {
-    line.match_indices("jvm").find_map(|(at, _)| {
-        let before_ok = line[..at].chars().next_back().is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '.'));
-        let after = line[at + 3..].trim_start();
-        if !before_ok || !after.starts_with(['(', '{']) {
-            return None;
+    /// The module in `dir`, which is not multiplatform.
+    fn add_ordinary(&mut self, dir: &Path) {
+        let main = dir.join("src/main");
+        let is_android = main.join("AndroidManifest.xml").is_file();
+        let has_code = ["java", "kotlin"].iter().any(|sources| main.join(sources).is_dir());
+        self.has_other_code |= has_code && !is_android;
+        if !dir.join("src/test").is_dir() {
+            return;
         }
-        let named = after.strip_prefix('(').map(str::trim_start).and_then(|rest| {
-            let quote = rest.chars().next().filter(|c| ['"', '\''].contains(c))?;
-            rest[1..].split_once(quote).map(|(name, _)| name)
-        });
-        Some(named.filter(|name| !name.is_empty()).unwrap_or("jvm").to_string())
-    })
+        // With flavors the task of each has a name of its own.
+        let has_flavors = || {
+            let scripts = ["build.gradle.kts", "build.gradle"].map(|name| std::fs::read_to_string(dir.join(name)).unwrap_or_default());
+            scripts.iter().any(|script| script.contains("productFlavors"))
+        };
+        if is_android && !has_flavors() {
+            self.test_tasks.push("testDebugUnitTest".to_string());
+        } else {
+            self.has_other_tests = true;
+        }
+    }
 }
 
 /// Each tool's own default compiled-classes output directory. Not verified to

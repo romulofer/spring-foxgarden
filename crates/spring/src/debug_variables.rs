@@ -11,9 +11,10 @@
 //! an object of an inner class holds the one around it (`this$0`) and copies of
 //! the variables it was made among (`val$order`). A `static` field is in no
 //! object, so the debugger evaluates its name, but only when that sets nothing
-//! off: neither the class's initialization nor a `toString()`.
+//! off: neither the class's initialization nor a `toString()`. One inherited
+//! from another file is looked for among those of the paused class.
 
-use fg_extension::{DebugVariablePath, DebugVariableStep, Walk, walk_tree};
+use fg_extension::{DebugHeldField, DebugVariablePath, DebugVariableStart, DebugVariableStep, Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
 pub fn debug_variable_path(language_id: &str, tree: &Tree, source: &str, byte: usize, paused_byte: usize) -> Option<DebugVariablePath> {
@@ -49,12 +50,12 @@ pub fn debug_variable_path(language_id: &str, tree: &Tree, source: &str, byte: u
             let outer = types.position(|it| name_of(it, source) == Some(name))?;
             path_to_outer(paused, outer, &format!("{name}.this"))
         }
-        "identifier" => match variable_path(root, paused, source) {
-            Some(path) => path,
-            None => {
-                let field = fields.pop()?;
-                static_field_of(root, field, paused, source)?
+        "identifier" => match fields.last().and_then(|field| static_field_of(root, field, paused, source)) {
+            Some(path) => {
+                fields.pop();
+                path
             }
+            None => variable_path(root, paused, source)?,
         },
         _ => return None,
     };
@@ -72,6 +73,13 @@ pub fn element_count(language_id: &str, kind: &str, elements: usize, name: &str)
         _ => false,
     };
     is_count.then(|| "int".to_string())
+}
+
+/// `Extension::debug_held_field`: Kotlin's `Ref$IntRef` and the like, in which a
+/// variable is that a lambda or an object changes.
+pub fn held_field(language_id: &str, kind: &str) -> Option<DebugHeldField> {
+    let of = kind.rsplit('.').next()?.strip_prefix("Ref$").filter(|_| language_id == crate::KOTLIN)?;
+    Some(DebugHeldField { name: "element".to_string(), is_plain: of != "ObjectRef" })
 }
 
 /// The smallest node over the character at `byte`.
@@ -144,12 +152,25 @@ fn variable_path(name: Node, paused: Node, source: &str) -> Option<DebugVariable
             Some(path)
         }
         Some(Declaration::Static(declaring)) if there == here => static_field(declaring, written, written, paused, source),
-        // Inherited, unless it is written like a type or a constant.
-        None if there.is_none() && !written.starts_with(char::is_uppercase) && is_same_object(name, paused) => {
-            Some(DebugVariablePath::listed(["this", written]))
+        // Inherited, unless it is written like a type.
+        None if there.is_none() && is_same_object(name, paused) => {
+            let is_constant = written.len() > 1 && !written.contains(char::is_lowercase);
+            let path = DebugVariablePath::listed(["this", written]);
+            if is_constant || is_in_static_code(paused) {
+                let steps = vec![DebugVariableStep::named(written)];
+                return (is_constant || !written.starts_with(char::is_uppercase)).then_some(DebugVariablePath { start: DebugVariableStart::Static, steps });
+            }
+            (!written.starts_with(char::is_uppercase)).then_some(path)
         }
         _ => None,
     }
+}
+
+/// Whether the code at `node` has no `this`.
+fn is_in_static_code(node: Node) -> bool {
+    std::iter::successors(Some(node), |node| node.parent())
+        .take_while(|node| !is_type(*node))
+        .any(|node| node.kind() == "static_initializer" || matches!(node.kind(), "method_declaration" | "field_declaration") && has_modifier(node, "static"))
 }
 
 fn is_inside(node: Node, outer: Node) -> bool {
@@ -164,7 +185,7 @@ fn is_same_object(node: Node, paused: Node) -> bool {
 /// A field the compiler gave the class of `this` to hold what is around it.
 /// `field` would hide that, were it inherited.
 pub(crate) fn held_by_this(names: Vec<String>, written: &str, field: &str) -> DebugVariableStep {
-    DebugVariableStep { names, written: written.to_string(), unless_beside: Some(field.to_string()) }
+    DebugVariableStep { names, written: written.to_string(), unless_beside: vec![field.to_string()] }
 }
 
 /// The types of the objects that code at `node` can name fields of: that of
@@ -267,7 +288,7 @@ fn static_field(declaring: Node, name: &str, expression: &str, paused: Node, sou
         Some(value) => format!("({}) {}", text(kind?, source), text(value, source)),
         None => return None,
     };
-    let step = |expression: String| DebugVariableStep { names: vec![expression], written: name.to_string(), unless_beside: None };
+    let step = |expression: String| DebugVariableStep { names: vec![expression], written: name.to_string(), unless_beside: Vec::new() };
     let steps = if is_plain {
         vec![step(expression)]
     } else {
@@ -275,7 +296,7 @@ fn static_field(declaring: Node, name: &str, expression: &str, paused: Node, sou
         // not of what an array has in it.
         vec![step(format!("java.util.stream.Stream.of((Object) {expression}).toArray()")), step("0".to_string())]
     };
-    Some(DebugVariablePath { is_evaluated: true, steps })
+    Some(DebugVariablePath { start: DebugVariableStart::Evaluated, steps })
 }
 
 fn is_literal(value: Node) -> bool {
@@ -407,4 +428,4 @@ fn is_static(declared: Node) -> bool {
 
 #[cfg(test)]
 #[path = "debug_variables_test.rs"]
-mod debug_variables_test;
+pub(crate) mod debug_variables_test;

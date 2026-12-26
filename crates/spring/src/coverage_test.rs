@@ -81,7 +81,7 @@ fn resolve_source_file_is_none_when_nothing_matches() {
 #[test]
 fn coverage_command_pins_the_jacoco_plugin_version_and_exact_exec_path() {
     let dir = tempfile::tempdir().unwrap();
-    let args = command(dir.path()).args;
+    let args = command(MAVEN, dir.path()).unwrap().args;
     assert!(
         args.iter()
             .any(|a| a.contains("jacoco-maven-plugin:0.8.12:prepare-agent"))
@@ -116,4 +116,45 @@ fn resolve_coverage_paths_drops_entries_that_dont_resolve() {
     let resolved = resolve_coverage_paths(dir.path(), parsed);
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].0, src.join("Calc.java"));
+}
+
+/// Each module writes a report of its own; a Kotlin file may lie in a folder
+/// without the packages' common root, and in any source set.
+#[test]
+fn the_reports_of_every_module_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| {
+        let file = dir.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+        dir.path().join(path)
+    };
+    let report = |file: &str| {
+        format!("<report><package name=\"com/example\"><sourcefile name=\"{file}\"><line nr=\"1\" mi=\"0\" ci=\"1\" mb=\"0\" cb=\"0\"/></sourcefile></package></report>")
+    };
+    assert!(results(GRADLE, dir.path()).unwrap().is_err(), "nothing ran");
+    let java = write("app/src/main/java/com/example/Calc.java", "package com.example;\n");
+    let kotlin = write("shared/src/commonMain/kotlin/Clock.kt", "package com.example\n");
+    let stale = write("app/build/reports/foxgarden-coverage.xml", &report("Calc.java"));
+    write("shared/build/reports/foxgarden-coverage.xml", &report("Clock.kt"));
+
+    let files: Vec<PathBuf> = results(GRADLE, dir.path()).unwrap().unwrap().into_iter().map(|(path, _)| path).collect();
+    assert_eq!(files, [java, kotlin]);
+    command(GRADLE, dir.path()).unwrap();
+    assert!(!stale.exists(), "a run that fails early must not show the one before");
+    assert!(results("npm", dir.path()).is_none());
+}
+
+/// `FOXGARDEN_COVERAGE_PROJECT` is a project with tests; prints what they cover.
+#[test]
+#[ignore = "needs a project and its build tool"]
+fn a_real_project_is_measured() {
+    let root = PathBuf::from(std::env::var("FOXGARDEN_COVERAGE_PROJECT").expect("set FOXGARDEN_COVERAGE_PROJECT"));
+    let tool = if root.join("pom.xml").is_file() { MAVEN } else { GRADLE };
+    let output = command(tool, &root).unwrap().to_command().output().unwrap();
+    println!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success());
+    for (path, lines) in results(tool, &root).unwrap().unwrap() {
+        println!("covered {}: {lines:?}", path.strip_prefix(&root).unwrap().display());
+    }
 }

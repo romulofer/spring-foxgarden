@@ -108,6 +108,7 @@ pub(super) fn jdtls_start(
     ResolvedServerStart {
         binary: PathBuf::from(ctx.configured_binary.trim()),
         args,
+        env: Vec::new(),
         initialization_options: Some(jdtls_initialization_options(ctx, debug_bundles, settings)),
         restart_key: format!("{}|lombok={lombok_key}|{settings:?}", jdtls_restart_key(ctx, debug_bundles)),
     }

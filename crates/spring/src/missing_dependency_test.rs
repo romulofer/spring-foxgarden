@@ -236,6 +236,7 @@ fn another_extensions_fix_is_not_answered() {
         id: "something-else".to_string(),
         title: Vec::new(),
         file: Some(PathBuf::from("/p/pom.xml")),
+        also: Vec::new(),
         import: None,
     };
     assert_eq!(apply(&fix, &pom("")), None);
@@ -294,7 +295,7 @@ fn names_of_spring_libraries_are_known_without_an_import() {
     let files = [("pom.xml", boot.as_str())];
     let import = |path: &str, source: &str, needle: &str| {
         let fix = fixes_for(&files, path, source, needle).1.pop()?;
-        Some((fix.id, fix.import?))
+        Some((Id::read(&fix.id)?.library.to_string(), fix.import?))
     };
     let expected = |id: &str, name: &str| Some((id.to_string(), name.to_string()));
     assert_eq!(
@@ -479,4 +480,139 @@ fn lombok_is_made_to_run_on_a_jdk_newer_than_the_release() {
     assert!(says_proc(Some(26)));
     assert!(!says_proc(Some(21)));
     assert!(!says_proc(None));
+}
+
+const BOOT_4_GRADLE: &str = "plugins {\n    id(\"org.springframework.boot\") version \"4.2.0\"\n    id(\"io.spring.dependency-management\") version \"1.1.7\"\n}\n";
+
+/// Applies the only fix to each of its files, as the editor does, and returns
+/// what they hold then by their names.
+fn all_fixed(files: &[(&str, &str)], path: &str, source: &str, needle: &str) -> Vec<(String, String)> {
+    let (_dir, fixes) = fixes_for(files, path, source, needle);
+    assert_eq!(fixes.len(), 1, "{fixes:?}");
+    let named = fixes[0].also.iter().chain(&fixes[0].file);
+    named
+        .map(|file| {
+            let part = ProjectFix { file: Some(file.clone()), ..fixes[0].clone() };
+            let changed = apply(&part, &std::fs::read_to_string(file).unwrap()).expect("the fix applies");
+            std::fs::write(file, &changed).unwrap();
+            (file.file_name().unwrap().to_string_lossy().into_owned(), changed)
+        })
+        .collect()
+}
+
+#[test]
+fn a_library_the_version_catalog_has_is_added_by_its_name_there() {
+    let catalog = "[libraries]\nannotations-lombok = \"org.projectlombok:lombok:1.18.48\"\n";
+    let files = [("gradle/libs.versions.toml", catalog), ("app/build.gradle.kts", "dependencies {\n    implementation(libs.a)\n}\n")];
+    let changed = all_fixed(&files, "app/src/main/java/com/example/Task.java", LOMBOK_SOURCE, "lombok");
+    let expected = "dependencies {\n    implementation(libs.a)\n    compileOnly(libs.annotations.lombok)\n    annotationProcessor(libs.annotations.lombok)\n}\n";
+    assert_eq!(changed, [("build.gradle.kts".to_string(), expected.to_string())]);
+}
+
+#[test]
+fn a_catalog_outside_of_the_build_is_another_ones() {
+    let catalog = "[libraries]\nlombok = \"org.projectlombok:lombok:1.18.48\"\n";
+    let files = [("gradle/libs.versions.toml", catalog), ("own/settings.gradle.kts", ""), ("own/build.gradle.kts", "dependencies {\n}\n")];
+    let changed = all_fixed(&files, "own/src/main/java/com/example/Task.java", LOMBOK_SOURCE, "lombok");
+    assert!(changed[0].1.contains("compileOnly(\"org.projectlombok:lombok:"), "{}", changed[0].1);
+}
+
+#[test]
+fn a_build_that_goes_by_its_catalog_gets_the_library_in_both() {
+    let script = format!("{BOOT_4_GRADLE}dependencies {{\n    implementation(libs.a)\n}}\n");
+    let files = [("gradle/libs.versions.toml", "[libraries]\na = \"g:a:1\"\n"), ("build.gradle.kts", script.as_str())];
+    let source = "class T { void a() { ResponseEntity b; } }";
+    let changed = all_fixed(&files, MAIN, source, "ResponseEntity");
+    let library = "spring-boot-starter-webmvc = { module = \"org.springframework.boot:spring-boot-starter-webmvc\" }\n";
+    assert_eq!(changed[0], ("libs.versions.toml".to_string(), format!("[libraries]\na = \"g:a:1\"\n{library}")));
+    assert!(changed[1].1.contains("    implementation(libs.a)\n    implementation(libs.spring.boot.starter.webmvc)\n"), "{}", changed[1].1);
+
+    // One that writes its coordinates goes on doing so, and so does one whose
+    // catalog calls another library that.
+    let plain = [files[0], ("build.gradle.kts", BOOT_4_GRADLE)];
+    assert_eq!(all_fixed(&plain, MAIN, source, "ResponseEntity").len(), 1);
+    let taken = [("gradle/libs.versions.toml", "[libraries]\nlombok = \"g:other:1\"\n"), ("build.gradle.kts", "dependencies { implementation(libs.a) }\n")];
+    assert!(all_fixed(&taken, MAIN, LOMBOK_SOURCE, "lombok")[0].1.contains("compileOnly(\"org.projectlombok:lombok:"));
+}
+
+#[test]
+fn a_library_of_a_catalogs_bundle_is_not_missing() {
+    let catalog = "[libraries]\nweb = { module = \"org.springframework.boot:spring-boot-starter-web\" }\n[bundles]\nall = [\"web\"]\n";
+    let script = format!("{BOOT_4_GRADLE}dependencies {{ implementation(libs.bundles.all) }}\n");
+    let files = [("gradle/libs.versions.toml", catalog), ("build.gradle.kts", script.as_str())];
+    assert!(fixes_for(&files, MAIN, "class T { ResponseEntity b; }", "ResponseEntity").1.is_empty());
+}
+
+const SERVER: &str = "src/jvmMain/kotlin/com/example/Task.kt";
+
+#[test]
+fn a_multiplatform_module_gets_it_in_the_files_source_set() {
+    let build = |sets: &str| format!("{}kotlin {{\n    jvm()\n    linuxX64()\n{sets}}}\n", BOOT_4_GRADLE.replace("plugins {\n", "plugins {\n    kotlin(\"multiplatform\")\n"));
+    let source = "val a: ResponseEntity<String> = b()";
+    let line = "implementation(\"org.springframework.boot:spring-boot-starter-webmvc\")";
+    let within = |sets: &str| {
+        let changed = all_fixed(&[("build.gradle.kts", &build(sets))], SERVER, source, "ResponseEntity").remove(0).1;
+        changed[changed.find("    linuxX64()\n").unwrap() + "    linuxX64()\n".len()..].to_string()
+    };
+    assert_eq!(within(""), format!("    sourceSets {{\n        jvmMain.dependencies {{\n            {line}\n        }}\n    }}\n}}\n"));
+    assert_eq!(
+        within("    sourceSets {\n        jvmMain.dependencies {\n            api(\"a:b:1\")\n        }\n    }\n"),
+        format!("    sourceSets {{\n        jvmMain.dependencies {{\n            api(\"a:b:1\")\n            {line}\n        }}\n    }}\n}}\n")
+    );
+    for own in ["val jvmMain by getting", "getByName(\"jvmMain\")", "jvmMain"] {
+        let sets = format!("    sourceSets {{\n        commonMain.dependencies {{ }}\n        {own} {{\n        }}\n    }}\n");
+        let expected = format!("        {own} {{\n            dependencies {{\n                {line}\n            }}\n        }}\n");
+        assert!(within(&sets).contains(&expected), "{}", within(&sets));
+    }
+    // Those libraries are the JVM's.
+    let common = "src/commonMain/kotlin/com/example/Task.kt";
+    assert!(fixes_for(&[("build.gradle.kts", &build(""))], common, source, "ResponseEntity").1.is_empty());
+}
+
+/// The titles offered in Kotlin, in a module that declares `artifacts`.
+fn titles_in_kotlin(artifacts: &[&str], body: &str, needle: &str) -> Vec<String> {
+    let declared: String = artifacts.iter().map(|artifact| format!("    testImplementation(\"g:{artifact}\")\n")).collect();
+    let script = format!("{BOOT_4_GRADLE}dependencies {{\n{declared}}}\n");
+    let fixes = fixes_for(&[("build.gradle.kts", &script)], "src/test/kotlin/ATest.kt", &format!("fun a() {{ {body} }}"), needle).1;
+    fixes.iter().map(|fix| format!("{}: {}", fix.title[0].text, fix.import.as_deref().unwrap_or_default())).collect()
+}
+
+#[test]
+fn kotlins_tests_import_static_methods_like_anything_else() {
+    let mockito = "Import Mockito.verify: org.mockito.Mockito.verify";
+    assert_eq!(titles_in_kotlin(&[TEST_STARTER], "verify(b)", "verify"), [mockito]);
+    assert_eq!(titles_in_kotlin(&[TEST_STARTER, "mockito-kotlin"], "verify(b)", "verify"), [""; 0]);
+    let throws = ["Import org.junit.jupiter.api.assertThrows: org.junit.jupiter.api.assertThrows"];
+    assert_eq!(titles_in_kotlin(&[TEST_STARTER], "assertThrows<Missing> { b() }", "assertThrows"), throws);
+    assert_eq!(titles_in_kotlin(&[TEST_STARTER, "kotlin-test"], "assertEquals(1, 2)", "assertEquals"), [""; 0]);
+    let added = "Add spring-boot-starter-test to build.gradle.kts and import Assertions.assertThat: org.assertj.core.api.Assertions.assertThat";
+    assert_eq!(titles_in_kotlin(&[], "assertThat(1)", "assertThat"), [added]);
+    assert_eq!(titles_in_kotlin(&[], "verify(b)", "verify"), [""; 0], "its libraries have one of their own");
+}
+
+#[test]
+fn a_file_about_mock_mvc_or_hamcrest_brings_in_their_library() {
+    let boot = pom(BOOT_4_PARENT);
+    let titles = |head: &str, body: &str, needle: &str| {
+        let source = format!("{head}class T {{ void a() {{ {body} }} }}");
+        let fixes = fixes_for(&[("pom.xml", &boot)], TEST, &source, needle).1;
+        fixes.into_iter().map(|fix| fix.title[0].text.clone()).collect::<Vec<_>>()
+    };
+    let mvc = "import org.springframework.test.web.servlet.MockMvc;\n";
+    let get = ["Add spring-boot-starter-test to pom.xml and import MockMvcRequestBuilders.get"];
+    assert_eq!(titles(mvc, "mvc.perform(get(\"/\"));", "get("), get);
+    let hamcrest = "import static org.hamcrest.Matchers.is;\n";
+    assert_eq!(titles(hamcrest, "x(hasSize(3));", "hasSize"), ["Add spring-boot-starter-test to pom.xml and import Matchers.hasSize"]);
+    assert!(titles("", "x(hasSize(3)); get(1);", "hasSize").is_empty());
+}
+
+/// Declared by none, yet there: a company's own test starter, say.
+#[test]
+fn a_test_library_brought_in_by_another_is_only_imported() {
+    let boot = pom(BOOT_4_PARENT);
+    let source = "class T { void a() { verify(b); } }";
+    let (dir, _) = fixes_for(&[("pom.xml", &boot)], TEST, source, "verify");
+    crate::run::remember_classpath(dir.path(), &[PathBuf::from("/m2/mockito-core-5.14.2.jar")]);
+    let fixes = fixes(JAVA, &dir.path().join(TEST), source, source.find("verify").unwrap());
+    assert_eq!((fixes.len(), fixes[0].file.as_ref(), fixes[0].import.as_deref()), (1, None, Some("org.mockito.Mockito.verify")));
 }

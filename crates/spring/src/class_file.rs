@@ -24,6 +24,14 @@ pub(crate) struct ClassFile {
     pub is_function: bool,
 }
 
+impl ClassFile {
+    /// Whether the file leaves out what one of its methods calls the values it
+    /// takes.
+    pub fn lacks_names(&self) -> bool {
+        self.methods.iter().any(|method| method.access & SYNTHETIC == 0 && method.parameters.is_empty() && !method.signature.contains("()"))
+    }
+}
+
 /// A field or a method.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Member {

@@ -25,21 +25,20 @@ pub fn static_members(tree: &Tree, source: &str, type_name: &str, is_inside: boo
     fields.extend(enum_constants(type_node, source));
     let is_utility = is_utility_class(tree, source, type_node);
     let members = type_body_java(type_node).map(body_members).unwrap_or_default();
-    let signatures: Vec<Option<MethodSignature>> = members.iter().map(|member| method_signature(*member, source)).collect();
-    let written: Vec<MethodSignature> = signatures.iter().flatten().cloned().collect();
-    let generated = generated_methods(tree, source, type_name, &written);
+    let written = || members.iter().filter_map(|member| method_signature(*member, source)).collect::<Vec<_>>();
+    let generated = generated_methods(tree, source, type_name, written);
     methods.extend(
         generated
             .into_iter()
             .filter(|method| method.has_modifier("static") && (is_inside || !method.has_modifier("private")))
             .map(|generated| generated.method),
     );
-    for (member, signature) in members.into_iter().zip(signatures) {
+    for member in members {
         // An interface's constant is static without saying so.
         let is_static = member.kind() == "constant_declaration" || has_modifier(member, "static") || is_utility;
         if is_static && (is_inside || !has_modifier(member, "private")) {
             fields.extend(fields_of_declaration(member, source));
-            methods.extend(signature);
+            methods.extend(method_signature(member, source));
         }
     }
     // A type declared for them has those it lacks added.
@@ -76,6 +75,9 @@ pub(crate) fn implicit_enum_methods(enum_name: &str, array_type: String) -> [Met
 
 /// The constants of an enum, each a value of it. Empty for any other type.
 pub(crate) fn enum_constants(type_node: Node, source: &str) -> Vec<FieldInfo> {
+    if type_node.kind() != "enum_declaration" {
+        return Vec::new();
+    }
     let (Some(enum_name), Some(body)) = (declared_name(type_node, source), type_body_java(type_node)) else {
         return Vec::new();
     };
@@ -101,7 +103,6 @@ pub fn nested_types(tree: &Tree, source: &str, type_name: &str, is_inside: bool)
     let mut types: Vec<(String, &'static str)> = type_body_java(type_node)
         .into_iter()
         .flat_map(body_members)
-        .filter(|member| is_inside || !has_modifier(*member, "private"))
         .filter_map(|member| {
             let keyword = match member.kind() {
                 "class_declaration" => "class",
@@ -111,6 +112,10 @@ pub fn nested_types(tree: &Tree, source: &str, type_name: &str, is_inside: bool)
                 "annotation_type_declaration" => "@interface",
                 _ => return None,
             };
+            // Asked last, as most members are no types.
+            if !is_inside && has_modifier(member, "private") {
+                return None;
+            }
             Some((declared_name(member, source)?, keyword))
         })
         .collect();

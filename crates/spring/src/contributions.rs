@@ -19,6 +19,7 @@ pub(super) const JDTLS_MINIMUM_JDK: u32 = 21;
 
 pub(super) fn everything_declared() -> Contributions {
     Contributions {
+        script_interpreters: Vec::new(),
         languages: vec![language(JAVA, "Java", "java"), language(KOTLIN, "Kotlin", "kt")],
         grammars: vec![
             GrammarContribution {
@@ -50,8 +51,10 @@ pub(super) fn everything_declared() -> Contributions {
             start: DebugAdapterStart::LanguageServer {
                 command: "vscode.java.startDebugSession".to_string(),
                 arguments: vec![crate::java_debugger::start_options()],
+                projects: Some(fg_extension::ServerCommand { command: "java.project.listSourcePaths".to_string(), arguments: Vec::new() }),
             },
             also_debugs: vec![KOTLIN.to_string()],
+            also_reads: Vec::new(),
             exception_filters: crate::debug_exceptions::filters(),
             pauses_by_class: true,
             known_exceptions: Vec::new(),
@@ -71,6 +74,7 @@ pub(super) fn everything_declared() -> Contributions {
                     uri_scheme: "jdt".to_string(),
                     request_method: "java/classFileContents".to_string(),
                     file_extension: "java".to_string(),
+                    decompiled_mark: "// Source code is decompiled".to_string(),
                 }),
                 host_runtime: Some(HostRuntime {
                     runtime_id: JDK.to_string(),

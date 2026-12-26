@@ -333,3 +333,24 @@ fn a_failure_leads_to_the_file_its_trace_names_whatever_the_class_is_called() {
     let named = source("com/example/shop/ShopTest.kt", "com.example.shop");
     assert_eq!(failed("com.example.shop.ShopTest", "com.example.shop.Base.sells(Base.kt:7)"), Some((named, 1)));
 }
+
+/// What Kotlin/Native writes, run by a task the user named in a configuration.
+#[test]
+fn a_native_tests_failure_is_found_at_its_function() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| {
+        let file = dir.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write("shared/src/commonTest/kotlin/app/ClockTest.kt", "package app\n\nclass ClockTest {\n    @Test\n    fun ticks() {}\n}\n");
+    let report = "<testsuite><testcase name=\"ticks[linuxX64]\" classname=\"linuxX64Test.app.ClockTest\"><failure message=\"no\">at 0  test.kexe 0x2f</failure></testcase></testsuite>";
+    write("shared/build/test-results/linuxX64Test/TEST-linuxX64Test.app.ClockTest.xml", report);
+
+    let cases = scan_task_reports(GRADLE, dir.path(), SystemTime::UNIX_EPOCH);
+
+    assert_eq!(cases[0].classname, "app.ClockTest");
+    let at = failure_location(dir.path(), &cases[0]).unwrap();
+    assert!(at.path.ends_with("ClockTest.kt"));
+    assert_eq!(at.line, 5);
+}

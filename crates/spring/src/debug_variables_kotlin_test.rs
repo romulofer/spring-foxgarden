@@ -1,4 +1,5 @@
 use super::*;
+use crate::debug_variables::debug_variables_test::shown_start;
 
 /// The path to the name right after `|` for a program paused on the line that
 /// ends in `// paused`.
@@ -14,7 +15,9 @@ fn path_at(marked: &str) -> Option<String> {
     assert!(!tree.root_node().has_error(), "{source}");
     variable_path(&tree, &source, byte, paused).map(|path| {
         let names: Vec<String> = path.steps.iter().map(|step| step.names.join("/")).collect();
-        names.join(".")
+        let unless = path.steps[0].unless_beside.iter();
+        let unless: String = unless.map(|name| format!(" unless {name}")).collect();
+        format!("{}{}{unless}", shown_start(path.start), names.join("."))
     })
 }
 
@@ -77,13 +80,26 @@ fn what_needs_a_call_or_is_no_variable_has_no_path() {
 }
 
 #[test]
-fn a_lambdas_own_variables_count_in_it_and_its_this_is_not_known() {
+fn a_lambdas_own_variables_count_in_it_and_the_frame_tells_its_this() {
     assert_eq!(in_method("items.filter { |it > 1 } // paused").as_deref(), Some("it"));
     assert_eq!(in_method("items.map { order -> |order } // paused").as_deref(), Some("order"));
     assert_eq!(in_method("items.map {\n|it\n}\nprint(1) // paused"), None, "it is over");
     assert_eq!(in_method("items.map { a ->\nprint(|it) // paused\n}"), None);
-    assert_eq!(in_method("last.apply {\nprint(|items) // paused\n}"), None);
-    assert_eq!(in_method("last.apply {\nprint(|this) // paused\n}"), None);
+    for (body, expected) in [
+        ("last.apply {\nprint(|items) // paused\n}", "this/this$0.items unless this@lambda unless this@apply"),
+        ("last.apply {\nprint(|inherited) // paused\n}", "this/this$0.inherited unless this@lambda unless this@apply"),
+        ("last.apply {\nprint(|this) // paused\n}", "this@lambda/this@apply/this/this$0"),
+        ("fold(0, {\nprint(|this) // paused\n})", "this@lambda/this@fold/this/this$0"),
+        ("items.fold(0) {\nprint(|this) // paused\n}", "this@lambda/this@fold/this/this$0"),
+        ("last.apply {\nprint(|this@Shop) // paused\n}", "this/this$0"),
+        ("last.apply { items.map {\nprint(|this) // paused\n} }", "this/this$0 unless this@lambda unless this@map unless this@apply"),
+        // The function's own, for a program paused in the lambda.
+        ("print(|items)\nlast.apply {\nprint(1) // paused\n}", "this/this$0.items"),
+    ] {
+        assert_eq!(in_method(body).as_deref(), Some(expected), "{body}");
+    }
+    assert_eq!(in_method("val task: Order.() -> Unit = {\nprint(|items) // paused\n}"), None, "what it is given to is not known");
+    assert_eq!(in_method("last.apply { print(|items) }\nprint(1) // paused"), None, "not in it");
     assert_eq!(in_method("last.apply {\nprint(|limit) // paused\n}").as_deref(), Some("limit"));
 }
 
@@ -134,8 +150,35 @@ fn an_inner_object_leads_to_the_one_around_it() {
 }
 
 #[test]
-fn a_variable_an_object_can_change_is_not_a_copy() {
+fn what_a_file_an_object_or_a_companion_declares_is_a_static_field_of_a_class() {
+    let source = |name: &str, code: &str| format!("var total = 3\nfun other(total: Int) = total\nfun main() {{\n  {code}print({name}) // paused\n}}\n");
+    assert_eq!(path_at(&source("|total", "")).as_deref(), Some("static total"));
+    assert_eq!(path_at(&source("|total.length", "")).as_deref(), Some("static total"));
+    assert_eq!(path_at(&source("|total", "val total = 1\n")).as_deref(), Some("total"));
+    let in_lambda = path_at(&source("|total", "items.map { \n"). replace("// paused\n", "// paused\n}\n"));
+    assert_eq!(in_lambda.as_deref(), Some("static total unless this@lambda unless this@map"));
+    assert_eq!(path_at("val total = 3\nfun Order.show() {\n  print(|total) // paused\n}\n"), None, "the order may have one");
+
+    let class = |header: &str, name: &str| {
+        path_at(&format!("val total = 1\n{header} {{\n  val port = 80\n  companion object {{ var count = 5\n const val MAX = 9 }}\n  fun show() {{\n    print({name}) // paused\n  }}\n}}\n"))
+    };
+    assert_eq!(class("class Shop", "|count").as_deref(), Some("static count"));
+    assert_eq!(class("class Shop", "|MAX").as_deref(), Some("static MAX"));
+    assert_eq!(class("class Shop", "Shop.|MAX").as_deref(), Some("static MAX"));
+    assert_eq!(class("class Shop", "|port").as_deref(), Some("this.port"));
+    assert_eq!(class("class Shop", "Shop.|port"), None);
+    assert_eq!(class("class Shop", "|total"), None, "a field of another class, which may not be initialized");
+    assert_eq!(path_at("class Shop {\n  companion object { val |count = 5 }\n  fun b() {\n print() // paused\n }\n}\n").as_deref(), Some("static count"));
+    assert_eq!(path_at("class Shop {\n  companion object {\n    val |count = 5\n    fun a() {\n print() // paused\n }\n  }\n}\n"), None, "the companion's class has no such field");
+    assert_eq!(class("object Shop", "|port").as_deref(), Some("static port"));
+    assert_eq!(class("object Shop", "Shop.port.|size").as_deref(), Some("static port.size"));
+    assert_eq!(class("object Shop", "Mall.|port"), None);
+}
+
+#[test]
+fn a_variable_an_object_can_change_is_shared_with_it() {
     let source = |keyword: &str| format!("fun a() {{\n  {keyword} sum = 0\n  run(object : Task {{\n    override fun go() {{\n      print(|sum) // paused\n    }}\n  }})\n}}\n");
     assert_eq!(path_at(&source("val")).as_deref(), Some("this.$sum"));
-    assert_eq!(path_at(&source("var")), None);
+    // What that is, `Ref$IntRef`, its type tells (`held_field`).
+    assert_eq!(path_at(&source("var")).as_deref(), Some("this.$sum"));
 }

@@ -4,13 +4,16 @@
 //! the project's build files are never edited.
 //!
 //! How each one gets there:
-//! - Maven takes `-D` properties, which win over the POM's `<properties>` (but
-//!   not over a value written straight into a plugin's `<configuration>`).
-//!   jdt.ls has no such option, so it gets the same properties as a profile in
-//!   a global settings file; the user's own `settings.xml` still applies.
+//! - Maven takes `-D` properties, which win over the POM's `<properties>`, but
+//!   not over a value written straight into a plugin's `<configuration>`, and
+//!   there is none for the processors. An extension of Maven's of our own
+//!   (`maven/ProjectSettings.java`) changes the plugins of the project in memory.
+//!   jdt.ls takes neither, so it gets the properties as a profile in a global
+//!   settings file; the user's own `settings.xml` still applies.
 //! - Gradle has no option for any of it, so both the build and jdt.ls run an
-//!   init script. Maven has no counterpart for the processor path and
-//!   options, which is why those are offered for Gradle only.
+//!   init script.
+//!
+//! Kotlin's JVM target follows the level, as far as its compiler knows it.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -76,8 +79,8 @@ pub fn contributions() -> Vec<ProjectSettingContribution> {
             build_tool_ids: both(),
             label: text("Annotation processing", "Processamento de anotações"),
             hint: text(
-                "With Maven, builds need maven-compiler-plugin 3.13 or newer for this.",
-                "Com Maven, o build precisa do maven-compiler-plugin 3.13 ou mais novo para isto.",
+                "Used here instead of what the build file says, which is not changed.",
+                "Usado aqui no lugar do que diz o arquivo de build, que não é alterado.",
             ),
             kind: ProjectSettingKind::Choice {
                 options: vec![
@@ -88,17 +91,17 @@ pub fn contributions() -> Vec<ProjectSettingContribution> {
         },
         ProjectSettingContribution {
             id: PROCESSOR_PATH_SETTING.to_string(),
-            build_tool_ids: vec![GRADLE.to_string()],
+            build_tool_ids: both(),
             label: text("Processor path", "Caminho dos processadores"),
             hint: text(
-                "Jars or folders added to the build file's own, separated like a classpath.",
-                "Jars ou pastas somados aos do arquivo de build, separados como em um classpath.",
+                "Jars added to the build file's own, separated like a classpath. With Maven, not where the POM has annotationProcessorPaths, and only in builds, not in the editor.",
+                "Jars somados aos do arquivo de build, separados como em um classpath. Com Maven, não onde o POM tem annotationProcessorPaths, e só nos builds, não no editor.",
             ),
             kind: ProjectSettingKind::Text,
         },
         ProjectSettingContribution {
             id: PROCESSOR_OPTIONS_SETTING.to_string(),
-            build_tool_ids: vec![GRADLE.to_string()],
+            build_tool_ids: both(),
             label: text("Processor options", "Opções dos processadores"),
             hint: text(
                 "key=value pairs separated by spaces, without the -A.",
@@ -121,7 +124,15 @@ pub struct JavaSettings {
     pub processor_path: Vec<PathBuf>,
     /// Without their `-A`.
     pub processor_options: Vec<String>,
+    /// The project's `.mvn` folder has Maven load extensions of its own by the
+    /// property ours would be loaded by.
+    pub has_own_maven_extensions: bool,
 }
+
+/// `maven/ProjectSettings.java`, built by `maven/build.sh`.
+const MAVEN_EXTENSION: &[u8] = include_bytes!("../maven/project-settings.jar");
+/// The property naming the jars Maven loads as extensions of its own.
+const MAVEN_EXTENSIONS_PROPERTY: &str = "maven.ext.class.path";
 
 impl JavaSettings {
     /// What is saved for the project at `project_root`. A missing or unusable
@@ -130,7 +141,16 @@ impl JavaSettings {
         let Ok(text) = std::fs::read_to_string(project_root.join(PROJECT_CONFIG_FILE)) else {
             return Self::default();
         };
-        Self::parse(&text, project_root)
+        let settings = Self::parse(&text, project_root);
+        if settings.is_default() {
+            return settings;
+        }
+        let names_extensions = |name: &str| {
+            let options = std::fs::read_to_string(project_root.join(".mvn").join(name));
+            options.is_ok_and(|options| options.contains(MAVEN_EXTENSIONS_PROPERTY))
+        };
+        let has_own_maven_extensions = ["maven.config", "jvm.config"].into_iter().any(names_extensions);
+        Self { has_own_maven_extensions, ..settings }
     }
 
     /// Like [`Self::load`] for one module of a Maven build, whose settings are
@@ -172,6 +192,7 @@ impl JavaSettings {
                 .into_iter()
                 .map(|option| option.strip_prefix("-A").map(str::to_string).unwrap_or(option))
                 .collect(),
+            has_own_maven_extensions: false,
         }
     }
 
@@ -212,7 +233,42 @@ impl JavaSettings {
         self.maven_properties()
             .into_iter()
             .map(|(name, value)| format!("-D{name}={value}"))
+            .chain(self.maven_extension_args())
             .collect()
+    }
+
+    /// Has Maven load our extension, with what it is to change.
+    fn maven_extension_args(&self) -> Vec<String> {
+        let settings = self.maven_extension_settings();
+        if settings.is_empty() || self.has_own_maven_extensions {
+            return Vec::new();
+        }
+        let extension = cached_file(&cache_dir(), "jar", MAVEN_EXTENSION);
+        let settings = cached_file(&cache_dir(), "txt", settings.as_bytes());
+        vec![
+            format!("-D{MAVEN_EXTENSIONS_PROPERTY}={}", extension.display()),
+            format!("-Dfoxgarden.settings={}", settings.display()),
+        ]
+    }
+
+    /// The settings as `maven/ProjectSettings.java` reads them.
+    fn maven_extension_settings(&self) -> String {
+        let level = self.level.map(|level| ("level", level.to_string()));
+        let proc = self.maven_proc().map(|proc| ("proc", proc.to_string()));
+        // Maven takes a folder for no dependency.
+        let jars = self.processor_path.iter().filter(|path| path.is_file()).map(|path| ("path", path.display().to_string()));
+        let options = self.processor_options.iter().map(|option| ("option", option.clone()));
+        let settings = level.into_iter().chain(proc).chain(jars).chain(options);
+        settings.map(|(name, value)| format!("{name}={value}\n")).collect()
+    }
+
+    /// What Maven's compiler plugin is told about running processors.
+    fn maven_proc(&self) -> Option<&'static str> {
+        match self.annotation_processing? {
+            false => Some("none"),
+            // Older compilers process by default, and refuse the word `full`.
+            true => self.compiler_major().filter(|major| *major >= PROCESSING_OFF_BY_DEFAULT).map(|_| "full"),
+        }
     }
 
     /// `source` and `target` besides `release`: the compiler plugin ignores
@@ -224,14 +280,7 @@ impl JavaSettings {
                 properties.push((name, level.to_string()));
             }
         }
-        match self.annotation_processing {
-            Some(false) => properties.push(("maven.compiler.proc", "none".to_string())),
-            // Older compilers process by default, and refuse the word `full`.
-            Some(true) if self.compiler_major().is_some_and(|major| major >= PROCESSING_OFF_BY_DEFAULT) => {
-                properties.push(("maven.compiler.proc", "full".to_string()));
-            }
-            _ => {}
-        }
+        properties.extend(self.maven_proc().map(|proc| ("maven.compiler.proc", proc.to_string())));
         properties
     }
 
@@ -265,7 +314,7 @@ impl JavaSettings {
         let Some(script) = self.gradle_init_script() else {
             return Vec::new();
         };
-        let path = cached_file(&cache_dir(), "gradle", &script);
+        let path = cached_file(&cache_dir(), "gradle", script.as_bytes());
         vec!["--init-script".to_string(), path.display().to_string()]
     }
 
@@ -337,7 +386,7 @@ impl JavaSettings {
         let mut settings = serde_json::json!({ "import": { "gradle": gradle } });
         let properties = self.maven_properties();
         if !properties.is_empty() {
-            let file = cached_file(&cache_dir(), "xml", &maven_settings_file(&properties));
+            let file = cached_file(&cache_dir(), "xml", maven_settings_file(&properties).as_bytes());
             settings["configuration"] =
                 serde_json::json!({ "maven": { "globalSettings": file.display().to_string() } });
         }
@@ -358,7 +407,7 @@ impl JavaSettings {
         if self.is_default() && !lombok {
             return Vec::new();
         }
-        let project = cache_dir().join("workspaces").join(format!("{:016x}", hash(project_root)));
+        let project = project_cache_dir("workspaces", project_root);
         let key = if lombok { hash(&(self, "lombok")) } else { hash(self) };
         let workspace = project.join(format!("{key:016x}"));
         // Settings changed back and forth would otherwise leave one behind
@@ -416,7 +465,22 @@ allprojects { p ->
     }
 }
 
+// The plugin's classes are not known to this script: they are reached through its
+// tasks.
 if (level != null) {
+    allprojects { p ->
+        p.afterEvaluate {
+            p.tasks.configureEach { task ->
+                def options = task.hasProperty('compilerOptions') ? task.compilerOptions : null
+                if (options?.hasProperty('jvmTarget')) {
+                    def targets = options.getClass().classLoader.loadClass('org.jetbrains.kotlin.gradle.dsl.JvmTarget').enumConstants
+                    def release = { it.target.replaceFirst('^1[.]', '') as int }
+                    def known = targets.findAll { release(it) <= level }
+                    if (known) options.jvmTarget.set(known.max(release))
+                }
+            }
+        }
+    }
     gradle.projectsEvaluated {
         allprojects { p ->
             def containers = p.extensions.findByName('eclipse')?.classpath?.containers
@@ -477,13 +541,18 @@ fn cache_dir() -> PathBuf {
         .join("java-settings")
 }
 
+/// The folder for what is kept of the project at `project_root`, by `kind`.
+pub(crate) fn project_cache_dir(kind: &str, project_root: &Path) -> PathBuf {
+    cache_dir().join(kind).join(format!("{:016x}", hash(project_root)))
+}
+
 /// A file in `dir` holding `content`, named after it, so that a command still
 /// to run keeps reading what it was given after the settings change. Written
 /// through a rename: no reader sees half of it. A failed write still returns
 /// the path (see `gradle_init_script_args`).
-fn cached_file(dir: &Path, extension: &str, content: &str) -> PathBuf {
+fn cached_file(dir: &Path, extension: &str, content: &[u8]) -> PathBuf {
     let path = dir.join(format!("{:016x}.{extension}", hash(content)));
-    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == content) {
+    if std::fs::read(&path).is_ok_and(|existing| existing == content) {
         return path;
     }
     let staging = dir.join(format!("{:016x}.{}.tmp", hash(content), std::process::id()));

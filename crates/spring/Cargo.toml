@@ -20,6 +20,7 @@ path = "src/lib.rs"
 [dependencies]
 fg-extension = { path = "../../../foxgarden/crates/extension" }
 foxgarden-gradle-logic = { path = "../gradle-logic" }
+memchr = "2.8.3"
 tree-sitter = "0.26.11"
 tree-sitter-language = "0.1"
 quick-xml = "0.39.4"

@@ -400,3 +400,28 @@ fn a_name_in_a_string_is_still_one_after_an_edit() {
     assert_eq!(edited.root_node().to_sexp(), parser.parse(new, None).unwrap().root_node().to_sexp());
     assert!(edited.root_node().to_sexp().contains("(interpolation (identifier))"));
 }
+
+/// A gap that only another grammar would fill: such an error is not marked.
+#[test]
+fn a_loop_that_is_a_branch_is_no_error_to_mark() {
+    let first_error = |source: &str| {
+        let mut found = None;
+        fg_extension::walk_tree(parse(source).root_node(), |node, _| {
+            if found.is_none() && (node.is_error() || node.is_missing()) {
+                found = Some(node.byte_range());
+            }
+            fg_extension::Walk::Descend
+        });
+        found.unwrap_or_else(|| panic!("read: {source}"))
+    };
+    let told = |body: &str| {
+        let source = format!("fun f() {{\n    {body}\n    e()\n}}");
+        is_misread(&source, first_error(&source))
+    };
+    for body in ["if (a) for (b in c) d()", "if (a) while (b) d()", "if (a) b() else for (b in c) d()", "if (a)\n        for (b in c) d()"] {
+        assert!(told(body), "{body}");
+    }
+    for body in ["if (a) for (b in c) d(", "for (b in c d()", "if (a) forEach(b) d(", "val a = = 1"] {
+        assert!(!told(body), "{body}");
+    }
+}

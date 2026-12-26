@@ -784,6 +784,33 @@ unsafe extern "C" fn scan_what_ends(payload: *mut c_void, lexer: *mut Lexer, val
     !goes_on
 }
 
+/// `Extension::is_misread`: the grammar takes a loop that is the branch of an `if`
+/// or an `else` for a call (`if (a) for (b in c) d()`). Its tables have no state
+/// for it, so the loop is read by itself to see whether that is all.
+pub(crate) fn is_misread(source: &str, error: std::ops::Range<usize>) -> bool {
+    let start = error.start.min(source.len());
+    let Some(before) = source.get(..start) else { return false };
+    let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+    let is_word = |at: usize, word: &str| {
+        let is_part = |c: char| c.is_alphanumeric() || c == '_';
+        !source[..at].ends_with(is_part) && !source[at + word.len()..].starts_with(is_part)
+    };
+    let loops = ["for", "while", "do"].into_iter().flat_map(|word| before[line_start..].match_indices(word));
+    let Some(at) = loops.map(|(at, word)| (line_start + at, word)).filter(|(at, word)| is_word(*at, word)).map(|(at, _)| at).max() else { return false };
+    // A branch: after the condition of an `if`, an `else`, or another loop's.
+    let around = source[..at].trim_end();
+    if !(around.ends_with(')') || around.strip_suffix("else").is_some_and(|before| is_word(before.len(), "else"))) {
+        return false;
+    }
+    let end = source[start..].find('\n').map_or(source.len(), |at| start + at);
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&LANGUAGE.into()).is_err() {
+        return false;
+    }
+    let alone = format!("fun f() {{\n{}\n}}", &source[at..end]);
+    parser.parse(&alone, None).is_some_and(|tree| !tree.root_node().has_error())
+}
+
 #[cfg(test)]
 #[path = "kotlin_grammar_test.rs"]
 mod kotlin_grammar_test;

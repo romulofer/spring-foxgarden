@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use fg_extension::{FreeMember, MemberKind, TakenLambda, TypeMember, Visibility};
+use memchr::{memchr2_iter, memmem};
 
 use crate::free_members::may_have_functions;
 use crate::java_sources::method_at;
@@ -45,11 +46,11 @@ pub fn declared_types(language_id: &str, path: &Path, source: &str) -> Vec<FreeM
             if outer.members_at < indent {
                 continue;
             }
-            if language_id == JAVA && line.contains("static ") {
+            if language_id == JAVA && contains(line, "static ") {
                 let from = line.as_ptr() as usize - source.as_ptr() as usize;
                 add_static_method(&source[from..], outer, &mut statics);
             }
-            if !keywords.iter().any(|keyword| line.contains(keyword)) {
+            if !keywords.iter().any(|keyword| contains(line, keyword)) {
                 continue;
             }
         }
@@ -180,6 +181,27 @@ fn declared_name<'a>(line: &'a str, keywords: &[&str]) -> Option<(&'a str, &'a s
     }
 }
 
+/// `line.contains(word)`, which prepares a search each time: longer than one of a
+/// short line takes, and a file has thousands.
+fn contains(line: &str, word: &str) -> bool {
+    memmem::find(line.as_bytes(), word.as_bytes()).is_some()
+}
+
+/// What ends the first comment or string of several lines that starts in `line`,
+/// and how far `line` goes up to its text. None starts in what a `//` leaves out.
+fn opening(line: &str) -> Option<(&'static str, usize)> {
+    let bytes = line.as_bytes();
+    for at in memchr2_iter(b'/', b'"', bytes) {
+        match &bytes[at..] {
+            [b'/', b'/', ..] => return None,
+            [b'/', b'*', ..] => return Some(("*/", at + 2)),
+            [b'"', b'"', b'"', ..] => return Some(("\"\"\"", at + 3)),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The lines of `source` that start neither in a comment nor in a string of
 /// several lines.
 fn lines_of_code(source: &str) -> impl Iterator<Item = &str> {
@@ -193,16 +215,10 @@ fn lines_of_code(source: &str) -> impl Iterator<Item = &str> {
                     Some(at) => (None, at + end.len()),
                     None => break,
                 },
-                None => {
-                    let comment = rest.find("/*").map(|at| (at, "*/", 2));
-                    let string = rest.find("\"\"\"").map(|at| (at, "\"\"\"", 3));
-                    let to_the_end = rest.find("//").unwrap_or(rest.len());
-                    let first = comment.into_iter().chain(string).min_by_key(|(at, ..)| *at);
-                    match first.filter(|(at, ..)| *at < to_the_end) {
-                        Some((at, end, length)) => (Some(end), at + length),
-                        None => break,
-                    }
-                }
+                None => match opening(rest) {
+                    Some((end, length)) => (Some(end), length),
+                    None => break,
+                },
             };
             inside = end;
             rest = &rest[length..];

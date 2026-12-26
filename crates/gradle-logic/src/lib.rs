@@ -9,8 +9,16 @@
 //! by its file, a plugin class by its registration, a function by its call, and
 //! from there what these use in turn.
 
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+mod script;
+mod targets;
+mod tasks;
+
+pub use targets::{Kind, NATIVE_PREFIXES, Target, capitalized, targets, test_task_lines};
+pub use tasks::declared_tasks;
 
 /// How deep below a build's root its sources are looked for: enough for
 /// `convention/src/main/kotlin/com/example/gradle/targets`.
@@ -24,21 +32,9 @@ const BUILD_FILES: [&str; 2] = ["build.gradle.kts", "build.gradle"];
 /// What the build file of a module that makes Gradle plugins has.
 const MAKES_PLUGINS: [&str; 3] = ["kotlin-dsl", "gradle-plugin", "gradlePlugin"];
 
-/// The code of `module`'s build file, followed by that of the build logic it
-/// uses. `None` where neither applies the multiplatform plugin.
-pub fn multiplatform_build(project_root: &Path, module: &Path) -> Option<String> {
-    BuildLogic::new(project_root).multiplatform_build(module)
-}
-
-/// Whether `module` applies the multiplatform plugin. Build logic is read only
-/// where the module's own build file does not tell.
-pub fn is_multiplatform(project_root: &Path, module: &Path) -> bool {
-    names_multiplatform(module) || multiplatform_build(project_root, module).is_some()
-}
-
-/// Whether the build file of `module` itself names the multiplatform plugin.
-pub fn names_multiplatform(module: &Path) -> bool {
-    build_file(module).is_some_and(|own| own.contains("multiplatform"))
+/// Whether `file` is a module's build file.
+pub fn is_build_file(file: &Path) -> bool {
+    file.file_name().and_then(|name| name.to_str()).is_some_and(|name| BUILD_FILES.contains(&name))
 }
 
 /// The code of `module`'s own build file.
@@ -49,8 +45,9 @@ fn build_file(module: &Path) -> Option<String> {
 /// The build logic of one project, read when a module first needs it.
 pub struct BuildLogic<'a> {
     project_root: &'a Path,
-    builds: std::cell::OnceCell<Vec<PathBuf>>,
-    parts: std::cell::OnceCell<Vec<Part>>,
+    builds: OnceCell<Vec<PathBuf>>,
+    catalog: OnceCell<Vec<(String, String)>>,
+    parts: OnceCell<Vec<Part>>,
 }
 
 /// A piece of build logic and the text another piece uses it by.
@@ -66,9 +63,12 @@ enum Use {
     Name(String),
 }
 
+/// The ids of the multiplatform plugin, the older one last.
+const MULTIPLATFORM_IDS: [&str; 2] = ["org.jetbrains.kotlin.multiplatform", "kotlin-multiplatform"];
+
 impl<'a> BuildLogic<'a> {
     pub fn new(project_root: &'a Path) -> Self {
-        Self { project_root, builds: std::cell::OnceCell::new(), parts: std::cell::OnceCell::new() }
+        Self { project_root, builds: OnceCell::new(), catalog: OnceCell::new(), parts: OnceCell::new() }
     }
 
     /// Whether `dir` is the root of a build of its own, `buildSrc` or an
@@ -82,14 +82,61 @@ impl<'a> BuildLogic<'a> {
         self.builds.get_or_init(|| builds_of(self.project_root))
     }
 
-    /// See [`multiplatform_build`].
+    /// The code of `module`'s build file, followed by that of the build logic it
+    /// uses. `None` where neither applies the multiplatform plugin.
     pub fn multiplatform_build(&self, module: &Path) -> Option<String> {
         let all = self.with_what_it_uses(build_file(module)?);
-        all.contains("multiplatform").then_some(all)
+        self.applies_multiplatform(&all).then_some(all)
+    }
+
+    /// Whether `module` applies the multiplatform plugin. Build logic is read only
+    /// where the module's own build file does not tell.
+    pub fn is_multiplatform(&self, module: &Path) -> bool {
+        self.names_multiplatform(module) || self.multiplatform_build(module).is_some()
+    }
+
+    /// Whether the build file of `module` itself applies the multiplatform plugin.
+    pub fn names_multiplatform(&self, module: &Path) -> bool {
+        build_file(module).is_some_and(|own| self.applies_multiplatform(&own))
+    }
+
+    /// Whether `code` applies the multiplatform plugin, by its id, by Kotlin's
+    /// `kotlin("multiplatform")` or by its name in a version catalog. A root build
+    /// file may only name its version (`apply false`), and Compose's plugin is
+    /// called multiplatform as well, in a module that is not.
+    fn applies_multiplatform(&self, code: &str) -> bool {
+        code.lines().filter(|line| !line.contains("apply false")).any(|line| {
+            let is_quoted = |name: &str| ['"', '\'', '`'].iter().any(|quote| line.contains(&format!("{quote}{name}{quote}")));
+            is_quoted("multiplatform")
+                || MULTIPLATFORM_IDS.iter().any(|id| is_quoted(id))
+                || self.names_multiplatform_of_a_catalog(line)
+        })
+    }
+
+    fn names_multiplatform_of_a_catalog(&self, line: &str) -> bool {
+        if !line.contains("plugins.") && !line.contains("findPlugin") {
+            return false;
+        }
+        let of_the_catalog = self.catalog().iter().filter(|(_, id)| *id == MULTIPLATFORM_IDS[0]);
+        // The catalog may be another file, or come from elsewhere.
+        let plain = line.to_lowercase().replace(['.', '-', '_'], "");
+        plain.contains("kotlinmultiplatform") || of_the_catalog.into_iter().any(|(accessor, _)| has_word(line, accessor))
+    }
+
+    fn catalog(&self) -> &[(String, String)] {
+        self.catalog.get_or_init(|| catalog_plugins(self.project_root))
+    }
+
+    /// The Gradle path of the module in `dir`: `:libs:core`, empty for the root's.
+    /// That of another build's module begins with the name of the build.
+    pub fn project_path(&self, dir: &Path) -> Option<String> {
+        let other = self.builds().iter().find(|build| dir.starts_with(build));
+        let relative = dir.strip_prefix(other.and_then(|build| build.parent()).unwrap_or(self.project_root)).ok()?;
+        Some(relative.iter().filter_map(|part| part.to_str()).map(|part| format!(":{part}")).collect())
     }
 
     fn with_what_it_uses(&self, own: String) -> String {
-        let parts = self.parts.get_or_init(|| parts_of(self.project_root, self.builds()));
+        let parts = self.parts.get_or_init(|| parts_of(self.project_root, self.builds(), self.catalog()));
         let mut used = BTreeSet::new();
         let mut all = own.clone();
         let mut unread = vec![own];
@@ -128,8 +175,7 @@ fn has_word(code: &str, word: &str) -> bool {
 }
 
 /// Every part of the build logic of the project at `root`, which is in `builds`.
-fn parts_of(root: &Path, builds: &[PathBuf]) -> Vec<Part> {
-    let catalog = catalog_plugins(root);
+fn parts_of(root: &Path, builds: &[PathBuf], catalog: &[(String, String)]) -> Vec<Part> {
     let plugin = |id: String| {
         let accessors = catalog.iter().filter(|(_, of)| *of == id).map(|(accessor, _)| accessor.clone()).collect();
         Use::Plugin { id, accessors }

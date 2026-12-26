@@ -70,6 +70,13 @@ fn gradle_command(project_root: &Path) -> Command {
     command
 }
 
+/// What a build is run with that prints something for us. `--no-parallel`,
+/// whatever the project sets: with `org.gradle.parallel=true` the projects print
+/// at the same time, and their lines get mixed. No configuration cache either, by
+/// its property, as older versions refuse the option: our tasks ask the project
+/// about itself, which that cache fails a build for.
+pub(crate) const PRINTING_OPTIONS: [&str; 2] = ["--no-parallel", "-Dorg.gradle.configuration-cache=false"];
+
 const CLASSPATH_TASK: &str = "foxgardenGradleClasspathDump";
 
 /// One project's own resolved classpath — real jar files on disk, not
@@ -141,16 +148,14 @@ allprojects {
 "#;
 
 /// The classpath of every JVM project of the Gradle build rooted at
-/// `project_root`. `--no-parallel`, whatever the project sets: with
-/// `org.gradle.parallel=true` the projects print at the same time, and their
-/// lines, markers included, get mixed.
+/// `project_root`.
 pub fn gradle_classpaths(project_root: &Path) -> Result<Vec<GradleClasspath>, GradleError> {
     let content = CLASSPATH_INIT_SCRIPT.replace("__CLASSPATH_TASK__", CLASSPATH_TASK);
     let script_path = write_temp_script("classpath", &content).map_err(GradleError::Spawn)?;
 
     let output = gradle_command(project_root)
         .current_dir(project_root)
-        .arg("--no-parallel")
+        .args(PRINTING_OPTIONS)
         .arg("--init-script")
         .arg(&script_path)
         .arg("-q")
@@ -211,17 +216,22 @@ allprojects {
 /// name with `.0`, `.1` and so on after it.
 pub(crate) const TEST_JVM_OPTION_PROPERTY: &str = "foxgarden.test.jvm.option";
 
-/// Writes `TEST_RUN_SCRIPT` to a fixed path in the temp directory and
-/// returns it. Fixed, not per call, because the command naming it runs after
-/// this returns, and whenever it finishes; the content never changes, and the
-/// write goes through a rename so a run reading it never sees a partial file.
+/// The init script of a filtered or debugged test run ([`TEST_RUN_SCRIPT`]).
 pub(crate) fn test_run_script() -> std::io::Result<PathBuf> {
-    let path = std::env::temp_dir().join("foxgarden-gradle-test-run.gradle");
-    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == TEST_RUN_SCRIPT) {
+    fixed_script("foxgarden-gradle-test-run.gradle", TEST_RUN_SCRIPT)
+}
+
+/// Writes `content` to the file `name` in the temp directory and returns its
+/// path. Fixed, not per call, because the command naming it runs after this
+/// returns, so a per-call file could never be cleaned up; replaced by a rename,
+/// so a concurrent run never reads it half-written.
+pub(crate) fn fixed_script(name: &str, content: &str) -> std::io::Result<PathBuf> {
+    let path = std::env::temp_dir().join(name);
+    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == content) {
         return Ok(path);
     }
-    let staging = crate::temp_path::unique_temp_path("gradle-test-run", "gradle");
-    std::fs::write(&staging, TEST_RUN_SCRIPT)?;
+    let staging = crate::temp_path::unique_temp_path("gradle-script", "gradle");
+    std::fs::write(&staging, content)?;
     std::fs::rename(&staging, &path).inspect_err(|_| {
         let _ = std::fs::remove_file(&staging);
     })?;

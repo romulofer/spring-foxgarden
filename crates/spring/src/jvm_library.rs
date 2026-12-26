@@ -77,8 +77,10 @@ pub(crate) struct JvmLibrary {
     known: Mutex<HashMap<String, Option<Arc<ClassFile>>>>,
     /// The JDK's sources, `None` where no JDK has them.
     sources: Option<JarIndex>,
-    /// Those of the JDK's classes that were listed so far, with the names of the
-    /// parameters.
+    /// The sources there are of the libraries.
+    library_sources: JarIndex,
+    /// The classes that were listed so far, with the names of the parameters that
+    /// only their sources tell.
     named: Mutex<HashMap<String, Arc<ClassFile>>>,
     names: ClassNames,
     /// The static methods of `UTILITIES`, and those of the test libraries that
@@ -114,18 +116,23 @@ impl JvmLibrary {
         let src_zips = homes.iter().flat_map(|home| [home.join("lib").join("src.zip"), home.join("src.zip")]);
         let sources = src_zips.filter(|zip| zip.is_file()).map(JarIndex::of_jdk_sources).find(|sources| !sources.is_empty());
         let (known, named, public) = (Mutex::default(), Mutex::default(), Mutex::default());
-        let library = Self { jdk, jars, kotlin, known, sources, named, names, statics: OnceLock::new(), public };
+        let library_sources = JarIndex::of_library_sources(classpath);
+        let library = Self { jdk, jars, kotlin, known, sources, library_sources, named, names, statics: OnceLock::new(), public };
         // Now, on a thread of its own, rather than at the first letter typed.
         library.static_methods();
         Some(library)
     }
 
-    /// `type_` with the names of its methods' parameters, where only the JDK's
-    /// sources tell them.
+    /// `type_` with the names of its methods' parameters, where only its sources
+    /// tell them: the JDK's classes have none, and a library's interfaces only
+    /// where it was compiled with `-parameters`.
     pub(crate) fn with_names(&self, type_: &Type) -> Type {
         let name = &type_.class.name;
-        let sources = self.sources.as_ref().filter(|_| name.starts_with("java/") || name.starts_with("javax/"));
-        let Some((sources, mut named)) = sources.zip(self.named.lock().ok()) else { return type_.clone() };
+        let of_library = type_.class.lacks_names().then_some(&self.library_sources);
+        // `javax/` is a library's too.
+        let is_jdks = name.starts_with("java/") || name.starts_with("javax/") && self.jars.class(name).is_none();
+        let sources = if is_jdks { self.sources.as_ref() } else { of_library };
+        let Some((sources, mut named)) = sources.filter(|sources| !sources.is_empty()).zip(self.named.lock().ok()) else { return type_.clone() };
         let class = named.entry(name.clone()).or_insert_with(|| {
             let source = sources.class(name.split('$').next().unwrap_or(name));
             source.map_or_else(|| type_.class.clone(), |source| Arc::new(with_names(&type_.class, &String::from_utf8_lossy(&source))))

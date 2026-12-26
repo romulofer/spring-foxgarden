@@ -250,6 +250,20 @@ impl std::error::Error for MavenClasspathError {}
 /// (`build_tools::maven_program_for_module`), the same program the build
 /// itself runs: a bare `mvn` may not be on the editor's `PATH` at all.
 pub fn maven_classpath(module_root: &Path) -> Result<Vec<PathBuf>, MavenClasspathError> {
+    classpath_written_by(module_root, &["dependency:build-classpath".to_string()])
+}
+
+/// The classpath of `module`, one of the project at `project_root`, with the
+/// compiled classes of the modules it depends on: Maven knows where those are
+/// only in a run that compiles them (there is nothing to do by then), else it
+/// looks for a jar in the local repository.
+pub fn maven_classpath_in_reactor(project_root: &Path, module: &Path) -> Result<Vec<PathBuf>, MavenClasspathError> {
+    let module = module.strip_prefix(project_root).unwrap_or(module).display().to_string();
+    // Each module writes the file; the last one built is the one asked for.
+    classpath_written_by(project_root, &["-pl", &module, "-am", "compile", "dependency:build-classpath"].map(str::to_string))
+}
+
+fn classpath_written_by(module_root: &Path, goals: &[String]) -> Result<Vec<PathBuf>, MavenClasspathError> {
     let output_file = crate::temp_path::unique_temp_path("maven-classpath", "txt");
 
     let mut maven = Command::new(crate::build_tools::maven_program_for_module(module_root));
@@ -258,15 +272,15 @@ pub fn maven_classpath(module_root: &Path) -> Result<Vec<PathBuf>, MavenClasspat
     let result = maven
         .current_dir(module_root)
         .arg("-q")
-        .arg("dependency:build-classpath")
+        .args(goals)
         .arg(format!("-Dmdep.outputFile={}", output_file.display()))
         .output();
     let result = (|| -> Result<Vec<PathBuf>, MavenClasspathError> {
         let output = result.map_err(MavenClasspathError::Spawn)?;
         if !output.status.success() {
-            return Err(MavenClasspathError::Resolution(
-                String::from_utf8_lossy(&output.stderr).into_owned(),
-            ));
+            // Most of what it has to say goes to the standard output.
+            let said = if output.stderr.trim_ascii().is_empty() { &output.stdout } else { &output.stderr };
+            return Err(MavenClasspathError::Resolution(String::from_utf8_lossy(said).into_owned()));
         }
         let contents = std::fs::read_to_string(&output_file).map_err(|e| {
             MavenClasspathError::Resolution(format!(

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use fg_extension::{CommandSpec, ProjectSettingKind};
+use fg_extension::CommandSpec;
 
 use super::*;
 
@@ -90,6 +90,7 @@ fn every_setting_is_read_from_the_project_file() {
             annotation_processing: Some(false),
             processor_path: vec![dir.path().join("libs/gen.jar")],
             processor_options: vec!["a=1".to_string(), "b=x y".to_string()],
+            has_own_maven_extensions: false,
         }
     );
 }
@@ -125,7 +126,11 @@ fn maven_gets_the_level_and_processing_as_properties_and_the_jdk_as_java_home() 
         annotation_processing: Some(false),
         ..Default::default()
     };
-    let command = settings.apply(MAVEN, CommandSpec::new("mvn", "/p").arg("-B").arg("compile"));
+    let mut command = settings.apply(MAVEN, CommandSpec::new("mvn", "/p").arg("-B").arg("compile"));
+    let extension: Vec<String> = command.args.drain(4..6).collect();
+    let file = |arg: &str, property: &str| std::fs::read(arg.strip_prefix(property).unwrap()).unwrap();
+    assert_eq!(file(&extension[0], "-Dmaven.ext.class.path="), MAVEN_EXTENSION);
+    assert_eq!(file(&extension[1], "-Dfoxgarden.settings="), b"level=17\nproc=none\n");
     assert_eq!(
         command.args,
         [
@@ -151,8 +156,43 @@ fn processing_is_asked_for_in_full_only_from_a_javac_that_knows_the_word() {
         }
         .maven_args()
     };
-    assert_eq!(with("25.0.1"), ["-Dmaven.compiler.proc=full"]);
+    assert_eq!(with("25.0.1")[0], "-Dmaven.compiler.proc=full");
     assert!(with("17.0.4").is_empty());
+}
+
+#[test]
+fn mavens_extension_is_told_of_jars_and_options() {
+    let dir = project(r#"{"java.processor_path": "a.jar:folder:gone.jar", "java.processor_options": "a=1 'b=two words'"}"#);
+    let jar = dir.path().join("a.jar");
+    std::fs::write(&jar, "").unwrap();
+    std::fs::create_dir(dir.path().join("folder")).unwrap();
+    let settings = JavaSettings::load(dir.path());
+    assert_eq!(settings.maven_extension_settings(), format!("path={}\noption=a=1\noption=b=two words\n", jar.display()));
+}
+
+#[test]
+fn a_project_with_maven_extensions_of_its_own_keeps_them() {
+    let dir = project(r#"{"java.language_level": "17"}"#);
+    let count = || JavaSettings::load(dir.path()).maven_args().len();
+    assert_eq!(count(), 5);
+    std::fs::create_dir(dir.path().join(".mvn")).unwrap();
+    std::fs::write(dir.path().join(".mvn/maven.config"), "-Dmaven.ext.class.path=ours.jar\n").unwrap();
+    assert_eq!(count(), 3);
+}
+
+/// `maven/build.sh` makes the jar from the source beside it.
+#[test]
+#[ignore = "needs a JDK 21 and a Maven to compile against"]
+fn mavens_extension_is_built_from_its_source() {
+    let mvn = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|dir| dir.join("mvn")).find_map(|mvn| mvn.canonicalize().ok()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let built = dir.path().join("built.jar");
+    let jdk = installed_jdk(21).join("bin");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("maven/build.sh");
+    let path = std::env::join_paths([jdk, PathBuf::from("/usr/bin"), PathBuf::from("/bin")]).unwrap();
+    let home = mvn.parent().unwrap().parent().unwrap();
+    assert!(Command::new(script).arg(home).arg(&built).env("PATH", path).status().unwrap().success());
+    assert_eq!(std::fs::read(built).unwrap(), MAVEN_EXTENSION);
 }
 
 #[test]
@@ -176,18 +216,17 @@ fn jdtls_reads_the_level_from_a_maven_settings_profile() {
 #[test]
 fn a_cached_file_is_named_after_its_content() {
     let dir = tempfile::tempdir().unwrap();
-    let first = cached_file(dir.path(), "gradle", "one");
-    assert_eq!(cached_file(dir.path(), "gradle", "one"), first);
-    assert_ne!(cached_file(dir.path(), "gradle", "two"), first);
+    let first = cached_file(dir.path(), "gradle", b"one");
+    assert_eq!(cached_file(dir.path(), "gradle", b"one"), first);
+    assert_ne!(cached_file(dir.path(), "gradle", b"two"), first);
     assert_eq!(std::fs::read_to_string(&first).unwrap(), "one");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "no staging file is left");
 }
 
 #[test]
-fn processor_path_and_options_are_offered_for_gradle_only() {
+fn every_setting_is_offered_for_maven_and_gradle() {
     for setting in contributions() {
-        let maven = setting.build_tool_ids.iter().any(|tool| tool == MAVEN);
-        assert_eq!(maven, setting.kind != ProjectSettingKind::Text, "{}", setting.id);
+        assert_eq!(setting.build_tool_ids, [MAVEN, GRADLE], "{}", setting.id);
     }
 }
 
@@ -260,6 +299,28 @@ fn a_real_gradle_build_honors_the_settings_over_its_toolchain() {
     assert!(ok && text.contains("-proc:none"), "{text}");
 }
 
+/// Kotlin's plugin refuses a build whose Java and Kotlin differ in this.
+#[test]
+#[ignore = "runs a real gradle; needs the network once"]
+fn a_real_gradle_build_has_kotlin_follow_the_level() {
+    let dir = project(r#"{"java.language_level": "11"}"#);
+    let root = dir.path();
+    write(root, "settings.gradle", "pluginManagement { repositories { gradlePluginPortal() } }\nrootProject.name = 'g'\n");
+    write(
+        root,
+        "build.gradle",
+        "plugins { id 'org.jetbrains.kotlin.jvm' version '2.4.0' }\nrepositories { mavenCentral() }\n\
+         java { sourceCompatibility = 17; targetCompatibility = 17 }\n\
+         kotlin { compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17 } }\n",
+    );
+    write(root, "src/main/java/a/M.java", "package a;\npublic class M {}\n");
+    write(root, "src/main/kotlin/a/K.kt", "package a\nclass K\n");
+    let (ok, text) = compile(GRADLE, root);
+    assert!(ok, "{text}");
+    assert_eq!(compiled_for(&root.join("build/classes/java/main/a/M.class")), 11);
+    assert_eq!(compiled_for(&root.join("build/classes/kotlin/main/a/K.class")), 11);
+}
+
 #[test]
 #[ignore = "runs a real mvn; needs JDK 21"]
 fn a_real_maven_build_honors_the_settings_over_its_pom() {
@@ -289,6 +350,39 @@ fn a_real_maven_build_honors_the_settings_over_its_pom() {
     assert!(crate::maven::maven_classpath(root).is_ok());
 }
 
+/// Written into the plugins' own configuration, where no property reaches.
+#[test]
+#[ignore = "runs a real mvn; needs JDK 21 and the network once"]
+fn a_real_maven_build_honors_the_settings_over_a_plugins_configuration() {
+    let dir = project(r#"{"java.language_level": "11", "java.processor_options": "a=1"}"#);
+    let root = dir.path();
+    let configured = |of: &str| {
+        write(
+            root,
+            "pom.xml",
+            &format!(
+                r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>
+<groupId>a</groupId><artifactId>m</artifactId><version>1</version>
+<dependencies><dependency><groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-stdlib</artifactId><version>2.4.21</version></dependency></dependencies>
+<build><plugins>
+<plugin><groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-maven-plugin</artifactId><version>2.4.21</version>
+<configuration><jvmTarget>17</jvmTarget></configuration>
+<executions><execution><id>compile</id><phase>process-sources</phase><goals><goal>compile</goal></goals></execution></executions></plugin>
+<plugin><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version>
+<configuration><release>17</release>{of}</configuration></plugin></plugins></build>
+</project>"#
+            ),
+        )
+    };
+    write(root, "src/main/java/a/M.java", "package a;\npublic class M {}\n");
+    write(root, "src/main/java/a/K.kt", "package a\nclass K\n");
+    configured("<showWarnings>true</showWarnings>");
+    let (ok, text) = compile(MAVEN, root);
+    assert!(ok, "{text}");
+    assert_eq!(compiled_for(&root.join("target/classes/a/M.class")), 11);
+    assert_eq!(compiled_for(&root.join("target/classes/a/K.class")), 11);
+}
+
 #[test]
 fn a_process_this_extension_runs_gets_the_same_options() {
     let settings = JavaSettings {
@@ -297,5 +391,5 @@ fn a_process_this_extension_runs_gets_the_same_options() {
     };
     let mut process = Command::new("mvn");
     settings.apply_to_process(MAVEN, &mut process);
-    assert_eq!(process.get_args().count(), 3);
+    assert_eq!(process.get_args().count(), 5);
 }

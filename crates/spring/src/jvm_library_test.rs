@@ -416,6 +416,28 @@ fn the_jdks_sources_name_what_its_methods_take() {
     assert_eq!(of_box(&open()), ["label", "at"]);
 }
 
+#[test]
+fn a_librarys_sources_name_what_its_interfaces_take() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::test_classes::jdk(&dir.path().join("jdk"), 21, &["java/lang/Object"]);
+    let bytes = class("interface org/lib/Orders\n    find (Ljava/lang/String;I)V");
+    let source: &[u8] = b"package org.lib;\npublic interface Orders { void find(String label, int limit); }";
+    // Where Maven keeps the sources, and where Gradle does.
+    for (library, sources) in [("m2/orders-1.jar", "m2/orders-1-sources.jar"), ("files-2.1/org.lib/orders/1/aa/orders-1.jar", "files-2.1/org.lib/orders/1/bb/orders-1-sources.jar")] {
+        let (library, sources) = (dir.path().join(library), dir.path().join(sources));
+        [&library, &sources].iter().for_each(|jar| std::fs::create_dir_all(jar.parent().unwrap()).unwrap());
+        jar(&library, &[("org/lib/Orders.class", &bytes)]);
+        let names = || {
+            let opened = JvmLibrary::open(dir.path(), std::slice::from_ref(&library), || vec![dir.path().join("jdk")]).unwrap();
+            let find = opened.overloads(JAVA, "org.lib.Orders", MemberView::Outside, "find");
+            find.into_iter().flat_map(|find| find.params).map(|(_, name)| name).collect::<Vec<_>>()
+        };
+        assert!(names().iter().all(|name| name != "label"));
+        jar(&sources, &[("org/lib/Orders.java", source)]);
+        assert_eq!(names(), ["label", "limit"]);
+    }
+}
+
 /// Set `FOXGARDEN_JDK` to a JDK that has its `lib/src.zip`.
 #[test]
 #[ignore = "needs a real JDK"]

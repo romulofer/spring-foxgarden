@@ -1,13 +1,16 @@
 //! The same as `debug_variables.rs` for Kotlin, whose variables the debugger
 //! knows by the names `debug_stand_in::variable_name` gives. What `this` is in a
-//! lambda depends on the function that is given it, so nothing in one is taken
-//! for a property of `this`. The compiler holds what is around an object as
-//! Java's does, but calls the object around always `this$0`, and a copy of a
-//! variable `$order`.
+//! lambda depends on the function that is given it: only the frame tells whether
+//! the lambda has one of its own. The compiler holds what is around an object as
+//! Java's does, but calls the object around always `this$0`, also in a function
+//! made of a lambda, and a copy of a variable `$order`. The properties of a file,
+//! of an `object` and of a `companion object` are `static` fields: of the file's
+//! class, the object's, and the one the companion is in.
 
-use fg_extension::{DebugVariablePath, DebugVariableStep, Walk, walk_tree};
+use fg_extension::{DebugVariablePath, DebugVariableStart, DebugVariableStep, Walk, walk_tree};
 use tree_sitter::{Node, Tree};
 
+use crate::debug_stand_in::LAMBDAS_THIS;
 use crate::debug_variables::{held_by_this, node_at, text};
 
 pub fn variable_path(tree: &Tree, source: &str, byte: usize, paused_byte: usize) -> Option<DebugVariablePath> {
@@ -22,12 +25,22 @@ pub fn variable_path(tree: &Tree, source: &str, byte: usize, paused_byte: usize)
     let mut path = match root.kind() {
         "this_expression" if root.named_child_count() > 0 => labeled_this(root, paused, source)?,
         // The second is how `"$this"` is read.
-        "this_expression" | "identifier" if text(root, source) == "this" => DebugVariablePath::listed([this_of(root, paused, source)?.as_str()]),
-        "identifier" => path_of(root, paused, source)?,
+        "this_expression" | "identifier" if text(root, source) == "this" => listed(this_of(root, paused, source)?),
+        "identifier" => match fields.last().and_then(|field| own_static(root, field, paused, source)) {
+            Some(path) => {
+                fields.pop();
+                path
+            }
+            None => path_of(root, paused, source)?,
+        },
         _ => return None,
     };
     path.steps.extend(fields.into_iter().rev().map(DebugVariableStep::named));
     Some(path)
+}
+
+fn listed(first: DebugVariableStep) -> DebugVariablePath {
+    DebugVariablePath { start: DebugVariableStart::Listed, steps: vec![first] }
 }
 
 /// The expression that ends in `node`'s name (`order.id` for its `id`); `None`
@@ -80,20 +93,52 @@ fn path_of(name: Node, paused: Node, source: &str) -> Option<DebugVariablePath> 
         }
         // An extension's own receiver may have one of that name too.
         Some(Declaration::Property(declaring)) if there == here && receiver_of(function_around(name)).is_none() => {
-            this_of(name, paused, source)?;
-            let mut path = path_to_outer(paused, |object| object == declaring, written)?;
+            let this = object_of(name, paused, source)?;
+            let mut path = path_to_outer(this, paused, |object| object == declaring, written)?;
             path.steps.push(DebugVariableStep::named(written));
             Some(path)
         }
+        Some(Declaration::Static(declaring)) if there == here && receiver_of(function_around(name)).is_none() => {
+            static_field(declaring, written, name, paused, source)
+        }
         // Inherited, or the receiver's, unless it is written like a type or a
         // constant.
-        None if there.is_none() && !written.starts_with(char::is_uppercase) => {
+        None if there.is_none() && !written.starts_with(char::is_uppercase) && written != "it" => {
             let is_of_two = receiver_of(function_around(name)).is_some() && type_around(name).is_some();
             (!is_of_two).then_some(())?;
-            Some(DebugVariablePath::listed([this_of(name, paused, source)?.as_str(), written]))
+            let mut path = listed(object_of(name, paused, source)?);
+            path.steps.push(DebugVariableStep::named(written));
+            Some(path)
         }
         _ => None,
     }
+}
+
+/// The path to `written`, a property that is a `static` field of the class of
+/// `declaring`, if that is the one the paused code is in.
+fn static_field(declaring: Node, written: &str, name: Node, paused: Node, source: &str) -> Option<DebugVariablePath> {
+    let is_its_own = match type_around(paused) {
+        Some(object) => object == declaring,
+        None => declaring.kind() == "source_file",
+    };
+    // What a lambda is a function of may have one of that name.
+    let unless_beside = lambdas_this(name, paused, source)?;
+    let step = DebugVariableStep { unless_beside, ..DebugVariableStep::named(written) };
+    is_its_own.then_some(DebugVariablePath { start: DebugVariableStart::Static, steps: vec![step] })
+}
+
+/// `Config.port`, in the code of `Config` itself.
+fn own_static(root: Node, field: &str, paused: Node, source: &str) -> Option<DebugVariablePath> {
+    let written = text(root, source);
+    let object = type_around(paused).filter(|object| named(*object, source) == Some(written))?;
+    let Some(Declaration::Static(declaring)) = declaration_in(object, field, source) else { return None };
+    let is_its_own = declaring == object && declaration(root, written, source).is_none();
+    let steps = vec![DebugVariableStep::named(field)];
+    is_its_own.then_some(DebugVariablePath { start: DebugVariableStart::Static, steps })
+}
+
+fn named<'a>(declaration: Node, source: &'a str) -> Option<&'a str> {
+    declaration.child_by_field_name("name").map(|name| text(name, source))
 }
 
 fn is_inside(node: Node, outer: Node) -> bool {
@@ -103,14 +148,11 @@ fn is_inside(node: Node, outer: Node) -> bool {
 /// The path to the copy of a variable of the function around the object that
 /// the program is paused in.
 fn captured(name: Node, scope: Node, paused: Node, source: &str) -> Option<DebugVariablePath> {
-    this_of(name, paused, source).filter(|this| this == "this")?;
+    let this = object_of(name, paused, source).filter(|this| this.names[0] == "this")?;
     let written = text(name, source);
-    // One that may change is shared through an object of the compiler's.
-    let declaration = declaring_node(scope, written, source)?.parent()?;
-    if declaration.children(&mut declaration.walk()).any(|child| child.kind() == "var") {
-        return None;
-    }
-    let mut path = DebugVariablePath::listed(["this"]);
+    declaring_node(scope, written, source)?;
+    // It is the object's, whatever a lambda in it is a function of.
+    let mut path = listed(DebugVariableStep { unless_beside: Vec::new(), ..this });
     path.steps.push(held_by_this(vec![format!("${written}")], written, written));
     Some(path)
 }
@@ -121,17 +163,17 @@ fn labeled_this(this: Node, paused: Node, source: &str) -> Option<DebugVariableP
     let written = text(this, source);
     let label = written.strip_prefix("this@")?;
     if function_around(this).is_some_and(|function| function.child_by_field_name("name").is_some_and(|name| text(name, source) == label)) {
-        return Some(DebugVariablePath::listed([this_of(this, paused, source)?.as_str()]));
+        return Some(listed(DebugVariableStep { unless_beside: Vec::new(), ..object_of(this, paused, source)? }));
     }
-    this_of(this, paused, source).filter(|this| this == "this")?;
-    let is_it = |object: Node| object.child_by_field_name("name").is_some_and(|name| text(name, source) == label);
-    path_to_outer(paused, is_it, written)
+    let object = object_of(this, paused, source).filter(|this| this.names[0] == "this")?;
+    let object = DebugVariableStep { unless_beside: Vec::new(), ..object };
+    path_to_outer(object, paused, |object| named(object, source) == Some(label), written)
 }
 
 /// The path to the nearest of the objects around `paused` that `is_it`, called
 /// `written`; `this` for the one the code itself is in.
-fn path_to_outer(paused: Node, is_it: impl Fn(Node) -> bool, written: &str) -> Option<DebugVariablePath> {
-    let mut path = DebugVariablePath::listed(["this"]);
+fn path_to_outer(this: DebugVariableStep, paused: Node, is_it: impl Fn(Node) -> bool, written: &str) -> Option<DebugVariablePath> {
+    let mut path = listed(this);
     let mut object = type_around(paused)?;
     while !is_it(object) {
         object = object_around(object)?;
@@ -165,16 +207,70 @@ fn has_modifier(declaration: Node, modifier: &str) -> bool {
 
 /// What the debugger calls the `this` that `node` is written with, if it is that
 /// of the paused frame.
-fn this_of(node: Node, paused: Node, source: &str) -> Option<String> {
-    if is_in_a_lambda(node) {
-        return None;
+fn this_of(node: Node, paused: Node, source: &str) -> Option<DebugVariableStep> {
+    let mut own = lambdas_this(node, paused, source)?;
+    let object = object_of(node, paused, source);
+    let is_in_one = lambdas_around(node).count() == 1;
+    // Which of several lambdas has one the names do not tell.
+    if !is_in_one {
+        return object;
     }
+    // That of the lambda, if it has one.
+    own.extend(object.into_iter().flat_map(|object| object.names));
+    Some(DebugVariableStep { names: own, ..DebugVariableStep::named("this") })
+}
+
+/// What the debugger calls the object that the function around `node` is of, or
+/// extends, if it is that of the paused frame. Nothing where a lambda around
+/// `node` may have a `this` of its own that is meant.
+fn object_of(node: Node, paused: Node, source: &str) -> Option<DebugVariableStep> {
+    let unless_beside = lambdas_this(node, paused, source)?;
     let function = function_around(node);
     if receiver_of(function).is_some() {
-        let name = function?.child_by_field_name("name")?;
-        return (function == function_around(paused)).then(|| format!("this@{}", text(name, source)));
+        let name = format!("this@{}", named(function?, source)?);
+        return (function == function_around(paused)).then(|| DebugVariableStep { unless_beside, ..DebugVariableStep::named(&name) });
     }
-    (type_around(node)? == type_around(paused)? && receiver_of(function_around(paused)).is_none()).then(|| "this".to_string())
+    (type_around(node)? == type_around(paused)? && receiver_of(function_around(paused)).is_none()).then_some(())?;
+    // The second is what a function made of a lambda has.
+    let names = ["this", "this$0"].into_iter().take(if is_in_a_lambda(paused) { 2 } else { 1 });
+    Some(DebugVariableStep { names: names.map(str::to_string).collect(), unless_beside, ..DebugVariableStep::named("this") })
+}
+
+/// What the debugger may call the `this` of the lambdas around `node`; `None`
+/// when the program is not paused in the same.
+fn lambdas_this(node: Node, paused: Node, source: &str) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    if let Some(lambda) = lambdas_around(node).next() {
+        (Some(lambda) == lambdas_around(paused).next()).then_some(())?;
+        names.push(LAMBDAS_THIS.to_string());
+    }
+    for lambda in lambdas_around(node) {
+        names.push(format!("this@{}", function_given(lambda, source)?));
+    }
+    Some(names)
+}
+
+/// The name of the function that `lambda` is given to.
+fn function_given<'a>(lambda: Node, source: &'a str) -> Option<&'a str> {
+    let call = std::iter::successors(lambda.parent(), |node| node.parent())
+        .take(4)
+        .find(|node| !matches!(node.kind(), "annotated_lambda" | "value_argument" | "value_arguments"))
+        .filter(|node| node.kind() == "call_expression")?;
+    let mut callee = call.named_child(0)?;
+    // `fold(0) { .. }` is a call of what `fold(0)` gives.
+    if callee.kind() == "call_expression" {
+        callee = callee.named_child(0)?;
+    }
+    if callee.kind() == "navigation_expression" {
+        callee = callee.named_child(1)?;
+    }
+    (callee.kind() == "identifier").then(|| text(callee, source))
+}
+
+fn lambdas_around(node: Node) -> impl Iterator<Item = Node> {
+    std::iter::successors(Some(node), |node| node.parent())
+        .take_while(|node| !is_type(*node))
+        .filter(|node| matches!(node.kind(), "lambda_literal" | "anonymous_function"))
 }
 
 fn is_type(node: Node) -> bool {
@@ -202,7 +298,7 @@ fn function_around(node: Node) -> Option<Node> {
 }
 
 fn is_in_a_lambda(node: Node) -> bool {
-    around(node, |node| matches!(node.kind(), "lambda_literal" | "anonymous_function")).is_some()
+    lambdas_around(node).next().is_some()
 }
 
 /// The type that `function` extends.
@@ -219,20 +315,16 @@ fn receiver_of(function: Option<Node>) -> Option<Node> {
 enum Declaration<'tree> {
     Local(Node<'tree>),
     Property(Node<'tree>),
+    /// A `static` field of the class made of this.
+    Static(Node<'tree>),
 }
 
 /// The declaration `name` stands for at `node`, the innermost there is.
 fn declaration<'tree>(node: Node<'tree>, name: &str, source: &str) -> Option<Declaration<'tree>> {
     let mut scope = Some(node);
     while let Some(node) = scope {
-        if (is_type(node) || is_local_scope(node))
-            && let Some(declaring) = declaring_node(node, name, source)
-        {
-            // A constructor's parameter without `val` is only that.
-            let is_only_a_parameter = declaring.kind() == "class_parameter"
-                && !declaring.children(&mut declaring.walk()).any(|child| matches!(child.kind(), "val" | "var"));
-            let is_property = is_type(node) && !is_only_a_parameter;
-            return Some(if is_property { Declaration::Property(node) } else { Declaration::Local(node) });
+        if let Some(declaration) = declaration_in(node, name, source) {
+            return Some(declaration);
         }
         // Without parameters of its own.
         if name == "it" && node.kind() == "lambda_literal" && !node.children(&mut node.walk()).any(|child| child.kind() == "lambda_parameters") {
@@ -241,6 +333,33 @@ fn declaration<'tree>(node: Node<'tree>, name: &str, source: &str) -> Option<Dec
         scope = node.parent();
     }
     None
+}
+
+/// The declaration of `name` in `scope` itself, if that is one.
+fn declaration_in<'tree>(scope: Node<'tree>, name: &str, source: &str) -> Option<Declaration<'tree>> {
+    let is_file = scope.kind() == "source_file";
+    if !is_file && !is_type(scope) && !is_local_scope(scope) {
+        return None;
+    }
+    let Some(declaring) = declaring_node(scope, name, source) else {
+        let companion = companion_of(scope)?;
+        return declaring_node(companion, name, source).map(|_| Declaration::Static(scope));
+    };
+    // A constructor's parameter without `val` is only that.
+    let is_only_a_parameter = declaring.kind() == "class_parameter"
+        && !declaring.children(&mut declaring.walk()).any(|child| matches!(child.kind(), "val" | "var"));
+    Some(match () {
+        // Its body's parent, the class.
+        () if scope.kind() == "companion_object" => Declaration::Static(scope.parent()?.parent()?),
+        () if is_file || scope.kind() == "object_declaration" => Declaration::Static(scope),
+        () if is_type(scope) && !is_only_a_parameter => Declaration::Property(scope),
+        () => Declaration::Local(scope),
+    })
+}
+
+fn companion_of(class: Node) -> Option<Node> {
+    let body = class.children(&mut class.walk()).find(|child| matches!(child.kind(), "class_body" | "enum_class_body"))?;
+    body.children(&mut body.walk()).find(|child| child.kind() == "companion_object")
 }
 
 fn is_local_scope(node: Node) -> bool {

@@ -79,6 +79,8 @@ fn what_the_compiler_made_up_is_not_shown() {
         assert_eq!(shown(made_up).as_deref(), Some(""), "{made_up}");
     }
     assert_eq!(shown("$this$toDto").as_deref(), Some("this@toDto"));
+    assert_eq!(shown("$this_apply").as_deref(), Some("this@apply"));
+    assert_eq!(shown("$this$sell_u24lambda_u242").as_deref(), Some("this@lambda"));
     assert_eq!(shown("$limit").as_deref(), Some("limit"), "what a lambda has of the function around it");
     assert_eq!(shown("order"), None);
     assert_eq!(variable_name(JAVA, "$i$f$filter"), None);

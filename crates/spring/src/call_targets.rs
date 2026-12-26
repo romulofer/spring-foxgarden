@@ -101,6 +101,14 @@ fn is_constant(tree: &Tree, callee: &Link) -> bool {
     name.and_then(|name| name.parent()).is_some_and(|parent| matches!(parent.kind(), "enum_constant" | "enum_entry"))
 }
 
+/// `Extension::argument_name`
+pub fn argument_name<'a>(language_id: &str, argument: &'a str) -> Option<&'a str> {
+    let argument = argument.trim_start();
+    let (name, after) = argument.split_at(argument.find(|c| !is_identifier_char(c))?);
+    let after = after.trim_start().strip_prefix('=')?;
+    (language_id == KOTLIN && !name.is_empty() && !after.starts_with('=')).then_some(name)
+}
+
 /// `Extension::parameter_text`
 pub fn parameter_text(language_id: &str, type_text: &str, name: &str) -> Option<String> {
     match language_id {

@@ -1,0 +1,9 @@
+<component-set>
+  <components>
+    <component>
+      <role>org.apache.maven.AbstractMavenLifecycleParticipant</role>
+      <role-hint>foxgarden</role-hint>
+      <implementation>foxgarden.ProjectSettings</implementation>
+    </component>
+  </components>
+</component-set>

@@ -17,15 +17,16 @@ pub(super) enum Usage {
     AnnotationProcessor,
 }
 
-pub(crate) struct Library {
-    /// The packages it provides, their subpackages included.
-    pub(super) packages: &'static [&'static str],
-    pub(super) group: &'static str,
-    pub artifact: &'static str,
+pub(crate) struct Library<'a> {
+    /// The packages it provides, their subpackages included. None for one that was
+    /// searched for.
+    pub(super) packages: &'a [&'a str],
+    pub(super) group: &'a str,
+    pub artifact: &'a str,
     pub(super) usage: Usage,
     /// Written when nothing manages the version. `None`: offered only where
     /// Spring Boot does.
-    pub(super) version: Option<&'static str>,
+    pub(super) version: Option<&'a str>,
 }
 
 pub(super) const BOOT: &str = "org.springframework.boot";
@@ -35,7 +36,7 @@ pub(super) const WEB_STARTER_BOOT_4: &str = "spring-boot-starter-webmvc";
 
 pub(super) const TEST_STARTER: &str = "spring-boot-starter-test";
 
-pub(crate) const LOMBOK: Library = Library {
+pub(crate) const LOMBOK: Library<'static> = Library {
     packages: &["lombok"],
     group: "org.projectlombok",
     artifact: "lombok",
@@ -43,7 +44,7 @@ pub(crate) const LOMBOK: Library = Library {
     version: Some(LOMBOK_VERSION),
 };
 
-pub(super) const LIBRARIES: &[Library] = &[
+pub(super) const LIBRARIES: &[Library<'static>] = &[
     LOMBOK,
     starter(&["org.springframework.web", "org.springframework.http"], "spring-boot-starter-web", Usage::Compile),
     starter(&["org.springframework.web.reactive"], "spring-boot-starter-webflux", Usage::Compile),
@@ -80,9 +81,16 @@ pub(super) const TEST_LIBRARIES: &[(&str, &[&str])] = &[
     ("org.assertj", &["assertj-core"]),
     ("org.hamcrest", &["hamcrest", "hamcrest-library"]),
     ("org.mockito", &["mockito-core", "mockito-junit-jupiter"]),
+    ("org.springframework.test", &["spring-test"]),
+    ("org.springframework.security.test", &["spring-security-test"]),
 ];
 
-pub(super) const fn starter(packages: &'static [&'static str], artifact: &'static str, usage: Usage) -> Library {
+/// JUnit's assertions that Kotlin has functions of its own for, right in
+/// `org.junit.jupiter.api`: they take a type argument and a lambda.
+pub(super) const KOTLIN_ASSERTIONS: &[&str] =
+    &["assertAll", "assertDoesNotThrow", "assertThrows", "assertTimeout", "assertTimeoutPreemptively"];
+
+pub(super) const fn starter(packages: &'static [&'static str], artifact: &'static str, usage: Usage) -> Library<'static> {
     Library {
         packages,
         group: BOOT,
@@ -161,8 +169,9 @@ pub(super) const SHARED_ANNOTATIONS: &[&str] = &[
     "org.springframework.data.jpa.repository.Query",
 ];
 
-/// Static methods recognized without an import, in Java: Kotlin has its own
-/// `when`, `assertEquals` and Mockito functions. JUnit's and AssertJ's `fail`
+/// Static methods recognized without an import, in Java. In Kotlin only AssertJ's
+/// bring in their library: it has its own `when`, `assertEquals` and Mockito
+/// functions. JUnit's and AssertJ's `fail`
 /// is left out, and so are MockMvc's (`get`, `status`), whose names say too
 /// little.
 pub(super) const STATIC_METHODS: &[&str] = &[
@@ -267,3 +276,30 @@ pub(super) const TYPES: &[&str] = &[
 /// The first Spring Boot whose Jakarta EE packages are `jakarta.*`; they were
 /// `javax.*` before.
 pub(super) const FIRST_JAKARTA_BOOT: u32 = 3;
+
+/// Widely used libraries by the packages they provide, `group:artifact`. Every
+/// other library has a copy of these in it, so Maven Central's search is slow to
+/// tell them apart, or gives up.
+pub(super) const WIDELY_USED: &[(&str, &str)] = &[
+    ("com.google.common", "com.google.guava:guava"),
+    ("com.google.gson", "com.google.code.gson:gson"),
+    ("io.ktor.client", "io.ktor:ktor-client-core"),
+    ("io.ktor.server", "io.ktor:ktor-server-core"),
+    ("io.mockk", "io.mockk:mockk"),
+    ("kotlinx.coroutines", "org.jetbrains.kotlinx:kotlinx-coroutines-core"),
+    ("kotlinx.coroutines.test", "org.jetbrains.kotlinx:kotlinx-coroutines-test"),
+    ("kotlinx.datetime", "org.jetbrains.kotlinx:kotlinx-datetime"),
+    ("kotlinx.serialization", "org.jetbrains.kotlinx:kotlinx-serialization-core"),
+    ("kotlinx.serialization.json", "org.jetbrains.kotlinx:kotlinx-serialization-json"),
+    ("okhttp3", "com.squareup.okhttp3:okhttp"),
+    ("org.apache.commons.collections4", "org.apache.commons:commons-collections4"),
+    ("org.apache.commons.csv", "org.apache.commons:commons-csv"),
+    ("org.apache.commons.io", "commons-io:commons-io"),
+    ("org.apache.commons.lang3", "org.apache.commons:commons-lang3"),
+    ("org.apache.poi", "org.apache.poi:poi"),
+    ("org.apache.poi.xssf", "org.apache.poi:poi-ooxml"),
+    ("org.flywaydb.core", "org.flywaydb:flyway-core"),
+    ("org.slf4j", "org.slf4j:slf4j-api"),
+    ("reactor.core", "io.projectreactor:reactor-core"),
+    ("retrofit2", "com.squareup.retrofit2:retrofit"),
+];

@@ -1,7 +1,9 @@
-//! Running "Run with Coverage" (Maven only) and parsing the resulting JaCoCo
-//! `jacoco.xml` report into per-line hit/miss/partial marks.
+//! Running "Run with Coverage" and parsing the resulting JaCoCo reports into
+//! per-line hit/miss/partial marks.
 //!
-//! No `pom.xml` edits and no standalone jar downloads: `jacoco-maven-
+//! Gradle gets an init script that applies its own `jacoco` plugin and adds a
+//! task for the report ([`GRADLE_SCRIPT`]); the project's build files stay as
+//! they are. For Maven: no `pom.xml` edits and no standalone jar downloads: `jacoco-maven-
 //! plugin`'s own `prepare-agent`/`report` goals, invoked as bare plugin-
 //! goal coordinates alongside `test` on one `mvn` command line, compute and
 //! inject the `-javaagent:...=destfile=...` argument themselves and
@@ -30,15 +32,92 @@ use fg_extension::{CommandSpec, CoverageStatus, LineCoverage};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-use crate::build_tools::maven_program;
+use crate::build_tools::{GRADLE, MAVEN, gradle_program, gradle_test_tasks, maven_program};
+use crate::test_report::{file_of_package, module_dirs};
 use crate::xml::attr;
 
-/// The pinned `jacoco-maven-plugin` version this invokes via bare
+/// The pinned version of JaCoCo, whose Maven plugin is invoked via bare
 /// plugin-goal coordinates — a specific, verified-working release, not
 /// "whatever's latest," same "pin, don't float" rationale
 /// `tool_manager::Tool::recommended_version` already established for
 /// Checkstyle/PMD/SpotBugs.
-const JACOCO_MAVEN_PLUGIN_VERSION: &str = "0.8.12";
+const JACOCO_VERSION: &str = "0.8.12";
+
+/// The process that runs the project's tests and writes the reports [`results`]
+/// reads. `None` for a tool this extension does not own.
+pub fn command(tool_id: &str, project_root: &Path) -> Option<CommandSpec> {
+    // One from an earlier run would be taken for this one's.
+    for report in report_paths(tool_id, project_root) {
+        let _ = std::fs::remove_file(report);
+    }
+    match tool_id {
+        MAVEN => Some(maven_command(project_root)),
+        GRADLE => gradle_command(project_root),
+        _ => None,
+    }
+}
+
+/// Applies the `jacoco` plugin to every module with code for the JVM, and has
+/// `foxgardenCoverage` write its report after the tests. The plugin's own report
+/// task knows neither a multiplatform module's classes nor that it should write
+/// XML. A test that fails must not end the run before the report. JaCoCo's jars
+/// come from the project's repositories, in the project's version where it has
+/// the plugin already, else in ours, unless Gradle's own is newer.
+const GRADLE_SCRIPT: &str = r#"// Written by FoxGarden for "Run with Coverage".
+allprojects { p ->
+    def measure = { classes ->
+        def hadJacoco = p.plugins.hasPlugin("jacoco")
+        p.pluginManager.apply("jacoco")
+        def parts = { it.tokenize(".-").take(3).collect { part -> part.isInteger() ? part.toInteger() : 0 } }
+        def own = parts(p.jacoco.toolVersion), ours = parts("__VERSION__")
+        def older = (0..2).findResult { own[it] == ours[it] ? null : own[it] < ours[it] }
+        if (!hadJacoco && older) p.jacoco.toolVersion = "__VERSION__"
+        p.tasks.withType(Test).configureEach { ignoreFailures = true }
+        p.tasks.register("foxgardenCoverage", JacocoReport) {
+            mustRunAfter(p.tasks.withType(Test))
+            executionData.from(p.fileTree(p.layout.buildDirectory.dir("jacoco")) {
+                include(System.getProperty("__TESTS__").tokenize(",").collect { it + ".exec" })
+            })
+            classDirectories.from(classes)
+            reports {
+                xml.required = true
+                html.required = false
+                csv.required = false
+                xml.outputLocation = p.layout.buildDirectory.file("reports/foxgarden-coverage.xml")
+            }
+        }
+    }
+    p.plugins.withId("java") { measure(p.provider { p.sourceSets.main.output.classesDirs }) }
+    p.plugins.withId("org.jetbrains.kotlin.multiplatform") {
+        measure(p.provider {
+            p.kotlin.targets.findAll { it.platformType.toString() == "jvm" }.collect { it.compilations.main.output.classesDirs }
+        })
+    }
+}
+"#;
+
+/// The system property that names the tasks whose tests are measured.
+const TESTS_PROPERTY: &str = "foxgarden.coverage.tests";
+
+fn gradle_command(project_root: &Path) -> Option<CommandSpec> {
+    let tests = gradle_test_tasks(project_root);
+    let script = GRADLE_SCRIPT.replace("__VERSION__", JACOCO_VERSION).replace("__TESTS__", TESTS_PROPERTY);
+    let script = match crate::gradle::fixed_script("foxgarden-gradle-coverage.gradle", &script) {
+        Ok(script) => script,
+        Err(error) => {
+            eprintln!("coverage: {error}");
+            return None;
+        }
+    };
+    Some(
+        CommandSpec::new(gradle_program(project_root), project_root)
+            .args(["--console=plain", "--continue", "--init-script"])
+            .arg(script.display().to_string())
+            .arg(format!("-D{TESTS_PROPERTY}={}", tests.join(",")))
+            .args(tests)
+            .arg("foxgardenCoverage"),
+    )
+}
 
 /// Assembles (but does not spawn) the real "Run with Coverage" invocation:
 /// **one** `mvn` process running `prepare-agent`, `test`, then `report`
@@ -59,7 +138,7 @@ const JACOCO_MAVEN_PLUGIN_VERSION: &str = "0.8.12";
 /// to `<project_root>/target/jacoco.exec` — explicit beats implicit for a
 /// path nothing here reads back directly (only `coverage_report_path`'s
 /// own file, written by the `report` goal, is read).
-pub fn command(project_root: &Path) -> CommandSpec {
+fn maven_command(project_root: &Path) -> CommandSpec {
     let exec_file = project_root.join("target").join("jacoco.exec");
     CommandSpec::new(maven_program(project_root), project_root)
         .arg("-B")
@@ -67,15 +146,16 @@ pub fn command(project_root: &Path) -> CommandSpec {
         .arg(format!("-Djacoco.dataFile={}", exec_file.display()))
         .arg("-Dmaven.test.failure.ignore=true")
         .arg(format!(
-            "org.jacoco:jacoco-maven-plugin:{JACOCO_MAVEN_PLUGIN_VERSION}:prepare-agent"
+            "org.jacoco:jacoco-maven-plugin:{JACOCO_VERSION}:prepare-agent"
         ))
         .arg("test")
         .arg(format!(
-            "org.jacoco:jacoco-maven-plugin:{JACOCO_MAVEN_PLUGIN_VERSION}:report"
+            "org.jacoco:jacoco-maven-plugin:{JACOCO_VERSION}:report"
         ))
 }
 
-/// Where the `report` goal's XML output lands — its own default
+/// Where each module's report lands. In Maven's that is the `report` goal's own
+/// default
 /// (`target/site/jacoco/jacoco.xml`, from Maven's own Super POM default
 /// `reporting.outputDirectory = ${project.build.directory}/site`), which
 /// this can't override via `-D` when invoked as a bare goal (the real
@@ -84,12 +164,9 @@ pub fn command(project_root: &Path) -> CommandSpec {
 /// deliberately never touches). Same "hardcode the tool's own well-known
 /// convention" `test_report::test_report_dir` uses for Surefire's own
 /// `target/surefire-reports`.
-pub fn report_path(project_root: &Path) -> PathBuf {
-    project_root
-        .join("target")
-        .join("site")
-        .join("jacoco")
-        .join("jacoco.xml")
+fn report_paths(tool_id: &str, project_root: &Path) -> Vec<PathBuf> {
+    let within = if tool_id == MAVEN { "target/site/jacoco/jacoco.xml" } else { "build/reports/foxgarden-coverage.xml" };
+    module_dirs(project_root).into_iter().map(|module| module.join(within)).collect()
 }
 
 /// `ICounter`'s own status bits, decompiled: `FULLY_COVERED = 2` when
@@ -178,44 +255,62 @@ pub fn parse_jacoco_xml(xml: &str) -> Result<Vec<(String, Vec<LineCoverage>)>, S
     Ok(results)
 }
 
-/// The most likely real file for one JaCoCo-reported `relative` path
-/// (already slash-joined, e.g. `"com/example/Calc.java"`) — tries every
-/// standard Maven Java/Kotlin main/test source root, main before test
-/// since JaCoCo instruments whatever got compiled and covered, most
-/// commonly production code. `None` when none of the four exist — the same
-/// "don't guess further" degrade `test_report::test_source_file` uses.
-pub fn resolve_source_file(project_root: &Path, relative: &str) -> Option<PathBuf> {
-    for root in ["src/main/java", "src/main/kotlin", "src/test/java", "src/test/kotlin"] {
-        let candidate = project_root.join(root).join(relative);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+/// The file of `module` that JaCoCo reports as `relative` (already slash-joined,
+/// `"com/example/Calc.java"`): in the folder of its package in any source set,
+/// `src/main` before `src/test` and `src/commonMain`. A Kotlin file's folder may
+/// leave out the packages' common root, so one that says it is in the package is
+/// taken else.
+pub fn resolve_source_file(module: &Path, relative: &str) -> Option<PathBuf> {
+    let roots: Vec<PathBuf> = source_sets(module).iter().flat_map(|set| ["java", "kotlin"].map(|language| set.join(language))).collect();
+    let (package, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+    let conventional = roots.iter().map(|root| root.join(relative)).find(|path| path.is_file());
+    conventional.or_else(|| {
+        let is_kotlin = name.ends_with(".kt");
+        roots.iter().filter(|_| is_kotlin).find_map(|root| file_of_package(root, name, &package.replace('/', ".")))
+    })
+}
+
+fn source_sets(module: &Path) -> Vec<PathBuf> {
+    let folders = std::fs::read_dir(module.join("src")).into_iter().flatten().flatten().map(|entry| entry.path());
+    let mut sets: Vec<PathBuf> = folders.filter(|path| path.is_dir()).collect();
+    sets.sort_by_key(|path| (!path.ends_with("main"), path.clone()));
+    sets
 }
 
 /// Resolves every parsed entry's own relative path via
 /// `resolve_source_file`, dropping any that don't resolve to a real file
 /// (a generated/annotation-processed class, or a nonstandard layout).
 pub fn resolve_coverage_paths(
-    project_root: &Path,
+    module: &Path,
     parsed: Vec<(String, Vec<LineCoverage>)>,
-) -> Vec<(PathBuf, Vec<LineCoverage>)> {
+) -> Vec<FileCoverage> {
     parsed
         .into_iter()
-        .filter_map(|(relative, lines)| resolve_source_file(project_root, &relative).map(|path| (path, lines)))
+        .filter_map(|(relative, lines)| resolve_source_file(module, &relative).map(|path| (path, lines)))
         .collect()
 }
 
+/// A source file and what is known of its lines.
+type FileCoverage = (PathBuf, Vec<LineCoverage>);
 
-/// The last coverage run's report, read off disk and resolved to real source
-/// files — what the editor asks for once a coverage run exits successfully.
-pub fn results(project_root: &Path) -> Result<Vec<(PathBuf, Vec<LineCoverage>)>, String> {
-    let report = report_path(project_root);
-    std::fs::read_to_string(&report)
-        .map_err(|e| format!("{}: {e}", report.display()))
-        .and_then(|xml| parse_jacoco_xml(&xml))
-        .map(|parsed| resolve_coverage_paths(project_root, parsed))
+/// The last coverage run's reports, one for each module that has any, resolved to
+/// real source files: what the editor asks for once a coverage run exits
+/// successfully. `None` for a tool this extension does not own.
+pub fn results(tool_id: &str, project_root: &Path) -> Option<Result<Vec<FileCoverage>, String>> {
+    if ![MAVEN, GRADLE].contains(&tool_id) {
+        return None;
+    }
+    let mut found = Vec::new();
+    let mut is_any = false;
+    for (module, report) in module_dirs(project_root).iter().zip(report_paths(tool_id, project_root)) {
+        let Ok(xml) = std::fs::read_to_string(&report) else { continue };
+        is_any = true;
+        match parse_jacoco_xml(&xml) {
+            Ok(parsed) => found.extend(resolve_coverage_paths(module, parsed)),
+            Err(error) => return Some(Err(format!("{}: {error}", report.display()))),
+        }
+    }
+    Some(if is_any { Ok(found) } else { Err("no module wrote a coverage report".to_string()) })
 }
 
 #[cfg(test)]

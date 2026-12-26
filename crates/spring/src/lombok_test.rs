@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 use super::*;
@@ -89,12 +88,4 @@ fn a_gradle_project_gets_the_jar_from_the_gradle_cache() {
         lombok_agent_in(project.path(), None, Some(gradle_home.path())),
         LombokAgent::Found(jar)
     );
-}
-
-#[test]
-fn versions_compare_by_their_numbers_and_a_release_beats_its_qualified_build() {
-    assert_eq!(compare_versions("1.18.48", "1.18.9"), Ordering::Greater);
-    assert_eq!(compare_versions("1.18.48", "1.18.48-edge"), Ordering::Greater);
-    assert_eq!(compare_versions("edge-SNAPSHOT", "1.16.0"), Ordering::Less);
-    assert_eq!(compare_versions("1.18.42", "1.18.42"), Ordering::Equal);
 }

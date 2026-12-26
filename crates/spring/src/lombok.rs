@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::local_jars::{gradle_user_home, local_jars_in, maven_repository};
+
 /// Lombok's annotations by their qualified names: what completion offers after
 /// an `@`, and what the missing dependency fix recognizes without an import.
 pub(crate) const ANNOTATIONS: &[&str] = &[
@@ -83,16 +85,8 @@ pub(crate) fn lombok_agent_in(project_root: &Path, maven_repo: Option<&Path>, gr
     if !declares_lombok(project_root) {
         return LombokAgent::NotUsed;
     }
-    let mut jars = Vec::new();
-    if let Some(repo) = maven_repo {
-        jars.extend(maven_lombok_jars(repo));
-    }
-    if let Some(home) = gradle_home {
-        jars.extend(gradle_lombok_jars(home));
-    }
-    jars.into_iter()
-        .max_by(|(a, _), (b, _)| compare_versions(a, b))
-        .map_or(LombokAgent::Missing, |(_, jar)| LombokAgent::Found(jar))
+    let jars = local_jars_in("org.projectlombok", "lombok", maven_repo, gradle_home);
+    jars.into_iter().next_back().map_or(LombokAgent::Missing, |(_, jar)| LombokAgent::Found(jar))
 }
 
 /// Whether a build file at `project_root`, or one level below it (a
@@ -119,81 +113,6 @@ fn build_files_mention_lombok(dir: &Path) -> bool {
         .iter()
         .filter_map(|name| std::fs::read_to_string(dir.join(name)).ok())
         .any(|text| text.contains("lombok"))
-}
-
-/// `<repo>/org/projectlombok/lombok/<version>/lombok-<version>.jar`.
-fn maven_lombok_jars(repo: &Path) -> Vec<(String, PathBuf)> {
-    let dir = repo.join("org").join("projectlombok").join("lombok");
-    version_dirs(&dir)
-        .into_iter()
-        .filter_map(|(version, path)| {
-            let jar = path.join(format!("lombok-{version}.jar"));
-            jar.is_file().then_some((version, jar))
-        })
-        .collect()
-}
-
-/// `<gradle home>/caches/modules-2/files-2.1/org.projectlombok/lombok/<version>/<hash>/lombok-<version>.jar`.
-fn gradle_lombok_jars(gradle_home: &Path) -> Vec<(String, PathBuf)> {
-    let dir = gradle_home
-        .join("caches")
-        .join("modules-2")
-        .join("files-2.1")
-        .join("org.projectlombok")
-        .join("lombok");
-    version_dirs(&dir)
-        .into_iter()
-        .filter_map(|(version, path)| {
-            let file_name = format!("lombok-{version}.jar");
-            let hashes = std::fs::read_dir(&path).ok()?;
-            hashes
-                .flatten()
-                .map(|hash| hash.path().join(&file_name))
-                .find(|jar| jar.is_file())
-                .map(|jar| (version, jar))
-        })
-        .collect()
-}
-
-fn version_dirs(dir: &Path) -> Vec<(String, PathBuf)> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
-        .collect()
-}
-
-/// Orders versions by their numeric parts (`1.18.48` > `1.18.9`); a release
-/// sorts above a qualified build of the same numbers (`1.18.48` >
-/// `1.18.48-edge`), and a version with no leading number (`edge-SNAPSHOT`)
-/// below every numbered one.
-pub(crate) fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
-    fn key(version: &str) -> (Vec<u64>, bool) {
-        let (numbers, qualifier) = version.split_once('-').unwrap_or((version, ""));
-        let parts = numbers.split('.').map_while(|part| part.parse().ok()).collect();
-        (parts, qualifier.is_empty())
-    }
-    key(a).cmp(&key(b))
-}
-
-/// The local Maven repository: `~/.m2/repository`. A `<localRepository>`
-/// set in `settings.xml` is not read.
-fn maven_repository() -> Option<PathBuf> {
-    home_dir().map(|home| home.join(".m2").join("repository"))
-}
-
-/// `GRADLE_USER_HOME`, else `~/.gradle`.
-fn gradle_user_home() -> Option<PathBuf> {
-    std::env::var_os("GRADLE_USER_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|home| home.join(".gradle")))
-}
-
-fn home_dir() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
 }
 
 #[cfg(test)]

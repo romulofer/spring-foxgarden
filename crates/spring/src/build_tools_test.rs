@@ -10,7 +10,7 @@ fn contributes_maven_and_gradle_with_their_own_marker_files() {
     let maven = tools.iter().find(|t| t.id == MAVEN).unwrap();
     let gradle = tools.iter().find(|t| t.id == GRADLE).unwrap();
     assert_eq!(maven.marker_files, vec!["pom.xml"]);
-    assert_eq!(gradle.marker_files, vec!["build.gradle.kts", "build.gradle"]);
+    assert_eq!(gradle.marker_files, ["build.gradle.kts", "build.gradle", "settings.gradle.kts", "settings.gradle"]);
 }
 
 #[cfg(not(windows))]
@@ -180,10 +180,11 @@ fn builds_the_batch_mode_compile_and_test_invocations_each_tool_needs() {
 }
 
 #[test]
-fn offers_coverage_for_maven_only() {
+fn offers_coverage_for_both_tools() {
     let dir = tempfile::tempdir().unwrap();
     assert!(command(MAVEN, dir.path(), BuildTask::Coverage).is_some());
-    assert!(command(GRADLE, dir.path(), BuildTask::Coverage).is_none());
+    let gradle = command(GRADLE, dir.path(), BuildTask::Coverage).unwrap();
+    assert_eq!(gradle.args[gradle.args.len() - 2..], ["test", "foxgardenCoverage"]);
 }
 
 #[test]
@@ -505,4 +506,62 @@ fn an_ordinary_module_beside_multiplatform_ones_is_compiled_too() {
     write("server/build.gradle.kts", "plugins { kotlin(\"jvm\") }\n");
     write("server/src/main/kotlin/Server.kt", "class Server\n");
     assert_eq!(gradle_compile_args(&dir), ["--console=plain", "jvmMainClasses", "compileJava"]);
+}
+
+/// A Gradle project of `files`.
+fn gradle_files(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = gradle_project("");
+    for (path, text) in files {
+        let file = dir.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    dir
+}
+
+/// An Android module's `test` runs every variant's, and takes no `--tests`.
+#[test]
+fn android_tests_run_in_the_task_of_the_debug_variant() {
+    let tasks = |files: &[(&str, &str)]| {
+        let dir = gradle_files(files);
+        (gradle_compile_args(&dir)[1..].join(" "), gradle_test_tasks(dir.path()).join(" "))
+    };
+    let shared = |targets: &str| format!("plugins {{ alias(libs.plugins.kotlinMultiplatform) }}\nkotlin {{ {targets} }}\n");
+    let both = shared("androidTarget(); jvm(\"desktop\")");
+    let told = |compile: &str, test: &str| (compile.to_string(), test.to_string());
+
+    assert_eq!(tasks(&[("shared/build.gradle.kts", &shared("androidTarget()"))]), told("compileDebugKotlinAndroid", "testDebugUnitTest"));
+    assert_eq!(
+        tasks(&[("shared/build.gradle.kts", &shared("android { withHostTest { } }"))]),
+        told("compileAndroidMain", "testAndroidHostTest")
+    );
+    // The common tests are run on the JVM already.
+    assert_eq!(tasks(&[("shared/build.gradle.kts", &both)]), told("desktopMainClasses", "desktopTest"));
+    assert_eq!(
+        tasks(&[("shared/build.gradle.kts", &both), ("shared/src/androidUnitTest/kotlin/ATest.kt", "")]),
+        told("desktopMainClasses", "desktopTest testDebugUnitTest")
+    );
+    let app = [("app/src/main/AndroidManifest.xml", ""), ("app/src/test/kotlin/ATest.kt", "")];
+    let with_build = |build: &'static str| [&app[..], &[("app/build.gradle.kts", build)]].concat();
+    assert_eq!(tasks(&with_build("android { }")).1, "testDebugUnitTest");
+    assert_eq!(tasks(&with_build("android { productFlavors { } }")).1, "test");
+}
+
+#[test]
+fn a_build_file_marks_the_tasks_it_declares() {
+    let script = "tasks.register(\"docs\") { }\n\ntask old {\n}\n";
+    let marked = |file: &str| task_targets(Path::new(file), script);
+    let lines: Vec<(usize, String)> = marked("/p/build.gradle").into_iter().map(|target| (target.line, target.entry_point)).collect();
+    assert_eq!(lines, [(0, "docs".to_string()), (2, "old".to_string())]);
+    assert!(marked("/p/Build.kt").is_empty());
+}
+
+/// A task that another extension offers, `jvmTest`, starts the same Gradle.
+#[test]
+fn a_command_that_starts_the_projects_gradle_gets_the_java_settings() {
+    let dir = gradle_files(&[(".foxgarden/project.json", "{\"settings\": {\"java.language_level\": \"17\"}}")]);
+    let settled = |program: PathBuf| with_project_settings(dir.path(), CommandSpec::new(program, dir.path()).arg("jvmTest"));
+    let ours = settled(gradle_program(dir.path()));
+    assert_eq!((ours.args[0].as_str(), ours.args.last().unwrap().as_str()), ("--init-script", "jvmTest"));
+    assert_eq!(settled(PathBuf::from("npm")).args, ["jvmTest"]);
 }

@@ -81,6 +81,15 @@ impl JarIndex {
         index
     }
 
+    /// The Java sources of the libraries `jars` where they are on this computer,
+    /// each by the class it is named after: Maven keeps them beside the jar, Gradle
+    /// in a folder beside the jar's.
+    pub fn of_library_sources(jars: &[PathBuf]) -> Self {
+        let mut index = Self::new(jars.iter().filter_map(|jar| sources_of(jar)), |entry| entry.strip_suffix(".java").map(str::to_string));
+        (index.names, index.packages) = (Vec::new(), HashSet::new());
+        index
+    }
+
     pub fn is_empty(&self) -> bool {
         self.classes.is_empty()
     }
@@ -123,6 +132,19 @@ impl JarIndex {
         let entry = self.classes.get(first).filter(|entry| entry.name == name)?;
         read(self.jars.get(entry.jar as usize)?, entry)
     }
+}
+
+/// `spring-core-7.0.jar`'s `spring-core-7.0-sources.jar`.
+fn sources_of(jar: &Path) -> Option<PathBuf> {
+    let name = format!("{}-sources.jar", jar.file_name()?.to_str()?.strip_suffix(".jar")?);
+    let beside = jar.with_file_name(&name);
+    if beside.is_file() {
+        return Some(beside);
+    }
+    // `files-2.1/<group>/<name>/<version>/<hash of the file>/<file>`
+    let version = jar.ancestors().nth(2).filter(|_| jar.ancestors().any(|folder| folder.ends_with("files-2.1")))?;
+    let folders = std::fs::read_dir(version).ok()?.flatten();
+    folders.map(|folder| folder.path().join(&name)).find(|sources| sources.is_file())
 }
 
 fn hash(name: &str) -> u64 {

@@ -129,6 +129,7 @@ dependencies = [
  "fg-extension",
  "flate2",
  "foxgarden-gradle-logic",
+ "memchr",
  "quick-xml",
  "serde",
  "serde_json",

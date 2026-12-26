@@ -83,15 +83,21 @@ pub(crate) fn filters() -> Vec<ExceptionFilter> {
 /// Spring itself throws its `DataIntegrityViolationException`. All its settings
 /// go at once; those not named are its defaults, which are what it had.
 pub(crate) fn settings(chosen: &ExceptionChoice) -> ServerCommand {
+    // `exceptionFiltersUpdated` is what makes a session that runs follow.
+    command(chosen, json!({ "exceptionFiltersUpdated": true }))
+}
+
+/// Has java-debug list `static` fields among the variables, or no longer.
+pub(crate) fn static_settings(chosen: &ExceptionChoice, shown: bool) -> ServerCommand {
+    command(chosen, json!({ "showStaticVariables": shown }))
+}
+
+fn command(chosen: &ExceptionChoice, mut settings: serde_json::Value) -> ServerCommand {
     let any_caught = chosen.classes.is_empty() && chosen.filters.iter().any(|filter| filter == CAUGHT);
     let passed_over = ALWAYS_PASSED_OVER.iter().chain(any_caught.then_some(PASSED_OVER_IF_CAUGHT).into_iter().flatten());
-    // `exceptionFiltersUpdated` is what makes a session that runs follow.
-    let settings = json!({
-        "exceptionFilters": {
-            "exceptionTypes": chosen.classes.iter().map(|class| binary_name(class)).collect::<Vec<_>>(),
-            "skipClasses": passed_over.collect::<Vec<_>>(),
-        },
-        "exceptionFiltersUpdated": true,
+    settings["exceptionFilters"] = json!({
+        "exceptionTypes": chosen.classes.iter().map(|class| binary_name(class)).collect::<Vec<_>>(),
+        "skipClasses": passed_over.collect::<Vec<_>>(),
     });
     ServerCommand {
         command: "vscode.java.updateDebugSettings".to_string(),

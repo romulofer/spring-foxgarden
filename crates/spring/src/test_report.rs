@@ -73,7 +73,7 @@ const MODULE_DEPTH: usize = 2;
 /// `project_root` and the subproject directories below it, root first. A
 /// multi-module build keeps each module's reports and test sources in its own
 /// directory, so both are looked for in every one of these.
-fn module_dirs(project_root: &Path) -> Vec<PathBuf> {
+pub(crate) fn module_dirs(project_root: &Path) -> Vec<PathBuf> {
     let mut found = vec![project_root.to_path_buf()];
     let mut level = vec![project_root.to_path_buf()];
     for _ in 0..MODULE_DEPTH {
@@ -119,9 +119,22 @@ pub fn scan_task_reports(tool_id: &str, dir: &Path, since: SystemTime) -> Vec<Te
     let since = since.checked_sub(FILE_CLOCK_LAG).unwrap_or(since);
     reports_in(&task_report_dirs(tool_id, dir))
         .filter(|path| std::fs::metadata(path).and_then(|file| file.modified()).is_ok_and(|written| written >= since))
-        .filter_map(|path| read_report(&path))
+        .filter_map(|path| Some(without_the_tasks_name(read_report(&path)?, &path)))
         .flatten()
         .collect()
+}
+
+/// `cases` of the report at `path` with their classes' own names. Outside of the
+/// JVM a Kotlin class is reported with the task before it, which the report's
+/// folder is called after: `linuxX64Test.app.ClockTest`.
+fn without_the_tasks_name(mut cases: Vec<TestCase>, path: &Path) -> Vec<TestCase> {
+    let task = path.parent().and_then(Path::file_name).map(|name| format!("{}.", name.to_string_lossy())).unwrap_or_default();
+    for case in &mut cases {
+        if let Some(class) = case.classname.strip_prefix(&task) {
+            case.classname = class.to_string();
+        }
+    }
+    cases
 }
 
 /// The report files in `dirs`.
@@ -376,7 +389,7 @@ fn test_source_file_named(project_root: &Path, classname: &str, file: &str) -> O
 }
 
 /// The file named `name` anywhere below `dir` that says it is in `package`.
-fn file_of_package(dir: &Path, name: &str, package: &str) -> Option<PathBuf> {
+pub(crate) fn file_of_package(dir: &Path, name: &str, package: &str) -> Option<PathBuf> {
     let mut pending = vec![dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -400,11 +413,14 @@ fn declared_package(file: &Path) -> String {
 
 /// Where a failing `case` actually lives, for click-to-jump: the file and the
 /// line its own stack trace blames, else the standard Maven/Gradle test source
-/// path for its class, at line 1.
+/// path for its class, at the test function (a native trace has no lines), or at
+/// line 1.
 pub fn failure_location(project_root: &Path, case: &TestCase) -> Option<TestFailureLocation> {
     let frame = case.detail.as_deref().and_then(|detail| failure_frame(detail, &case.classname));
     let of_class = test_source_file(project_root, &case.classname);
-    let Some((file, line)) = frame else { return of_class.map(|path| TestFailureLocation { path, line: 1 }) };
+    let Some((file, line)) = frame else {
+        return of_class.map(|path| TestFailureLocation { line: line_of_function(&path, &case.name).unwrap_or(1), path });
+    };
     if let Some(path) = of_class.as_ref().filter(|path| path.file_name().is_some_and(|name| name == file)) {
         return Some(TestFailureLocation { path: path.clone(), line });
     }
@@ -412,6 +428,15 @@ pub fn failure_location(project_root: &Path, case: &TestCase) -> Option<TestFail
         Some(path) => Some(TestFailureLocation { path, line }),
         None => of_class.map(|path| TestFailureLocation { path, line: 1 }),
     }
+}
+
+/// The 1-based line of `path` that declares the Kotlin function a test is
+/// reported by, whose name may come with its target: `tells[linuxX64]`.
+fn line_of_function(path: &Path, test: &str) -> Option<usize> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let name = test.split_once('[').map_or(test, |(name, _)| name).trim_end_matches("()");
+    let declared = [format!("fun {name}("), format!("fun `{name}`(")];
+    text.lines().position(|line| declared.iter().any(|function| line.contains(function))).map(|at| at + 1)
 }
 
 #[cfg(test)]

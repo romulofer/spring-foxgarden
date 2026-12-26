@@ -15,7 +15,7 @@
 
 use std::path::Path;
 
-use fg_extension::{ArchiveKind, CommandSpec, ProfileEvent, ProfileRequest, ProfilerContribution, ProfilerInstall};
+use fg_extension::{ArchiveInstall, ArchiveKind, CommandSpec, ProfileEvent, ProfileRequest, ProfilerContribution};
 
 /// The profiler's registered id.
 pub const ASYNC_PROFILER: &str = "async-profiler";
@@ -38,17 +38,18 @@ fn platform_asset() -> Option<(&'static str, ArchiveKind, &'static str)> {
     }
 }
 
-fn install_for(suffix: &str, archive: ArchiveKind, sha256: &str) -> ProfilerInstall {
+fn install_for(suffix: &str, archive: ArchiveKind, sha256: &str) -> ArchiveInstall {
     let extension = match archive {
         ArchiveKind::Zip => "zip",
-        ArchiveKind::TarGz => "tar.gz",
+        _ => "tar.gz",
     };
     let dir_name = format!("async-profiler-{VERSION}-{suffix}");
-    ProfilerInstall {
+    ArchiveInstall {
         version: VERSION.to_string(),
         download_url: format!("https://github.com/async-profiler/async-profiler/releases/download/v{VERSION}/{dir_name}.{extension}"),
         sha256: sha256.to_string(),
         archive,
+        top_folder: dir_name.clone(),
         dir_name,
         launcher: "bin/asprof".to_string(),
     }

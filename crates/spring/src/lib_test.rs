@@ -295,8 +295,25 @@ fn java_debug_is_greeted_with_the_token_it_answered_with() {
 }
 
 #[test]
+fn java_debug_is_told_the_project_of_a_program_only_where_there_are_several() {
+    let folder = |path: &str, project: &str| serde_json::json!({ "path": path, "projectName": project });
+    let answer = |folders: &[serde_json::Value]| serde_json::json!({ "status": true, "data": folders }).to_string();
+    let (web, core) = (folder("/shop/web/src/main/java", "web"), folder("/shop/core/src/main/java", "core"));
+    let project = |answer: &str, file: &str| SpringExtension.debug_project_of("java", answer, std::path::Path::new(file));
+    let both = answer(&[web.clone(), core]);
+    assert_eq!(project(&both, "/shop/core/src/main/java/shop/Main.java").as_deref(), Some("core"));
+    assert_eq!(project(&both, "/shop/other/Main.java"), None);
+    assert_eq!(project(&answer(&[web]), "/shop/web/src/main/java/shop/Main.java"), None);
+    assert_eq!(project("null", "/shop/web/src/main/java/shop/Main.java"), None);
+
+    let attach = DebugAttach { host: "127.0.0.1".to_string(), port: 1, source_roots: Vec::new(), project: Some("core".to_string()) };
+    let arguments: serde_json::Value = serde_json::from_str(&SpringExtension.debug_attach_arguments("java", &attach).unwrap()).unwrap();
+    assert_eq!(arguments["projectName"], "core");
+}
+
+#[test]
 fn java_debug_attaches_to_the_address_it_is_given_and_names_no_project() {
-    let attach = DebugAttach { host: "127.0.0.1".to_string(), port: 45871, source_roots: vec!["/tmp/a".into()] };
+    let attach = DebugAttach { host: "127.0.0.1".to_string(), port: 45871, project: None, source_roots: vec!["/tmp/a".into()] };
     let json = SpringExtension
         .debug_attach_arguments("java", &attach)
         .expect("java is this extension's adapter");

@@ -26,8 +26,8 @@ pub(crate) struct PomLayout {
     plugins_end: Option<usize>,
     compiler_plugin: Option<PluginLayout>,
     project_end: Option<usize>,
-    /// `<proc>` or `<maven.compiler.proc>`: the project already says whether
-    /// to run annotation processors.
+    /// `<proc>`, or `<maven.compiler.proc>` where the compiler plugin reads it:
+    /// the project already says whether to run annotation processors.
     pub says_proc: bool,
 }
 
@@ -46,6 +46,7 @@ pub(crate) fn pom_layout(xml: &str) -> Option<PomLayout> {
     let mut layout = PomLayout::default();
     let mut plugin = PluginLayout::default();
     let (mut content_start, mut is_compiler) = (0, false);
+    let (mut property, mut plugin_name, mut compiler_version) = (None, "", None);
     loop {
         let start = reader.buffer_position() as usize;
         let event = reader.read_event().ok()?;
@@ -59,9 +60,7 @@ pub(crate) fn pom_layout(xml: &str) -> Option<PomLayout> {
                     ["project", "build"] => layout.build_start = Some(start),
                     ["project", "build", "plugins", "plugin"] => (plugin, is_compiler) = (PluginLayout::default(), false),
                     ["project", "dependencies"] => layout.dependencies_start = Some(start),
-                    ["project", "build", .., "proc"] | ["project", "properties", "maven.compiler.proc"] => {
-                        layout.says_proc = true;
-                    }
+                    ["project", "build", .., "proc"] => layout.says_proc = true,
                     _ => {}
                 }
             }
@@ -75,6 +74,14 @@ pub(crate) fn pom_layout(xml: &str) -> Option<PomLayout> {
             }
             Event::End(_) => {
                 let names: Vec<&str> = path.iter().map(String::as_str).collect();
+                match names.as_slice() {
+                    ["project", "properties", "maven.compiler.proc"] => property = Some(xml[content_start..start].trim()),
+                    ["project", "build", .., "plugin", "artifactId"] => plugin_name = xml[content_start..start].trim(),
+                    ["project", "build", .., "plugin", "version"] if plugin_name == COMPILER_PLUGIN => {
+                        compiler_version = Some(xml[content_start..start].trim());
+                    }
+                    _ => {}
+                }
                 match names.as_slice() {
                     ["project"] => layout.project_end = Some(start),
                     ["project", "dependencies"] => layout.dependencies_end = Some(start),
@@ -96,7 +103,17 @@ pub(crate) fn pom_layout(xml: &str) -> Option<PomLayout> {
             _ => {}
         }
     }
+    let is_unread = property == Some("full") && compiler_version.is_some_and(is_before_the_property);
+    layout.says_proc |= property.is_some() && !is_unread;
     Some(layout)
+}
+
+/// Whether the compiler plugin's `version` does not read the property
+/// `maven.compiler.proc` yet, which it does from 3.13 on.
+fn is_before_the_property(version: &str) -> bool {
+    let mut parts = version.split(['.', '-']).map(|part| part.parse::<u32>().ok());
+    let (major, minor) = (parts.next().flatten(), parts.next().flatten());
+    major.zip(minor).is_some_and(|version| version < (3, 13))
 }
 
 /// One change to a build file: `text` in place of `range`.

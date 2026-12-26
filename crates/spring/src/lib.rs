@@ -50,7 +50,9 @@ mod extension_targets;
 mod facade;
 mod fields;
 pub mod free_members;
+mod formatters;
 mod function_types;
+mod generated_types;
 mod gradle;
 mod grammars;
 pub mod http_routes;
@@ -77,6 +79,7 @@ mod kotlin_server;
 mod kotlin_view;
 mod lambda_names;
 mod library_types;
+mod local_jars;
 mod lombok;
 mod lombok_config;
 mod lombok_members;
@@ -110,8 +113,8 @@ use std::time::SystemTime;
 use fg_extension::{
     AnalyzerFinding, AnalyzerRun, BuildProblem, BuildTask, BuildToolHandle, CURRENT_SCHEMA_VERSION, CallTarget,
     Capability, CodeGeneration, CommandSpec, ConfigProperty, Contributions, CoverageReport, DebugAttach, DebugTarget,
-    DebugVariablePath, DocStub, ExceptionChoice, Extension, ExtensionManifest, FreeMember, HttpRoute, ImportCandidate,
-    ImportEdit, InstalledRuntime, LanguageId, MemberStep, MemberView, ProfileRequest, ProjectFix, ProjectRelease,
+    DebugHeldField, DebugVariablePath, DocStub, ExceptionChoice, Extension, ExtensionManifest, FreeMember, HttpRoute, ImportCandidate,
+    ImportEdit, InstalledRuntime, LanguageId, MemberStep, MemberView, ProfileRequest, FetchText, LibrarySearch, ProjectFix, ProjectRelease,
     ReceiverType, ResolvedServerStart, RunSpec, RunTarget, ScaffoldSpec, ServerCommand, ServerStartContext, Snippet,
     TakenLambda, TestCase, TestFailureLocation, TypeDeclaration, TypeFields, TypeLibrary, TypeMember,
 };
@@ -124,7 +127,7 @@ use installed_jdks::{
     scan_installed_runtimes,
 };
 pub(crate) use java_debugger::jdwp_agent;
-use java_debugger::{java_debug_address, java_debug_attach_arguments, java_debug_log_message};
+use java_debugger::{java_debug_address, java_debug_project, java_debug_attach_arguments, java_debug_log_message};
 pub(crate) use jdtls::FAVORITE_STATIC_MEMBERS;
 use jdtls::{resolve_jdtls, resolve_jdtls_java};
 use kotlin_server::resolve_kotlin_ls;
@@ -237,6 +240,7 @@ impl Extension for SpringExtension {
             DebugTarget::Program(run) => run::debug_command(tool_id, project_root, run, port),
             DebugTarget::Tests(filter) => build_tools::debug_test_command(tool_id, project_root, Some(filter), port),
             DebugTarget::AllTests => build_tools::debug_test_command(tool_id, project_root, None, port),
+            DebugTarget::Task(_) => None,
         }
     }
 
@@ -261,10 +265,7 @@ impl Extension for SpringExtension {
         tool_id: &str,
         project_root: &Path,
     ) -> Option<Result<CoverageReport, String>> {
-        // Coverage exists for Maven only — JaCoCo invoked as a bare plugin
-        // goal, which Gradle has no equivalent of without editing the
-        // project's own build script.
-        (tool_id == MAVEN).then(|| coverage::results(project_root))
+        coverage::results(tool_id, project_root)
     }
 
     fn test_results(&self, tool_id: &str, project_root: &Path) -> Vec<TestCase> {
@@ -311,6 +312,14 @@ impl Extension for SpringExtension {
         let mut targets = main_entry::main_entries(tree, source, language_id, &file_stem);
         targets.extend(test_entry::test_targets(tree, source, language_id));
         targets
+    }
+
+    fn task_targets(&self, file: &Path, source: &str) -> Vec<RunTarget> {
+        build_tools::task_targets(file, source)
+    }
+
+    fn with_project_settings(&self, project_root: &Path, command: CommandSpec) -> CommandSpec {
+        build_tools::with_project_settings(project_root, command)
     }
 
     fn file_test_filter(&self, _file: &Path, targets: &[RunTarget]) -> Option<String> {
@@ -515,6 +524,18 @@ impl Extension for SpringExtension {
         extension_targets::extension_targets(language_id, tree, source, byte)
     }
 
+    fn argument_name<'a>(&self, language_id: &str, argument: &'a str) -> Option<&'a str> {
+        call_targets::argument_name(language_id, argument)
+    }
+
+    fn is_misread(&self, language_id: &str, source: &str, error: std::ops::Range<usize>) -> bool {
+        language_id == KOTLIN && kotlin_grammar::is_misread(source, error)
+    }
+
+    fn is_made_by_the_build(&self, _language_id: &str, path: &Path, qualified_name: &str) -> bool {
+        generated_types::is_made_by_the_build(path, qualified_name)
+    }
+
     fn parameter_text(&self, language_id: &str, type_text: &str, name: &str) -> Option<String> {
         call_targets::parameter_text(language_id, type_text, name)
     }
@@ -599,6 +620,14 @@ impl Extension for SpringExtension {
         missing_dependency::fixes(language_id, file, source, byte)
     }
 
+    fn library_search(&self, language_id: &str, _project_root: &Path, file: &Path, source: &str, byte: usize) -> Option<LibrarySearch> {
+        missing_dependency::search(language_id, file, source, byte)
+    }
+
+    fn found_libraries(&self, search: &LibrarySearch, fetch: &FetchText) -> Result<Vec<ProjectFix>, String> {
+        missing_dependency::found(search, fetch)
+    }
+
     fn failed_build_fixes(&self, _tool_id: &str, project_root: &Path, problems: &[BuildProblem]) -> Vec<ProjectFix> {
         unprocessed_lombok::fixes(project_root, problems)
     }
@@ -625,6 +654,10 @@ impl Extension for SpringExtension {
         imports::import_edit(tree, source, language_id, qualified_name)
     }
 
+    fn formatter(&self, language_id: &str, project_root: &Path, file: &Path) -> Option<Result<CommandSpec, String>> {
+        formatters::formatter(language_id, project_root, file)
+    }
+
     fn new_file_template(&self, language_id: &str, project_root: &Path, file_path: &Path) -> Option<String> {
         boilerplate::generate(language_id, project_root, file_path)
     }
@@ -633,12 +666,24 @@ impl Extension for SpringExtension {
         (adapter_id == "java").then(|| java_debug_address(answer)).flatten()
     }
 
+    fn debug_project_of(&self, adapter_id: &str, answer: &str, file: &Path) -> Option<String> {
+        (adapter_id == "java").then(|| java_debug_project(answer, file)).flatten()
+    }
+
     fn debug_attach_arguments(&self, adapter_id: &str, attach: &DebugAttach) -> Option<String> {
         (adapter_id == "java").then(|| java_debug_attach_arguments(attach))
     }
 
     fn debug_exception_settings(&self, adapter_id: &str, chosen: &ExceptionChoice) -> Option<ServerCommand> {
         (adapter_id == "java").then(|| debug_exceptions::settings(chosen))
+    }
+
+    fn debug_static_settings(&self, adapter_id: &str, chosen: &ExceptionChoice, shown: bool) -> Option<ServerCommand> {
+        (adapter_id == "java").then(|| debug_exceptions::static_settings(chosen, shown))
+    }
+
+    fn debug_held_field(&self, language_id: &str, kind: &str) -> Option<DebugHeldField> {
+        debug_variables::held_field(language_id, kind)
     }
 
     fn debug_log_message(&self, adapter_id: &str, message: &str) -> Option<String> {

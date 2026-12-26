@@ -124,3 +124,20 @@ fn nothing_is_offered_where_lombok_runs() {
         assert!(!offered(&[("build.gradle", script)], SOURCE, None, 26), "{script}");
     }
 }
+
+/// The property `maven.compiler.proc` does nothing before version 3.13 of the
+/// plugin.
+#[test]
+fn a_property_the_plugin_does_not_read_yet_turns_nothing_on() {
+    let with = |property: &str, version: &str| {
+        pom(&format!(
+            "  <properties>\n    <maven.compiler.proc>{property}</maven.compiler.proc>\n  </properties>\n{LOMBOK_DEPENDENCY}  <build>\n    <plugins>\n      <plugin>\n        <artifactId>maven-compiler-plugin</artifactId>\n{version}      </plugin>\n    </plugins>\n  </build>\n"
+        ))
+    };
+    let stated = |version: &str| format!("        <version>{version}</version>\n");
+    let unread = with("full", &stated("3.11.0"));
+    assert!(fixed(&[("pom.xml", &unread)], SOURCE, "pom.xml").contains("<proc>full</proc>"));
+    for read in [with("full", &stated("3.13.0")), with("full", ""), with("none", &stated("3.11.0")), with("full", &stated("${plugin}"))] {
+        assert!(fix_in(&[("pom.xml", &read)], SOURCE, None, 26).1.is_none(), "{read}");
+    }
+}

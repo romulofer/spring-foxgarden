@@ -161,3 +161,42 @@ fn a_varargs_parameter_is_part_of_the_signature() {
         [("String".to_string(), "fmt".to_string()), ("Object...".to_string(), "args".to_string())]
     );
 }
+
+#[test]
+fn parameters_read_off_the_text_are_those_of_the_tree() {
+    let lists = [
+        "()", "( )", "(String name, int count)", "(int a,int b)", "(Map<String, List<Order>> all, int[][] rows)", "(int a[])",
+        "(final String name)", "(@NotNull String name)", "(String... names)", "(java.util.List<? extends Order> orders)",
+        "(Order this, int a)", "(String name /* whose */)", "(String\n name)", "(Ação ação)", "(int  a , String b)", "(int a, )",
+        "(int)", "(Map<String, int a)", "(Map <String, Order> all)",
+    ];
+    for list in lists {
+        let source = format!("class A {{ void f{list} {{ }} }}");
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&tree_sitter_java::LANGUAGE.into()).unwrap();
+        let tree = parser.parse(&source, None).unwrap();
+        let start = source.find('(').unwrap();
+        let mut node = tree.root_node().descendant_for_byte_range(start, start + 1).unwrap();
+        while node.kind() != "formal_parameters" {
+            let Some(parent) = node.parent() else { break };
+            node = parent;
+        }
+        if node.kind() != "formal_parameters" || node.has_error() {
+            continue;
+        }
+        let mut cursor = node.walk();
+        let by_node: Vec<(String, String)> = node
+            .children(&mut cursor)
+            .filter_map(|param| match param.kind() {
+                "formal_parameter" => formal_parameter(param, &source),
+                "spread_parameter" => spread_parameter(param, &source),
+                _ => None,
+            })
+            .collect();
+        if let Some(plain) = plain_parameters(&source[node.byte_range()]) {
+            assert_eq!(plain, by_node, "{list}");
+        }
+        assert_eq!(parameters(node, &source), by_node, "{list}");
+    }
+    assert_eq!(plain_parameters("(String name, int count)").map(|plain| plain.len()), Some(2));
+}

@@ -15,7 +15,7 @@ fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
 /// if it is not multiplatform.
 fn targets_of_shared(files: &[(&str, &str)]) -> Option<Vec<&'static str>> {
     let dir = project(files);
-    let build = multiplatform_build(dir.path(), &dir.path().join("shared"))?;
+    let build = BuildLogic::new(dir.path()).multiplatform_build(&dir.path().join("shared"))?;
     Some(["jvm(", "js {", "iosArm64(", "iosX64(", "linuxX64("].into_iter().filter(|call| build.contains(call)).collect())
 }
 
@@ -150,7 +150,7 @@ fn only_the_modules_of_an_included_build_that_make_plugins_are_read() {
         ("library/plugin/build.gradle.kts", "plugins { `java-gradle-plugin` }\n"),
         ("library/plugin/src/main/kotlin/Plugin.kt", "fun plugin() {}\n"),
     ]);
-    let names: Vec<String> = parts_of(dir.path(), &builds_of(dir.path()))
+    let names: Vec<String> = parts_of(dir.path(), &builds_of(dir.path()), &[])
         .into_iter()
         .filter_map(|part| match part.used_by {
             Use::Name(name) => Some(name),
@@ -173,4 +173,32 @@ fn the_builds_the_logic_is_in_are_told_from_the_modules() {
     let logic = BuildLogic::new(dir.path());
     let is_other = |name: &str| logic.is_other_build(&dir.path().join(name));
     assert_eq!(["gradle/build-logic", "buildSrc", "gradle", "shared"].map(is_other), [true, true, false, false]);
+}
+
+/// JetBrains' own project wizard calls the plugin `kotlinMultiplatform`.
+#[test]
+fn the_plugin_is_known_by_its_name_in_the_version_catalog() {
+    let is_multiplatform = |catalog: &str, plugins: &str| {
+        let dir = project(&[("gradle/libs.versions.toml", catalog), ("shared/build.gradle.kts", &format!("plugins {{\n    {plugins}\n}}\n"))]);
+        BuildLogic::new(dir.path()).names_multiplatform(&dir.path().join("shared"))
+    };
+    let named = |alias: &str| format!("[plugins]\n{alias} = {{ id = \"org.jetbrains.kotlin.multiplatform\", version.ref = \"kotlin\" }}\n");
+    assert!(is_multiplatform(&named("kotlinMultiplatform"), "alias(libs.plugins.kotlinMultiplatform)"));
+    assert!(is_multiplatform(&named("kmp"), "alias(libs.plugins.kmp)"));
+    assert!(is_multiplatform("", "alias(libs.plugins.kotlin.multiplatform)"), "a catalog that is not read");
+    assert!(is_multiplatform("", "id 'org.jetbrains.kotlin.multiplatform'"));
+
+    assert!(!is_multiplatform(&named("kmp"), "alias(libs.plugins.kmp) apply false"));
+    let compose = "[plugins]\ncomposeMultiplatform = { id = \"org.jetbrains.compose\", version = \"1\" }\n";
+    assert!(!is_multiplatform(compose, "kotlin(\"jvm\")\n    alias(libs.plugins.composeMultiplatform)"));
+    assert!(!is_multiplatform("", "kotlin(\"jvm\")\n    alias(libs.plugins.compose.multiplatform)"));
+}
+
+#[test]
+fn a_module_has_the_path_gradle_calls_it_by() {
+    let dir = project(&[("settings.gradle.kts", "includeBuild(\"gradle/logic\")\n"), ("gradle/logic/plugins/build.gradle.kts", "")]);
+    let logic = BuildLogic::new(dir.path());
+    let path = |name: &str| logic.project_path(&dir.path().join(name)).unwrap();
+    assert_eq!([path(""), path("shared"), path("libs/core"), path("gradle/logic/plugins")], ["", ":shared", ":libs:core", ":logic:plugins"]);
+    assert_eq!(logic.project_path(Path::new("/elsewhere")), None);
 }

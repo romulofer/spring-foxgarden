@@ -47,11 +47,23 @@ pub(super) fn java_debug_address(answer: &str) -> Option<DebugAdapterAddress> {
     Some(DebugAdapterAddress { port, greeting: format!("JavaDebug-Auth: {token}\r\n\r\n") })
 }
 
-/// The `attach` arguments java-debug takes. No `projectName`: the name jdt.ls
-/// gave a project is its artifact's or module's, which the editor does not
-/// know, and without one java-debug looks sources up in every project.
+/// The name jdt.ls gave the project that `file` is a source of, by its `answer`:
+/// `{"data": [{"path", "projectName"}]}`, one for each source folder. `None`
+/// where all are of one project: java-debug needs no name then.
+pub(super) fn java_debug_project(answer: &str, file: &Path) -> Option<String> {
+    let answer: serde_json::Value = serde_json::from_str(answer).ok()?;
+    let folders: Vec<(&Path, &str)> = answer.get("data")?.as_array()?.iter()
+        .filter_map(|folder| Some((Path::new(folder.get("path")?.as_str()?), folder.get("projectName")?.as_str()?)))
+        .collect();
+    let (_, name) = folders.iter().filter(|(path, _)| file.starts_with(path)).max_by_key(|(path, _)| path.components().count())?;
+    folders.iter().any(|(_, other)| other != name).then(|| name.to_string())
+}
+
+/// The `attach` arguments java-debug takes. It asks for the `projectName` only
+/// to evaluate something in a class that several projects have; without one it
+/// looks sources up in every project.
 pub(super) fn java_debug_attach_arguments(attach: &DebugAttach) -> String {
-    serde_json::json!({
+    let mut arguments = serde_json::json!({
         "type": "java",
         "request": "attach",
         "name": "FoxGarden",
@@ -61,8 +73,11 @@ pub(super) fn java_debug_attach_arguments(attach: &DebugAttach) -> String {
         // What compiled Kotlin calls to check its parameters: a step into a
         // function would end in there.
         "stepFilters": { "skipClasses": ["kotlin.jvm.internal.*"] },
-    })
-    .to_string()
+    });
+    if let Some(project) = &attach.project {
+        arguments["projectName"] = project.as_str().into();
+    }
+    arguments.to_string()
 }
 
 /// The JVM option that makes a program connect to a debugger on

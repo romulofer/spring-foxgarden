@@ -4,7 +4,7 @@ use super::*;
 /// step with a `/` between, after a `=` when the first is an expression.
 fn shown(path: DebugVariablePath) -> String {
     let names: Vec<String> = path.steps.iter().map(|step| step.names.join("/")).collect();
-    format!("{}{}", if path.is_evaluated { "= " } else { "" }, names.join("."))
+    format!("{}{}", shown_start(path.start), names.join("."))
 }
 
 /// The path of the variable at `|` in `source`, with the program paused on the
@@ -201,7 +201,7 @@ fn what_an_inner_object_may_have_inherited_is_told_from_what_is_around_it() {
     let paused = source.find("print").unwrap();
     for (name, written) in [("size +", "size"), ("order);", "order")] {
         let path = debug_variable_path(crate::JAVA, &tree, source, source.find(name).unwrap(), paused).unwrap();
-        assert_eq!((path.steps[1].written.as_str(), path.steps[1].unless_beside.as_deref()), (written, Some(written)));
+        assert_eq!((path.steps[1].written.as_str(), path.steps[1].unless_beside.as_slice()), (written, [written.to_string()].as_slice()));
     }
 }
 
@@ -223,4 +223,34 @@ fn each_language_is_read_by_its_own_grammar() {
     let path_in = |language: &str| debug_variable_path(language, &tree, source, byte, byte);
     assert_eq!(path_in(crate::KOTLIN), Some(DebugVariablePath::listed(["order"])));
     assert_eq!(path_in("python"), None);
+}
+
+/// How a test writes where a path starts.
+pub(crate) fn shown_start(start: DebugVariableStart) -> &'static str {
+    match start {
+        DebugVariableStart::Listed => "",
+        DebugVariableStart::Evaluated => "= ",
+        DebugVariableStart::Static => "static ",
+    }
+}
+
+#[test]
+fn a_static_field_from_another_file_is_looked_for_in_the_paused_class() {
+    let in_shop = |modifier: &str, name: &str| {
+        path_at(&format!("class Shop extends Base {{\n  {modifier} void sell() {{\n    print({name}); // paused\n  }}\n}}\n"))
+    };
+    assert_eq!(in_shop("", "|LIMIT").as_deref(), Some("static LIMIT"));
+    assert_eq!(in_shop("", "|count").as_deref(), Some("this.count"));
+    assert_eq!(in_shop("static", "|count").as_deref(), Some("static count"));
+    assert_eq!(in_shop("static", "|count.size").as_deref(), Some("static count"));
+    assert_eq!(in_shop("static", "|Status.ACTIVE"), None);
+}
+
+#[test]
+fn a_changing_variable_shared_with_a_lambda_is_in_a_field() {
+    let held = |is_plain| Some(DebugHeldField { name: "element".to_string(), is_plain });
+    assert_eq!(held_field(crate::KOTLIN, "Ref$IntRef"), held(true));
+    assert_eq!(held_field(crate::KOTLIN, "kotlin.jvm.internal.Ref$ObjectRef"), held(false), "whose toString() is the program's");
+    assert_eq!(held_field(crate::KOTLIN, "int"), None);
+    assert_eq!(held_field(crate::JAVA, "Ref$IntRef"), None);
 }

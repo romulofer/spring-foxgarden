@@ -42,6 +42,9 @@ fn fixes_for(problems: &[BuildProblem], is_processing: Option<bool>, compiler: O
     let fix = problems.iter().find(is_java).and_then(|problem| {
         let build_file = module_build_file(problem.path.parent()?)?;
         let build = Build::around(&build_file, &std::fs::read_to_string(&build_file).ok()?)?;
+        if build.is_multiplatform() {
+            return None;
+        }
         let is_off = is_processing.is_none() && compiler.is_some_and(|major| major >= PROCESSING_OFF_BY_DEFAULT);
         let (at, cause) = cause(&build, is_off)?;
         let file = build.dirs[at].join(build_file.file_name()?);
@@ -60,6 +63,7 @@ fn fixes_for(problems: &[BuildProblem], is_processing: Option<bool>, compiler: O
             id: FIX_ID.to_string(),
             title: vec![LocalizedText::new("en-US", &english), LocalizedText::new("pt-BR", &portuguese)],
             file: Some(file),
+            also: Vec::new(),
             import: None,
         })
     });

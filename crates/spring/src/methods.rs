@@ -141,6 +141,9 @@ pub(crate) fn method_signature(node: Node, source: &str) -> Option<MethodSignatu
 /// The type and name of each parameter in `list`, a method's or a
 /// constructor's.
 pub(crate) fn parameters(list: Node, source: &str) -> Vec<(String, String)> {
+    if let Some(plain) = plain_parameters(&source[list.byte_range()]) {
+        return plain;
+    }
     let mut cursor = list.walk();
     let parameter = |param: Node| match param.kind() {
         "formal_parameter" => formal_parameter(param, source),
@@ -148,6 +151,43 @@ pub(crate) fn parameters(list: Node, source: &str) -> Vec<(String, String)> {
         _ => None,
     };
     list.children(&mut cursor).filter_map(parameter).collect()
+}
+
+/// The parameters `list` writes, read off its text: `(String name, int count)`.
+/// Going through its nodes takes ten times as long, and a word's popup asks for
+/// those of every method around it. `None` where one has more to it than a type
+/// and a name.
+fn plain_parameters(list: &str) -> Option<Vec<(String, String)>> {
+    let inner = list.strip_prefix('(')?.strip_suffix(')')?;
+    let is_plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b' ' | b',' | b'<' | b'>' | b'?' | b'.' | b'[' | b']');
+    if !inner.bytes().all(is_plain) || inner.contains("...") {
+        return None;
+    }
+    if inner.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let mut parameters = Vec::new();
+    let (mut depth, mut start) = (0usize, 0);
+    for (at, b) in inner.bytes().chain(*b",").enumerate() {
+        match b {
+            b'<' => depth += 1,
+            b'>' => depth = depth.checked_sub(1)?,
+            b',' if depth == 0 => {
+                let (written, name) = inner[start..at].trim().rsplit_once(' ')?;
+                let written = written.trim_end();
+                let is_name = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
+                let is_whole = is_name && !written.is_empty() && !written.ends_with(['.', '<', ',', '?', '[']);
+                // `final` is no part of the type; `this` is no parameter.
+                if !is_whole || name == "this" || written == "final" || written.starts_with("final ") {
+                    return None;
+                }
+                parameters.push((written.to_string(), name.to_string()));
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(parameters)
 }
 
 pub(crate) fn formal_parameter(param: Node, source: &str) -> Option<(String, String)> {
@@ -214,7 +254,7 @@ fn methods_without(tree: &Tree, source: &str, type_name: &str, hidden: &[&str]) 
     // A hidden one still keeps Lombok from adding its own.
     let (nodes, written): (Vec<Node>, Vec<MethodSignature>) =
         members.into_iter().filter_map(|member| Some((member, method_signature(member, source)?))).unzip();
-    let generated = generated_methods(tree, source, type_name, &written)
+    let generated = generated_methods(tree, source, type_name, || written.clone())
         .into_iter()
         .filter(|method| !hidden.iter().any(|modifier| method.has_modifier(modifier)))
         .map(|generated| generated.method);

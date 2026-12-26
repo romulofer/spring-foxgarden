@@ -84,7 +84,10 @@ fn package_of(source: &str) -> &str {
 /// What a variable of compiled Kotlin is shown as: those of an inlined function
 /// (`element$iv$iv`) and the marks of one (`$i$f$map`) are the compiler's, and
 /// `$this$toDto` is what `toDto` extends. `$limit` is what a lambda has of the
-/// function around it.
+/// function around it. What `this` is in a lambda is `this@apply`, by the
+/// function it is given to, where it was compiled into a function of its own
+/// (`$this$apply`, in a lambda in that one `$this_apply`), else only
+/// [`LAMBDAS_THIS`].
 pub fn variable_name(language_id: &str, name: &str) -> Option<String> {
     if language_id != crate::KOTLIN {
         return None;
@@ -93,11 +96,17 @@ pub fn variable_name(language_id: &str, name: &str) -> Option<String> {
         return Some(String::new());
     }
     let made_from = name.strip_prefix('$')?;
-    match made_from.strip_prefix("this$") {
+    if made_from.starts_with("this$") && made_from.contains("_u24lambda_u24") {
+        return Some(LAMBDAS_THIS.to_string());
+    }
+    match made_from.strip_prefix("this$").or_else(|| made_from.strip_prefix("this_")) {
         Some(function) => (!function.contains('$')).then(|| format!("this@{function}")),
         None => (!made_from.contains('$')).then(|| made_from.to_string()),
     }
 }
+
+/// What `this` is in a lambda compiled into the function around it.
+pub(crate) const LAMBDAS_THIS: &str = "this@lambda";
 
 #[cfg(test)]
 #[path = "debug_stand_in_test.rs"]

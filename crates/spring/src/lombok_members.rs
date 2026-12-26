@@ -108,10 +108,17 @@ struct Lombok<'a> {
 
 /// The methods Lombok adds to `type_name`, which has the `declared` ones: none
 /// takes the place of one of these. A builder may be a type Lombok adds itself.
-pub(crate) fn generated_methods(tree: &Tree, source: &str, type_name: &str, declared: &[MethodSignature]) -> Vec<Generated> {
+/// `declared` is asked only in a file that uses Lombok.
+pub(crate) fn generated_methods(
+    tree: &Tree,
+    source: &str,
+    type_name: &str,
+    declared: impl FnOnce() -> Vec<MethodSignature>,
+) -> Vec<Generated> {
     let Some(lombok) = Lombok::of(tree, source) else {
         return Vec::new();
     };
+    let declared = &declared();
     let mut methods = Vec::new();
     if let Some(type_node) = JAVA_TYPES.find(tree, source, type_name) {
         methods.extend(lombok.accessors(type_node, declared));
