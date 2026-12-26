@@ -25,7 +25,7 @@ fn maven_program_prefers_a_real_mvnw_over_the_bare_binary() {
 #[test]
 fn maven_program_falls_back_to_the_bare_binary_with_no_wrapper_present() {
     let dir = tempfile::tempdir().unwrap();
-    assert_eq!(maven_program(dir.path()), PathBuf::from("mvn"));
+    assert_eq!(maven_program(dir.path()), PathBuf::from(MAVEN_ON_PATH));
 }
 
 #[cfg(not(windows))]
@@ -48,7 +48,7 @@ fn maven_program_for_module_does_not_look_past_the_last_pom() {
     std::fs::create_dir(&project).unwrap();
     std::fs::write(project.join("pom.xml"), "<project/>").unwrap();
     std::fs::write(dir.path().join("mvnw"), "#!/bin/sh\n").unwrap();
-    assert_eq!(maven_program_for_module(&project), PathBuf::from("mvn"));
+    assert_eq!(maven_program_for_module(&project), PathBuf::from(MAVEN_ON_PATH));
 }
 
 #[cfg(windows)]
@@ -63,7 +63,7 @@ fn maven_program_prefers_a_real_mvnw_cmd_over_the_bare_binary() {
 #[test]
 fn maven_program_falls_back_to_the_bare_binary_with_no_wrapper_present() {
     let dir = tempfile::tempdir().unwrap();
-    assert_eq!(maven_program(dir.path()), PathBuf::from("mvn"));
+    assert_eq!(maven_program(dir.path()), PathBuf::from(MAVEN_ON_PATH));
 }
 
 #[cfg(windows)]
@@ -76,7 +76,7 @@ fn maven_program_ignores_a_unix_only_mvnw_with_no_cmd_counterpart() {
     // back to the bare `mvn` on PATH instead of trying it.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("mvnw"), "#!/bin/sh\n").unwrap();
-    assert_eq!(maven_program(dir.path()), PathBuf::from("mvn"));
+    assert_eq!(maven_program(dir.path()), PathBuf::from(MAVEN_ON_PATH));
 }
 
 // --- Maven: real `mvn -B compile` output against a deliberately broken

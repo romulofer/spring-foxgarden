@@ -5,6 +5,9 @@ use std::process::Command;
 
 use fg_extension::InstalledRuntime;
 
+/// The launcher in a JDK's `bin`.
+pub(crate) const JAVA: &str = if cfg!(windows) { "java.exe" } else { "java" };
+
 pub(super) fn java_command(java_home: &str) -> PathBuf {
     let home = if java_home.trim().is_empty() {
         std::env::var_os("JAVA_HOME").map(PathBuf::from)
@@ -12,7 +15,7 @@ pub(super) fn java_command(java_home: &str) -> PathBuf {
         Some(PathBuf::from(java_home.trim()))
     };
     match home {
-        Some(home) => home.join("bin").join("java"),
+        Some(home) => home.join("bin").join(JAVA),
         None => PathBuf::from("java"),
     }
 }
@@ -132,9 +135,9 @@ pub(super) fn execution_environment_name(major: u32) -> String {
 pub(super) fn java_on_path() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
-        .map(|dir| dir.join("java"))
+        .map(|dir| dir.join(JAVA))
         .find(|candidate| candidate.is_file())
-        .and_then(|candidate| std::fs::canonicalize(candidate).ok())
+        .and_then(|candidate| fg_extension::real_path(&candidate).ok())
 }
 
 fn jdk_search_roots() -> Vec<PathBuf> {
@@ -170,7 +173,7 @@ fn jdk_search_roots() -> Vec<PathBuf> {
 fn java_home_at(dir: &Path) -> Option<PathBuf> {
     [dir.to_path_buf(), dir.join("Contents").join("Home")]
         .into_iter()
-        .find(|home| home.join("bin").join("java").is_file())
+        .find(|home| home.join("bin").join(JAVA).is_file())
 }
 
 pub(super) fn version_hint(name: &str) -> u32 {
@@ -210,10 +213,10 @@ pub(super) fn jdk_home_candidates(
     candidates
         .iter()
         .filter_map(|candidate| java_home_at(candidate))
-        .filter(|home| seen.insert(std::fs::canonicalize(home).unwrap_or_else(|_| home.clone())))
+        .filter(|home| seen.insert(fg_extension::real_path(home).unwrap_or_else(|_| home.clone())))
         .collect()
 }
 
 fn java_major_at(home: &Path) -> Option<u32> {
-    detect_major_version_at(&home.join("bin").join("java")).ok()
+    detect_major_version_at(&home.join("bin").join(JAVA)).ok()
 }

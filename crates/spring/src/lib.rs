@@ -181,7 +181,7 @@ impl Extension for SpringExtension {
         if runtime_id != JDK {
             return Err(format!("unknown runtime {runtime_id}"));
         }
-        let major = detect_major_version_at(&home.join("bin").join("java"))?;
+        let major = detect_major_version_at(&home.join("bin").join(installed_jdks::JAVA))?;
         Ok(jdk_install(home.to_path_buf(), major))
     }
 
@@ -202,6 +202,7 @@ impl Extension for SpringExtension {
     fn check_server_prerequisites(&self, server_id: &str) -> Result<(), String> {
         match server_id {
             JDTLS => resolve_jdtls_java("").map(|_| ()),
+            KOTLIN_LANGUAGE_SERVER => kotlin_server::jdk_for_the_server().map(|_| ()),
             _ => Ok(()),
         }
     }

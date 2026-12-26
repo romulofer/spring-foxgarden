@@ -38,6 +38,11 @@ pub fn contributions() -> Vec<BuildToolContribution> {
     ]
 }
 
+/// The names the tools have on `PATH`. On Windows both are scripts, and
+/// starting a program by its bare name finds only an `.exe`.
+pub(crate) const MAVEN_ON_PATH: &str = if cfg!(windows) { "mvn.cmd" } else { "mvn" };
+pub(crate) const GRADLE_ON_PATH: &str = if cfg!(windows) { "gradle.bat" } else { "gradle" };
+
 /// Prefers a project-pinned `mvnw`/`mvnw.cmd` over a bare `mvn` on `PATH`,
 /// mirroring `gradle_program`'s own "prefer what the project actually
 /// specifies" wrapper-first choice. The wrapper matters for more than the
@@ -45,7 +50,7 @@ pub fn contributions() -> Vec<BuildToolContribution> {
 /// the login shell's `PATH` (sdkman, asdf), so a bare `mvn` may not be found
 /// at all while the project's own `mvnw` always is.
 pub(crate) fn maven_program(project_root: &Path) -> PathBuf {
-    maven_wrapper(project_root).unwrap_or_else(|| PathBuf::from("mvn"))
+    maven_wrapper(project_root).unwrap_or_else(|| PathBuf::from(MAVEN_ON_PATH))
 }
 
 /// The wrapper for `module_root` in a Maven build: `module_root`'s own, or
@@ -57,7 +62,7 @@ pub(crate) fn maven_program_for_module(module_root: &Path) -> PathBuf {
         .ancestors()
         .take_while(|dir| dir.join("pom.xml").is_file())
         .find_map(maven_wrapper)
-        .unwrap_or_else(|| PathBuf::from("mvn"))
+        .unwrap_or_else(|| PathBuf::from(MAVEN_ON_PATH))
 }
 
 /// `dir`'s own `mvnw`/`mvnw.cmd`, if it has one. Two platform-gated bodies,
@@ -89,7 +94,7 @@ pub(crate) fn gradle_program(project_root: &Path) -> PathBuf {
     if wrapper.is_file() {
         wrapper
     } else {
-        PathBuf::from("gradle")
+        PathBuf::from(GRADLE_ON_PATH)
     }
 }
 
@@ -99,7 +104,7 @@ pub(crate) fn gradle_program(project_root: &Path) -> PathBuf {
     if wrapper.is_file() {
         wrapper
     } else {
-        PathBuf::from("gradle")
+        PathBuf::from(GRADLE_ON_PATH)
     }
 }
 

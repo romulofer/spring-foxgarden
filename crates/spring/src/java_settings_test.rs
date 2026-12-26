@@ -80,7 +80,7 @@ fn every_setting_is_read_from_the_project_file() {
     let dir = project(&format!(
         r#"{{"java.jdk": "{}", "java.language_level": "17", "java.annotation_processing": "off",
             "java.processor_path": "libs/gen.jar", "java.processor_options": "-Aa=1 'b=x y'"}}"#,
-        jdk.path().display()
+        jdk.path().display().to_string().replace('\\', "\\\\")
     ));
     assert_eq!(
         JavaSettings::load(dir.path()),
@@ -162,7 +162,8 @@ fn processing_is_asked_for_in_full_only_from_a_javac_that_knows_the_word() {
 
 #[test]
 fn mavens_extension_is_told_of_jars_and_options() {
-    let dir = project(r#"{"java.processor_path": "a.jar:folder:gone.jar", "java.processor_options": "a=1 'b=two words'"}"#);
+    let path = if cfg!(windows) { "a.jar;folder;gone.jar" } else { "a.jar:folder:gone.jar" };
+    let dir = project(&format!(r#"{{"java.processor_path": "{path}", "java.processor_options": "a=1 'b=two words'"}}"#));
     let jar = dir.path().join("a.jar");
     std::fs::write(&jar, "").unwrap();
     std::fs::create_dir(dir.path().join("folder")).unwrap();

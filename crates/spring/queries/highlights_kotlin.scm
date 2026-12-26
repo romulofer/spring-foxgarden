@@ -76,6 +76,7 @@
 
 (string_literal) @string
 (multiline_string_literal) @string
+(interpolation) @embedded
 (character_literal) @string
 
 (class_declaration name: (identifier) @type)

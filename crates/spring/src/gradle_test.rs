@@ -14,7 +14,7 @@ fn gradle_command_prefers_a_real_gradlew_over_the_bare_binary() {
 fn gradle_command_falls_back_to_the_bare_binary_with_no_wrapper_present() {
     let dir = tempfile::tempdir().unwrap();
     let cmd = gradle_command(dir.path());
-    assert_eq!(cmd.get_program(), "gradle");
+    assert_eq!(cmd.get_program(), crate::build_tools::GRADLE_ON_PATH);
 }
 
 #[cfg(windows)]
@@ -31,7 +31,7 @@ fn gradle_command_prefers_a_real_gradlew_bat_over_the_bare_binary() {
 fn gradle_command_falls_back_to_the_bare_binary_with_no_wrapper_present() {
     let dir = tempfile::tempdir().unwrap();
     let cmd = gradle_command(dir.path());
-    assert_eq!(cmd.get_program(), "gradle");
+    assert_eq!(cmd.get_program(), crate::build_tools::GRADLE_ON_PATH);
 }
 
 #[cfg(windows)]
@@ -40,7 +40,7 @@ fn gradle_command_ignores_a_unix_only_gradlew_with_no_bat_counterpart() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("gradlew"), "#!/bin/sh\n").unwrap();
     let cmd = gradle_command(dir.path());
-    assert_eq!(cmd.get_program(), "gradle");
+    assert_eq!(cmd.get_program(), crate::build_tools::GRADLE_ON_PATH);
 }
 
 /// Real output captured this session running `gradle_classpaths`

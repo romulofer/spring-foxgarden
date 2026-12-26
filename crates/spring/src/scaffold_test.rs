@@ -315,3 +315,42 @@ fn only_the_gradle_scaffolds_carry_the_no_wrapper_note_in_both_languages() {
         }
     }
 }
+
+/// With the `mvn`, `gradle` and JDK of this computer, whichever they are: a
+/// pinned compiler may not run on a JDK newer than itself. Gradle asks for a JDK
+/// of the very release, so only the installed ones are tried with it.
+#[test]
+#[ignore = "needs mvn, gradle, JDK 17 and 21, and the network"]
+fn a_real_build_compiles_every_new_project() {
+    let builds: Vec<_> = contributions()
+        .into_iter()
+        .flat_map(|scaffold| {
+            let releases: &[u32] = if scaffold.build_tool_id == GRADLE { &[17, 21] } else { &JAVA_RELEASES };
+            releases.iter().map(move |release| (scaffold.build_tool_id.clone(), scaffold.language_id.clone(), *release)).collect::<Vec<_>>()
+        })
+        .collect();
+    // A few at once: each takes a JVM or two.
+    for builds in builds.chunks(4) {
+        std::thread::scope(|scope| builds.iter().for_each(|(tool, language, release)| {
+            scope.spawn(move || {
+                let spec = ScaffoldSpec {
+                    namespace: "com.example".to_string(),
+                    runtime_version: Some(*release),
+                    build_tool_id: tool.clone(),
+                    language_id: language.clone(),
+                    ..sample()
+                };
+                let dir = tempfile::tempdir().unwrap();
+                for (path, content) in files_for(&spec) {
+                    let path = dir.path().join(path);
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, content).unwrap();
+                }
+                let command = crate::build_tools::command(tool, dir.path(), fg_extension::BuildTask::Compile).expect("both tools compile");
+                let output = command.to_command().output().expect("the tool is on PATH");
+                let said = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success(), "{tool} {language:?} {release}: {said}");
+            });
+        }));
+    }
+}

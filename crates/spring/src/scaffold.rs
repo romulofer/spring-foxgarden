@@ -107,13 +107,13 @@ fn main_java(spec: &ScaffoldSpec) -> String {
 }
 
 const GITIGNORE: &str = "target/\n*.class\n.idea/\n*.iml\n";
-const GRADLE_GITIGNORE: &str = "build/\n.gradle/\n*.class\n.idea/\n*.iml\n";
+const GRADLE_GITIGNORE: &str = "build/\n.gradle/\n.kotlin/\n*.class\n.idea/\n*.iml\n";
 
 /// The Kotlin release pinned across every generated Kotlin build file — a
 /// real, resolvable Maven Central coordinate for both `kotlin-stdlib` and
 /// the `kotlin-maven-plugin`/`kotlin("jvm")` Gradle plugin, so a scaffolded
 /// project builds without the user having to pick a version.
-const KOTLIN_VERSION: &str = "2.0.21";
+const KOTLIN_VERSION: &str = "2.4.21";
 
 /// Kotlin's `jvmTarget` (the Maven plugin's own accepted spelling): `"1.8"`
 /// for Java 8, the bare number otherwise. Unlike Gradle's `jvmToolchain`,

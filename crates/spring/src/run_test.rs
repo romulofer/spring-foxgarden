@@ -133,7 +133,7 @@ fn a_debugged_launch_dials_the_debugger_and_uses_the_projects_jdk() {
 
     assert_eq!(spec.args[0], "-agentlib:jdwp=transport=dt_socket,server=n,suspend=y,address=127.0.0.1:45871");
     assert_eq!(spec.args[1], "-Xmx128m");
-    assert_eq!(spec.program, jdk.path().join("bin").join("java"));
+    assert_eq!(spec.program, jdk.path().join("bin").join(crate::installed_jdks::JAVA));
 }
 
 #[test]

@@ -6,8 +6,12 @@
 //! Kotlin 2.4 on: not even `println` is known. So each project gets a folder with
 //! a script that prints the server's own `kotlin-stdlib` and the project's other
 //! jars.
+//!
+//! That compiler does not know the version of Java 25 either, and the server ends
+//! before it answers. It is started on another installed JDK then.
 
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -15,7 +19,8 @@ use std::time::{Duration, Instant};
 use fg_extension::{CommandSpec, ResolvedServerStart, ServerStartContext};
 
 use crate::build_tools::{GRADLE, MAVEN, gradle_program, maven_program};
-use crate::java_settings::JavaSettings;
+use crate::installed_jdks::installed_jdk_homes;
+use crate::java_settings::{JavaSettings, jdk_major};
 
 /// The starts told last, by the server's binary and the project. The editor asks
 /// on every frame, and telling one reads the project's files.
@@ -25,6 +30,9 @@ type ToldStarts = HashMap<(PathBuf, PathBuf), (Instant, ResolvedServerStart)>;
 
 const TOLD_FOR: Duration = Duration::from_secs(2);
 
+/// The releases of Java the server runs on.
+const JAVA_RELEASES: RangeInclusive<u32> = 11..=24;
+
 pub(super) fn resolve_kotlin_ls(ctx: &ServerStartContext) -> Result<ResolvedServerStart, String> {
     let binary = PathBuf::from(ctx.configured_binary.trim());
     let key = (binary.clone(), ctx.root().map(Path::to_path_buf).unwrap_or_default());
@@ -32,14 +40,37 @@ pub(super) fn resolve_kotlin_ls(ctx: &ServerStartContext) -> Result<ResolvedServ
     if let Some((_, start)) = told.get(&key).filter(|(at, _)| at.elapsed() < TOLD_FOR) {
         return Ok(start.clone());
     }
-    let start = start_of(binary, ctx.root());
+    let start = start_of(binary, ctx.root(), jdk_for_the_server()?);
     told.insert(key, (Instant::now(), start.clone()));
     Ok(start)
 }
 
-fn start_of(binary: PathBuf, root: Option<&Path>) -> ResolvedServerStart {
+/// The JDK to start the server on: the user's own if it can be, else another one.
+/// `None` where none is known, which leaves it to the server's launcher.
+pub(super) fn jdk_for_the_server() -> Result<Option<PathBuf>, String> {
+    jdk_among(&installed_jdk_homes())
+}
+
+fn jdk_among(homes: &[PathBuf]) -> Result<Option<PathBuf>, String> {
+    let releases: Vec<Option<u32>> = homes.iter().map(|home| jdk_major(home)).collect();
+    let fits = releases.iter().position(|release| release.is_some_and(|release| JAVA_RELEASES.contains(&release)));
+    if let Some(at) = fits {
+        return Ok(Some(homes[at].clone()));
+    }
+    // One that does not tell its release may well be right.
+    if releases.is_empty() || releases.contains(&None) {
+        return Ok(None);
+    }
+    Err(format!(
+        "kotlin-language-server runs on Java {} to {} only, and no such JDK was found — install one, for example JDK 21, next to the others",
+        JAVA_RELEASES.start(),
+        JAVA_RELEASES.end()
+    ))
+}
+
+fn start_of(binary: PathBuf, root: Option<&Path>, jdk: Option<PathBuf>) -> ResolvedServerStart {
     let settings = root.map(JavaSettings::load).unwrap_or_default();
-    let env = match root.map(|root| write_configuration(&binary, root, &settings)) {
+    let mut env = match root.map(|root| write_configuration(&binary, root, &settings)) {
         Some(Ok(folder)) => vec![("XDG_CONFIG_HOME".to_string(), folder.display().to_string())],
         Some(Err(error)) => {
             eprintln!("kotlin-language-server's classpath: {error}");
@@ -47,13 +78,15 @@ fn start_of(binary: PathBuf, root: Option<&Path>) -> ResolvedServerStart {
         }
         None => Vec::new(),
     };
+    let restart_key = format!("{settings:?}{jdk:?}");
+    env.extend(jdk.map(|jdk| ("JAVA_HOME".to_string(), jdk.display().to_string())));
     ResolvedServerStart {
         binary,
         args: Vec::new(),
         env,
         initialization_options: Some("{}".to_string()),
         // The JDK the build runs on may add to the classpath.
-        restart_key: format!("{settings:?}"),
+        restart_key,
     }
 }
 
@@ -98,6 +131,13 @@ fn classpath_script(stdlib: &[PathBuf], root: &Path, folder: &Path, settings: &J
             Err(_) => "unset XDG_CONFIG_HOME".to_string(),
         });
     }
+    // So is its JDK, which may be too old for the build.
+    lines.push(match (std::env::var("JAVA_HOME"), cfg!(windows)) {
+        (Ok(own), true) => format!("set \"JAVA_HOME={own}\""),
+        (Err(_), true) => "set JAVA_HOME=".to_string(),
+        (Ok(own), false) => format!("export JAVA_HOME={}", quoted(&own)),
+        (Err(_), false) => "unset JAVA_HOME".to_string(),
+    });
     lines.extend(stdlib.iter().map(|jar| print_line(&format!("{}{SEPARATOR}", jar.display()))));
     let is_gradle = ["settings.gradle.kts", "settings.gradle", "build.gradle.kts", "build.gradle"].iter().any(|name| root.join(name).is_file());
     if root.join("pom.xml").is_file() {
@@ -241,17 +281,20 @@ pub(super) fn lsp_cache_dir() -> Result<PathBuf, String> {
     Ok(base.join("lsp"))
 }
 
+#[cfg(unix)]
 fn ensure_executable(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path)
-            .map_err(|e| format!("couldn't read {}: {e}", path.display()))?
-            .permissions();
-        perms.set_mode(perms.mode() | 0o111);
-        std::fs::set_permissions(path, perms)
-            .map_err(|e| format!("couldn't make {} executable: {e}", path.display()))?;
-    }
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(path)
+        .map_err(|e| format!("couldn't read {}: {e}", path.display()))?
+        .permissions();
+    perms.set_mode(perms.mode() | 0o111);
+    std::fs::set_permissions(path, perms)
+        .map_err(|e| format!("couldn't make {} executable: {e}", path.display()))
+}
+
+/// Windows tells a program by its extension.
+#[cfg(not(unix))]
+fn ensure_executable(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 

@@ -654,7 +654,7 @@ fn real_libraries_tell_their_functions() {
     }
     const SPEC: &str = "java.util.concurrent.ExecutorService";
     for (type_name, given, not_given) in [
-        (HTTP, &["csrf", "authorizeHttpRequests", "sessionManagement"][..], &["build", "addFilter"][..]),
+        (HTTP, &["csrf", "authorizeHttpRequests", "sessionManagement"][..], &["build", "getSharedObject"][..]),
         (DSL, &["csrf", "authorizeHttpRequests"], &["securityMatcher"]),
         (SPEC, &["submit", "execute"], &["shutdown", "invokeAll"]),
         ("kotlin.collections.List<kotlin.String>", &["filter", "map", "forEach", "sumOf", "first"], &["fold", "contains", "take", "plus"]),

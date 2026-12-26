@@ -178,7 +178,7 @@ mod fake_jdk {
 
 fn fake_java_home(home: &std::path::Path) {
     std::fs::create_dir_all(home.join("bin")).unwrap();
-    std::fs::write(home.join("bin").join("java"), b"#!/bin/sh\n").unwrap();
+    std::fs::write(home.join("bin").join(crate::installed_jdks::JAVA), b"#!/bin/sh\n").unwrap();
 }
 
 /// Ordering is the whole point of the candidate list: a machine with
@@ -213,7 +213,7 @@ fn jdk_home_candidates_lead_with_java_home_then_path_and_never_repeat_one() {
 
     let candidates = jdk_home_candidates(
         Some(configured.clone()),
-        Some(on_path.join("bin").join("java")),
+        Some(on_path.join("bin").join(crate::installed_jdks::JAVA)),
         // The same two homes again, as a search root would find them.
         &[root.path().to_path_buf()],
     );
@@ -274,7 +274,7 @@ fn java_major_version_on_unparseable_output_is_none() {
 /// explicit `java_home` always wins over it.
 #[test]
 fn java_command_prefers_the_explicit_home_over_java_home_and_path() {
-    assert_eq!(java_command("/opt/jdk21"), std::path::Path::new("/opt/jdk21/bin/java"));
+    assert_eq!(java_command("/opt/jdk21"), std::path::Path::new("/opt/jdk21/bin").join(crate::installed_jdks::JAVA));
 }
 
 #[test]
@@ -355,6 +355,16 @@ fn jdtls_loads_the_projects_lombok_as_a_java_agent() {
     );
     assert!(!without.args.iter().any(|arg| arg.contains("javaagent")));
     assert_ne!(with.restart_key, without.restart_key, "finding Lombok must restart a running jdt.ls");
+}
+
+/// Emptied, `target/classes` would lack the classes Kotlin's compiler wrote, also
+/// while a debugged program starts.
+#[test]
+fn jdtls_leaves_what_other_compilers_wrote() {
+    let start = jdtls_start(&Default::default(), std::path::Path::new("java"), &[], None, &Default::default());
+    let options: serde_json::Value = serde_json::from_str(&start.initialization_options.unwrap()).unwrap();
+    let file = options["settings"]["java"]["settings"]["url"].as_str().unwrap();
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "org.eclipse.jdt.core.builder.cleanOutputFolder=ignore\n");
 }
 
 /// The java-debug jar jdt.ls' install fetched sits at the top of the install

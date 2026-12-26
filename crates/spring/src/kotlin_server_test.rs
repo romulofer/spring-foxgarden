@@ -45,7 +45,7 @@ fn every_module_of_a_maven_project_is_asked_without_its_standard_library() {
 #[cfg(unix)]
 #[test]
 fn the_script_prints_the_library_and_what_the_build_tells() {
-    let wrapper = "#!/bin/sh\necho \"${XDG_CONFIG_HOME:-none}\" > asked.txt\necho /repo/a.jar:\necho /repo/b.jar:\necho noise >&2\nexit 1\n";
+    let wrapper = "#!/bin/sh\necho \"${XDG_CONFIG_HOME:-none} ${JAVA_HOME:-none}\" > asked.txt\necho /repo/a.jar:\necho /repo/b.jar:\necho noise >&2\nexit 1\n";
     let (dir, binary, root) = installed(&[("build.gradle.kts", ""), ("gradlew", wrapper)]);
     ensure_executable(&root.join("gradlew")).unwrap();
     let stdlib = kotlin_stdlib_jars(&dir.path().join("server/lib")).unwrap();
@@ -53,7 +53,7 @@ fn the_script_prints_the_library_and_what_the_build_tells() {
     std::fs::write(&script, classpath_script(&stdlib, &root, dir.path(), &JavaSettings::default())).unwrap();
     ensure_executable(&script).unwrap();
 
-    let output = std::process::Command::new(&script).env("XDG_CONFIG_HOME", "/ours").output().unwrap();
+    let output = std::process::Command::new(&script).env("XDG_CONFIG_HOME", "/ours").env("JAVA_HOME", "/servers-jdk").output().unwrap();
 
     assert!(output.status.success());
     let printed = String::from_utf8(output.stdout).unwrap();
@@ -61,7 +61,40 @@ fn the_script_prints_the_library_and_what_the_build_tells() {
     let library = dir.path().join("server/lib/kotlin-stdlib-2.1.0.jar");
     assert_eq!(entries, [library.to_str().unwrap(), "/repo/a.jar", "/repo/b.jar"]);
     let seen = std::fs::read_to_string(root.join("asked.txt")).unwrap();
-    assert_ne!(seen.trim(), "/ours", "{}", binary.display());
+    assert!(!seen.contains("/ours") && !seen.contains("/servers-jdk"), "{seen}{}", binary.display());
+}
+
+/// A folder of JDKs, each with the version its `release` file tells, if any.
+fn jdks(versions: &[Option<&str>]) -> (tempfile::TempDir, Vec<PathBuf>) {
+    let dir = tempfile::tempdir().unwrap();
+    let homes = versions.iter().enumerate().map(|(at, version)| {
+        let home = dir.path().join(at.to_string());
+        std::fs::create_dir_all(&home).unwrap();
+        if let Some(version) = version {
+            std::fs::write(home.join("release"), format!("IMPLEMENTOR=\"a\"\nJAVA_VERSION=\"{version}\"\n")).unwrap();
+        }
+        home
+    });
+    let homes = homes.collect();
+    (dir, homes)
+}
+
+#[test]
+fn the_server_is_started_on_the_first_jdk_whose_version_its_compiler_knows() {
+    let (_dir, homes) = jdks(&[Some("26.0.1"), Some("1.8.0_402"), Some("21.0.3"), Some("17.0.4")]);
+    assert_eq!(jdk_among(&homes), Ok(Some(homes[2].clone())));
+    let start = start_of(PathBuf::from("server"), None, Some(homes[2].clone()));
+    assert_eq!(start.env, [("JAVA_HOME".to_string(), homes[2].display().to_string())]);
+}
+
+#[test]
+fn without_a_jdk_for_the_server_the_user_is_told_which_it_needs() {
+    let (_dir, homes) = jdks(&[Some("26.0.1"), Some("25")]);
+    assert!(jdk_among(&homes).unwrap_err().contains("Java 11 to 24"));
+    // Left to the launcher where nothing is known.
+    let (_dir, homes) = jdks(&[Some("26.0.1"), None]);
+    assert_eq!(jdk_among(&homes), Ok(None));
+    assert_eq!(jdk_among(&[]), Ok(None));
 }
 
 #[test]
@@ -89,7 +122,7 @@ fn only_our_own_shared_script_is_removed() {
 #[ignore = "needs a Kotlin project and its build tool"]
 fn the_script_finds_the_jars_of_a_real_project() {
     let told = |name: &str| PathBuf::from(std::env::var(name).unwrap_or_else(|_| panic!("set {name}")));
-    let start = start_of(told("FOXGARDEN_KOTLIN_LANGUAGE_SERVER"), Some(&told("FOXGARDEN_KOTLIN_PROJECT")));
+    let start = start_of(told("FOXGARDEN_KOTLIN_LANGUAGE_SERVER"), Some(&told("FOXGARDEN_KOTLIN_PROJECT")), jdk_for_the_server().unwrap());
     let folder = PathBuf::from(&start.env[0].1);
     println!("folder={}", folder.display());
     let output = std::process::Command::new(folder.join("kotlin-language-server/classpath")).output().unwrap();

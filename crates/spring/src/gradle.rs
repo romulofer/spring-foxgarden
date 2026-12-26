@@ -47,7 +47,7 @@ fn gradle_wrapper_command(project_root: &Path) -> Command {
     if wrapper.is_file() {
         Command::new(wrapper)
     } else {
-        Command::new("gradle")
+        Command::new(crate::build_tools::GRADLE_ON_PATH)
     }
 }
 
@@ -57,7 +57,7 @@ fn gradle_wrapper_command(project_root: &Path) -> Command {
     if wrapper.is_file() {
         Command::new(wrapper)
     } else {
-        Command::new("gradle")
+        Command::new(crate::build_tools::GRADLE_ON_PATH)
     }
 }
 

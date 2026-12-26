@@ -137,6 +137,12 @@ pub(crate) const FAVORITE_STATIC_MEMBERS: &[&str] = &[
     "org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.*",
 ];
 
+/// What JDT is told beyond the server's own settings. By default it empties the
+/// output folder, which it shares with Maven, each time it builds all of a
+/// project: also of the classes that Kotlin's compiler wrote there, even while the
+/// program that needs them starts.
+const JDT_OPTIONS: &str = "org.eclipse.jdt.core.builder.cleanOutputFolder=ignore\n";
+
 fn jdtls_initialization_options(
     ctx: &ServerStartContext,
     debug_bundles: &[String],
@@ -148,6 +154,7 @@ fn jdtls_initialization_options(
         // Off by default: it then offers `textDocument/signatureHelp` and
         // answers nothing.
         "signatureHelp": { "enabled": true },
+        "settings": { "url": crate::java_settings::file_of_ours("prefs", JDT_OPTIONS).display().to_string() },
     });
     if let Some(chosen) = settings.jdtls_settings() {
         merge_json(&mut java, chosen);

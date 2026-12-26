@@ -203,7 +203,7 @@ impl JavaSettings {
     /// The `java` to run the project's own program with.
     pub fn java_program(&self) -> PathBuf {
         match &self.jdk {
-            Some(home) => home.join("bin").join("java"),
+            Some(home) => home.join("bin").join(crate::installed_jdks::JAVA),
             None => PathBuf::from("java"),
         }
     }
@@ -544,6 +544,11 @@ fn cache_dir() -> PathBuf {
 /// The folder for what is kept of the project at `project_root`, by `kind`.
 pub(crate) fn project_cache_dir(kind: &str, project_root: &Path) -> PathBuf {
     cache_dir().join(kind).join(format!("{:016x}", hash(project_root)))
+}
+
+/// A file holding `content`, for a program that takes it by its path.
+pub(crate) fn file_of_ours(extension: &str, content: &str) -> PathBuf {
+    cached_file(&cache_dir(), extension, content.as_bytes())
 }
 
 /// A file in `dir` holding `content`, named after it, so that a command still

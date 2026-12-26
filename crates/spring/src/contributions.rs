@@ -134,7 +134,7 @@ pub(super) fn everything_declared() -> Contributions {
                     github_repo: "fwcd/kotlin-language-server".to_string(),
                     latest_version_source: LatestVersionSource::Releases,
                     note: "Downloads the server's own release (about 87 MB), checked against a pinned \
-                           checksum. Needs a JDK on PATH to run."
+                           checksum. Needs a JDK 11 to 24 to run."
                         .to_string(),
                 }),
             },
