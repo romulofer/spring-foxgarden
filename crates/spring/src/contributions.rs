@@ -1,8 +1,8 @@
 //! What the extension declares.
 
 use fg_extension::{
-    ArchiveKind, CompanionFile, Contributions, DebugAdapterContribution, DebugAdapterStart, FileIcon,
-    GrammarContribution, GrammarSource, HostRuntime, InstallMethod, LanguageServerContribution, LatestVersionSource, ServerInstall,
+    ArchiveKind, CompanionFile, ComponentMapContribution, Contributions, DebugAdapterContribution, DebugAdapterStart, FileIcon,
+    GrammarContribution, GrammarSource, HostRuntime, InstallMethod, LanguageServerContribution, LatestVersionSource, LocalizedText, ServerInstall,
     VirtualDocuments,
 };
 
@@ -151,10 +151,15 @@ pub(super) fn everything_declared() -> Contributions {
         }],
         scaffolds: crate::scaffold::contributions(),
         http_route_languages: vec![JAVA.to_string(), KOTLIN.to_string()],
+        component_maps: vec![ComponentMapContribution {
+            language_ids: vec![JAVA.to_string(), KOTLIN.to_string()],
+            name: vec![LocalizedText::new("en-US", "Spring Beans"), LocalizedText::new("pt-BR", "Beans do Spring")],
+        }],
         type_library_languages: vec![JAVA.to_string(), KOTLIN.to_string()],
         type_library_files: vec![crate::lombok_config::FILE_NAME.to_string()],
         free_member_languages: vec![KOTLIN.to_string()],
         declared_type_languages: vec![JAVA.to_string(), KOTLIN.to_string()],
+        completion_languages: Vec::new(),
         source_root_dir_names: vec!["java".to_string(), "kotlin".to_string()],
         workspace_edit_commands: vec!["java.apply.workspaceEdit".to_string()],
         save_actions: Vec::new(),

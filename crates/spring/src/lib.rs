@@ -27,6 +27,7 @@ mod across_languages;
 mod analyzers;
 mod annotations;
 mod boilerplate;
+mod beans;
 mod branches;
 pub mod build_tools;
 mod call_targets;
@@ -113,7 +114,7 @@ use std::time::SystemTime;
 use fg_extension::{
     AnalyzerFinding, AnalyzerRun, BuildProblem, BuildTask, BuildToolHandle, CURRENT_SCHEMA_VERSION, CallTarget,
     Capability, CodeGeneration, CommandSpec, ConfigProperty, Contributions, CoverageReport, DebugAttach, DebugTarget,
-    DebugHeldField, DebugVariablePath, DocStub, ExceptionChoice, Extension, ExtensionManifest, FreeMember, HttpRoute, ImportCandidate,
+    DebugHeldField, DebugVariablePath, DocStub, ExceptionChoice, Extension, ExtensionManifest, FileComponents, FreeMember, HttpRoute, ImportCandidate,
     ImportEdit, InstalledRuntime, LanguageId, MemberStep, MemberView, ProfileRequest, FetchText, LibrarySearch, ProjectFix, ProjectRelease,
     ReceiverType, ResolvedServerStart, RunSpec, RunTarget, ScaffoldSpec, ServerCommand, ServerStartContext, Snippet,
     TakenLambda, TestCase, TestFailureLocation, TypeDeclaration, TypeFields, TypeLibrary, TypeMember,
@@ -328,6 +329,10 @@ impl Extension for SpringExtension {
 
     fn http_routes(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str) -> Vec<HttpRoute> {
         http_routes::http_routes(tree, source, language_id)
+    }
+
+    fn components(&self, language_id: &str, path: &Path, tree: &tree_sitter::Tree, source: &str) -> FileComponents {
+        beans::components(language_id, path, tree, source)
     }
 
     fn enclosing_type(
