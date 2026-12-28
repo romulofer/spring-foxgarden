@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
-use fg_extension::{CommandSpec, RunSpec};
+use fg_extension::{FoundClasspath, CommandSpec, RunSpec};
 
 use crate::build_tools::{classes_dir, GRADLE, MAVEN};
 use crate::gradle::{gradle_classpaths, GradleClasspath};
@@ -144,11 +144,10 @@ fn gradle_run_classpath(classpaths: Vec<GradleClasspath>, default_classes: PathB
 /// already walks the whole multi-module tree.
 ///
 /// A module whose own classpath fails to resolve is skipped rather than
-/// failing the whole scan — this serves a background scan nobody asked for,
-/// where silence beats an error.
-pub fn analysis_classpath(tool_id: &str, project_root: &Path) -> Vec<PathBuf> {
+/// failing the whole scan; why the first of them did is told beside the rest.
+pub fn analysis_classpath(tool_id: &str, project_root: &Path) -> FoundClasspath {
     let classpath = resolve_classpath(tool_id, project_root);
-    remember_classpath(project_root, &classpath);
+    remember_classpath(project_root, &classpath.entries);
     classpath
 }
 
@@ -175,25 +174,24 @@ fn artifact_of(jar: &Path) -> Option<String> {
     Some(name[..version.map_or(name.len(), |(at, _)| at)].to_string())
 }
 
-fn resolve_classpath(tool_id: &str, project_root: &Path) -> Vec<PathBuf> {
+fn resolve_classpath(tool_id: &str, project_root: &Path) -> FoundClasspath {
+    let mut found = FoundClasspath::default();
     match tool_id {
         MAVEN => {
-            maven_module_dirs(project_root)
-                .iter()
-                .filter_map(|dir| maven_classpath(dir).ok())
-                .flatten()
-                .collect()
+            for dir in maven_module_dirs(project_root) {
+                match maven_classpath(&dir) {
+                    Ok(classpath) => found.entries.extend(classpath),
+                    Err(err) => drop(found.problem.get_or_insert(err.to_string())),
+                }
+            }
         }
-        GRADLE => gradle_classpaths(project_root)
-            .map(|classpaths| {
-                classpaths
-                    .into_iter()
-                    .flat_map(|c| c.compile.into_iter().chain(c.runtime))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        _ => Vec::new(),
+        GRADLE => match gradle_classpaths(project_root) {
+            Ok(classpaths) => found.entries = classpaths.into_iter().flat_map(|c| c.compile.into_iter().chain(c.runtime)).collect(),
+            Err(err) => found.problem = Some(err.to_string()),
+        },
+        _ => {}
     }
+    found
 }
 
 /// The folders of a Maven project's modules, also of those in one that only has

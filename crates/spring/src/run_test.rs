@@ -57,7 +57,7 @@ fn a_build_tool_this_extension_does_not_own_has_no_launch_and_no_classpath() {
     let root = Path::new("/project");
     assert!(command("bazel", root, &run_spec("com.example.Main")).is_none());
     assert!(runtime_classpath("bazel", root).is_none());
-    assert!(analysis_classpath("bazel", root).is_empty());
+    assert!(analysis_classpath("bazel", root).entries.is_empty());
 }
 
 fn module(path: &str, outputs: &[&str], runtime: &[&str]) -> GradleClasspath {

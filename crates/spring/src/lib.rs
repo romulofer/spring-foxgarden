@@ -60,6 +60,7 @@ pub mod http_routes;
 mod identifier_type;
 mod implicit_receivers;
 mod imported_functions;
+mod import_site;
 mod imports;
 mod inferred_arguments;
 mod installed_jdks;
@@ -112,7 +113,7 @@ mod xml;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use fg_extension::{
+use fg_extension::{FoundClasspath, 
     AnalyzerFinding, AnalyzerRun, BuildProblem, BuildTask, BuildToolHandle, CURRENT_SCHEMA_VERSION, CallTarget,
     Capability, CodeGeneration, CommandSpec, ConfigProperty, Contributions, CoverageReport, DebugAttach, DebugTarget,
     DebugHeldField, DebugVariablePath, DocStub, ExceptionChoice, Extension, ExtensionManifest, FileComponents, FreeMember, HttpRoute, ImportCandidate,
@@ -267,7 +268,7 @@ impl Extension for SpringExtension {
         run::runtime_classpath(tool_id, project_root)
     }
 
-    fn analysis_classpath(&self, tool_id: &str, project_root: &Path) -> Vec<PathBuf> {
+    fn analysis_classpath(&self, tool_id: &str, project_root: &Path) -> FoundClasspath {
         run::analysis_classpath(tool_id, project_root)
     }
 
@@ -442,6 +443,10 @@ impl Extension for SpringExtension {
 
     fn name_site(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, byte: usize) -> Option<fg_extension::NameSite> {
         name_site::name_site(language_id, tree, source, byte)
+    }
+
+    fn import_site(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str, byte: usize) -> Option<fg_extension::ImportSite> {
+        import_site::import_site(language_id, tree, source, byte)
     }
 
     fn types_in_use(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str) -> Vec<fg_extension::TypeInUse> {

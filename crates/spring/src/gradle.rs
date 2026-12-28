@@ -14,9 +14,7 @@ use serde::Deserialize;
 pub enum GradleError {
     /// The `gradle`/`gradlew` process couldn't even be launched.
     Spawn(std::io::Error),
-    /// The process ran, but its stdout wasn't the expected dump shape —
-    /// a deliberate split between a launch failure and a bad/missing report,
-    /// which need different messages.
+    /// Gradle's own words on why it failed, or what is wrong with its report.
     Report(String),
 }
 
@@ -163,8 +161,18 @@ pub fn gradle_classpaths(project_root: &Path) -> Result<Vec<GradleClasspath>, Gr
         .output();
     let _ = std::fs::remove_file(&script_path);
     let output = output.map_err(GradleError::Spawn)?;
+    if !output.status.success() {
+        return Err(GradleError::Report(what_went_wrong(&String::from_utf8_lossy(&output.stderr))));
+    }
 
     parse_classpath_output(&String::from_utf8_lossy(&output.stdout)).map_err(GradleError::Report)
+}
+
+/// The part of Gradle's error output that says what failed, without the advice
+/// around it.
+fn what_went_wrong(stderr: &str) -> String {
+    let reason = stderr.split_once("* What went wrong:").map(|(_, rest)| rest.split("\n* ").next().unwrap_or(rest).trim());
+    reason.filter(|reason| !reason.is_empty()).unwrap_or(stderr.trim()).to_string()
 }
 
 /// Pure parser for `gradle_classpaths`' own captured stdout — verified
@@ -217,25 +225,9 @@ allprojects {
 pub(crate) const TEST_JVM_OPTION_PROPERTY: &str = "foxgarden.test.jvm.option";
 
 /// The init script of a filtered or debugged test run ([`TEST_RUN_SCRIPT`]).
-pub(crate) fn test_run_script() -> std::io::Result<PathBuf> {
-    fixed_script("foxgarden-gradle-test-run.gradle", TEST_RUN_SCRIPT)
-}
-
-/// Writes `content` to the file `name` in the temp directory and returns its
-/// path. Fixed, not per call, because the command naming it runs after this
-/// returns, so a per-call file could never be cleaned up; replaced by a rename,
-/// so a concurrent run never reads it half-written.
-pub(crate) fn fixed_script(name: &str, content: &str) -> std::io::Result<PathBuf> {
-    let path = std::env::temp_dir().join(name);
-    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == content) {
-        return Ok(path);
-    }
-    let staging = crate::temp_path::unique_temp_path("gradle-script", "gradle");
-    std::fs::write(&staging, content)?;
-    std::fs::rename(&staging, &path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&staging);
-    })?;
-    Ok(path)
+/// `None` where it could not be written.
+pub(crate) fn test_run_script() -> Option<PathBuf> {
+    Some(crate::java_settings::file_of_ours("gradle", TEST_RUN_SCRIPT)).filter(|script| script.is_file())
 }
 
 /// Splits `stdout` on every `begin`/`end`-delimited region, returning each

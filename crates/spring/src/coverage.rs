@@ -102,13 +102,7 @@ const TESTS_PROPERTY: &str = "foxgarden.coverage.tests";
 fn gradle_command(project_root: &Path) -> Option<CommandSpec> {
     let tests = gradle_test_tasks(project_root);
     let script = GRADLE_SCRIPT.replace("__VERSION__", JACOCO_VERSION).replace("__TESTS__", TESTS_PROPERTY);
-    let script = match crate::gradle::fixed_script("foxgarden-gradle-coverage.gradle", &script) {
-        Ok(script) => script,
-        Err(error) => {
-            eprintln!("coverage: {error}");
-            return None;
-        }
-    };
+    let script = crate::java_settings::file_of_ours("gradle", &script);
     Some(
         CommandSpec::new(gradle_program(project_root), project_root)
             .args(["--console=plain", "--continue", "--init-script"])

@@ -3,6 +3,7 @@
 //! (`class_file`) when asked for.
 
 mod calls;
+mod importing;
 mod listing;
 mod types;
 
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fg_extension::{
-    FreeMember, MemberKind, MemberStep, MemberView, NameMatch, StepKind, TakenLambda, TypeLibrary, TypeMember,
+    FreeMember, Importable, MemberKind, MemberStep, MemberView, NameMatch, StepKind, TakenLambda, TypeLibrary, TypeMember,
     Visibility, match_name, split_name,
 };
 
@@ -195,6 +196,14 @@ impl JvmLibrary {
             }
             all
         })
+    }
+
+    /// Whether a Kotlin file calls the class `name` of `package`, `java/util/`,
+    /// by a name of Kotlin's own.
+    fn is_another_in_kotlin(&self, package: &str, name: &str) -> bool {
+        // `kotlin.Exception` is `java.lang.Exception`, and a file has both.
+        let is_twice = |kotlin: &KotlinLibrary| package == "java/lang/" && kotlin.is_alias_everywhere(name);
+        is_kotlins_own(&dotted(&format!("{package}{name}"))) || self.kotlin.as_ref().is_some_and(is_twice)
     }
 
     fn is_public(&self, class_name: &str) -> bool {
@@ -464,15 +473,17 @@ impl TypeLibrary for JvmLibrary {
         }
     }
 
+    fn importable(&self, language_id: &str, within: &str) -> Vec<Importable> {
+        self.importable_from(language_id == KOTLIN, within)
+    }
+
     fn names(&self, language_id: &str, typed: &str, limit: usize) -> Vec<FreeMember> {
         let is_kotlin = language_id == KOTLIN;
         let mut names = if is_kotlin { self.kotlin_names(typed, limit) } else { Vec::new() };
         let classes = self.names.fitting(typed).into_iter().filter_map(|(package, name, is_unlikely)| {
             let class_name = format!("{package}{name}");
             let qualified_name = dotted(&class_name);
-            // `kotlin.Exception` is `java.lang.Exception`, and a file has both.
-            let is_twice = |kotlin: &KotlinLibrary| package == "java/lang/" && kotlin.is_alias_everywhere(name);
-            let is_another = is_kotlin && (is_kotlins_own(&qualified_name) || self.kotlin.as_ref().is_some_and(is_twice));
+            let is_another = is_kotlin && self.is_another_in_kotlin(package, name);
             if is_another || !self.is_public(&class_name) {
                 return None;
             }

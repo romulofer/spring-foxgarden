@@ -89,6 +89,34 @@ impl ClassNames {
         self.packages_with_any.contains(name.replace('.', "/").as_str())
     }
 
+    /// What is declared right in `within`, a package or a class, `java/util`, or
+    /// outermost for "": the packages, then the classes as in `fitting`.
+    pub fn declared_in(&self, within: &str) -> (Vec<&str>, Vec<(&str, &str)>) {
+        // A class in a class is `Map$Entry`, which is written as `Map.Entry`.
+        let same = |a: u8, b: u8| a == b || (a == b'$' && b == b'/');
+        let rest_of = |package: &'_ str| -> Option<usize> {
+            if within.is_empty() {
+                return Some(0);
+            }
+            let starts = package.len() > within.len() && package.bytes().zip(within.bytes()).all(|(a, b)| same(a, b));
+            (starts && matches!(package.as_bytes()[within.len()], b'/' | b'$')).then_some(within.len() + 1)
+        };
+        let mut packages = Vec::new();
+        let mut is_it = vec![false; self.packages.len()];
+        for ((package, _), is_it) in self.packages.iter().zip(&mut is_it) {
+            let Some(rest) = rest_of(package).map(|at| &package[at..]) else { continue };
+            *is_it = rest.is_empty();
+            // Another class's own are no package.
+            if let Some((name, _)) = rest.split_once('/').filter(|(name, _)| !name.contains('$')) {
+                packages.push(name);
+            }
+        }
+        packages.sort_unstable();
+        packages.dedup();
+        let classes = self.classes.iter().filter(|class| is_it[class.package as usize]);
+        (packages, classes.map(|class| (&*self.packages[class.package as usize].0, &*class.name)).collect())
+    }
+
     /// The package, or the class it is declared in, and the name of each that fits `typed` (`match_name`), its first
     /// letter as it is. The best come first, those hardly meant, marked by
     /// `true`, last unless they are called just that.

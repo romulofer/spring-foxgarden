@@ -534,7 +534,7 @@ pub(crate) fn jdk_major(home: &Path) -> Option<u32> {
         .and_then(parse_release_token)
 }
 
-fn cache_dir() -> PathBuf {
+pub(crate) fn cache_dir() -> PathBuf {
     directories::ProjectDirs::from("", "", "foxgarden")
         .map(|dirs| dirs.cache_dir().to_path_buf())
         .unwrap_or_else(|| std::env::temp_dir().join("foxgarden"))

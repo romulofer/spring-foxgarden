@@ -162,6 +162,16 @@ impl KotlinLibrary {
         (classes.chain(aliases).collect(), functions.collect())
     }
 
+    /// The names in full of the types that no class file declares, of the other
+    /// names of types, and those of the functions and properties outside of any,
+    /// each of these with its package.
+    pub fn declared(&self) -> (impl Iterator<Item = &str>, impl Iterator<Item = (&str, &str)>) {
+        let types = self.classes.keys().chain(&self.aliases).map(String::as_str);
+        let all = [&self.everywhere, &self.imported].into_iter();
+        let functions = all.flat_map(|all| all.functions.values().chain(all.extensions.values())).flatten();
+        (types, functions.filter(|function| !function.is_deprecated).map(|function| (&*function.package, function.callable.name.as_str())))
+    }
+
     /// The types of `jvm` as a Kotlin file sees them.
     pub fn view<'a>(&'a self, jvm: &'a JvmLibrary) -> KotlinView<'a> {
         KotlinView::new(jvm, self)

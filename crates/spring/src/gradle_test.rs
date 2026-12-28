@@ -91,3 +91,10 @@ fn a_reply_with_outputs_carries_them_and_an_older_one_without_has_none() {
     );
     assert!(parse_classpath_output(REAL_CLASSPATH_OUTPUT).unwrap()[0].outputs.is_empty());
 }
+
+#[test]
+fn a_failure_is_told_by_what_went_wrong() {
+    let stderr = "\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nCould not resolve all files.\n> No cached version.\n\n* Try:\n> Run with --info\n";
+    assert_eq!(what_went_wrong(stderr), "Could not resolve all files.\n> No cached version.");
+    assert_eq!(what_went_wrong("ERROR: JAVA_HOME is not set\n"), "ERROR: JAVA_HOME is not set");
+}

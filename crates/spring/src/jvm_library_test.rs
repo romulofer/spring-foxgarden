@@ -753,3 +753,50 @@ fn what_a_class_may_override_is_told_as_java_writes_it() {
     }).collect();
     assert_eq!(written[..2], ["java.util.List<shop.Order> find(Long id, java.util.List<shop.Order>[] kinds)", "void call(java.lang.reflect.Method )"]);
 }
+
+/// The packages end in a `.` and the functions in `()`.
+fn importable(library: &JvmLibrary, language_id: &str, within: &str) -> Vec<String> {
+    use fg_extension::ImportableKind::{Function, Package, Type};
+    let shown = |found: fg_extension::Importable| match found.kind {
+        Package => format!("{}.", found.name),
+        Type => found.name,
+        Function => format!("{}()", found.name),
+    };
+    library.importable(language_id, within).into_iter().map(shown).collect()
+}
+
+#[test]
+fn an_import_goes_on_with_the_packages_and_types_right_in_what_is_written() {
+    let project = Project::new().with_jar(&[
+        ("org/lib/Order", "org/lib/Order"),
+        ("org/lib/Hidden", "hidden org/lib/Hidden"),
+        ("org/library/Other", "org/library/Other"),
+        ("org/lib/deep/er/Inner", "org/lib/deep/er/Inner"),
+    ]);
+    let library = project.library();
+    assert_eq!(importable(&library, JAVA, ""), ["java.", "org."]);
+    assert_eq!(importable(&library, JAVA, "java"), ["lang.", "util."]);
+    assert_eq!(importable(&library, JAVA, "java.util"), ["Collection", "List", "Map", "stream."]);
+    assert_eq!(importable(&library, JAVA, "java.util.Map"), ["Entry"]);
+    assert_eq!(importable(&library, JAVA, "org"), ["lib.", "library."]);
+    assert_eq!(importable(&library, JAVA, "org.lib"), ["Order", "deep."]);
+    assert_eq!(importable(&library, JAVA, "org.lib.deep"), ["er."]);
+    assert!(importable(&library, JAVA, "org.li").is_empty());
+}
+
+/// Run as `the_cost_of_the_names_of_real_libraries`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn the_cost_of_an_import_in_real_libraries() {
+    let home = PathBuf::from(std::env::var("FOXGARDEN_JDK").expect("FOXGARDEN_JDK"));
+    let jars: Vec<PathBuf> = std::env::var("FOXGARDEN_JARS").expect("FOXGARDEN_JARS").split(':').map(PathBuf::from).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let library = JvmLibrary::open(dir.path(), &jars, || vec![home.clone()]).unwrap();
+    for language_id in [JAVA, KOTLIN] {
+        for within in ["", "java", "java.util", "java.util.concurrent", "org.springframework.core", "org.springframework.util", "org.hibernate.internal", "kotlin", "kotlin.collections", "kotlinx", "kotlinx.coroutines"] {
+            let start = std::time::Instant::now();
+            let found = importable(&library, language_id, within);
+            println!("{language_id} {within}: {} in {:?}: {:?}", found.len(), start.elapsed(), &found[..found.len().min(14)]);
+        }
+    }
+}

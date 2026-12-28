@@ -116,7 +116,7 @@ pub fn scan_classpath_for_metadata(classpath: &[std::path::PathBuf]) -> Vec<Spri
 /// on a background thread; a classpath that fails to resolve yields nothing
 /// rather than an error, since nobody asked for this scan directly.
 pub fn properties_for_project(project_root: &Path, build_tool: &BuildToolHandle) -> Vec<ConfigProperty> {
-    scan_classpath_for_metadata(&build_tool.analysis_classpath(project_root))
+    scan_classpath_for_metadata(&build_tool.analysis_classpath(project_root).entries)
         .into_iter()
         .map(|p| ConfigProperty {
             name: p.name,

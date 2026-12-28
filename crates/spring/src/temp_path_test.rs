@@ -6,7 +6,7 @@ fn two_calls_with_the_same_label_get_different_paths() {
     let second = unique_temp_path("maven-classpath", "txt");
 
     assert_ne!(first, second);
-    assert_eq!(first.parent(), Some(std::env::temp_dir().as_path()));
+    assert_eq!(first.parent(), Some(crate::java_settings::cache_dir().as_path()));
     assert_eq!(first.extension().and_then(|e| e.to_str()), Some("txt"));
 }
 

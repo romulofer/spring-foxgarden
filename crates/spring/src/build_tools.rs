@@ -200,8 +200,8 @@ fn tests_command(tool_id: &str, project_root: &Path, filter: Option<&str>) -> Op
         GRADLE => {
             let mut command = CommandSpec::new(gradle_program(project_root), project_root).args(["--console=plain", GRADLE_GO_ON]);
             // Without it the run still works in a single-module build, so a
-            // temp directory that cannot be written only costs multi-module.
-            if let Ok(script) = crate::gradle::test_run_script() {
+            // cache folder that cannot be written only costs multi-module.
+            if let Some(script) = crate::gradle::test_run_script() {
                 command = command.arg("--init-script").arg(script.to_string_lossy());
             }
             for task in gradle_test_tasks(project_root) {
@@ -296,7 +296,7 @@ fn surefire_quoted(option: &str) -> String {
 /// `command`, a Gradle one, with `options` where `gradle::test_run_script`
 /// looks for them: a property for each, numbered from 0.
 fn with_gradle_test_jvm_options(mut command: CommandSpec, options: &[String]) -> Result<CommandSpec, String> {
-    let script = crate::gradle::test_run_script().map_err(|error| format!("could not write the Gradle init script: {error}"))?;
+    let script = crate::gradle::test_run_script().ok_or("could not write the Gradle init script")?;
     let script = script.to_string_lossy().into_owned();
     if !command.args.contains(&script) {
         command = command.arg("--init-script").arg(script);
