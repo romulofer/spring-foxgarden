@@ -8,6 +8,9 @@ use fg_extension::InstalledRuntime;
 /// The launcher in a JDK's `bin`.
 pub(crate) const JAVA: &str = if cfg!(windows) { "java.exe" } else { "java" };
 
+/// The compiler in a JDK's `bin`.
+pub(crate) const JAVAC: &str = if cfg!(windows) { "javac.exe" } else { "javac" };
+
 pub(super) fn java_command(java_home: &str) -> PathBuf {
     let home = if java_home.trim().is_empty() {
         std::env::var_os("JAVA_HOME").map(PathBuf::from)
@@ -110,7 +113,7 @@ pub(super) fn compilers_first(homes: &mut [PathBuf]) {
     homes.sort_by_key(|home| !has_compiler(home));
 }
 
-fn has_compiler(home: &Path) -> bool {
+pub(super) fn has_compiler(home: &Path) -> bool {
     let bin = home.join("bin");
     bin.join("javac").is_file() || bin.join("javac.exe").is_file()
 }

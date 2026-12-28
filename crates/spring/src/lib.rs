@@ -95,6 +95,7 @@ pub mod run;
 pub mod scaffold;
 mod server_pins;
 mod snippets;
+mod standalone;
 mod static_members;
 mod temp_path;
 pub mod test_entry;
@@ -122,7 +123,7 @@ use fg_extension::{
 
 use crate::jvm_library::JvmLibrary;
 
-pub use build_tools::{GRADLE, MAVEN};
+pub use build_tools::{GRADLE, MAVEN, STANDALONE};
 use installed_jdks::{
     detect_major_version_at, installed_jdk_homes, installed_runtimes_snapshot, java_on_path, jdk_install,
     scan_installed_runtimes,
@@ -227,7 +228,18 @@ impl Extension for SpringExtension {
         build_tools::task_command(tool_id, project_root, arguments)
     }
 
+    fn run_tool(&self, project_root: &Path, entry_point: &str) -> Option<String> {
+        standalone::runs(project_root, entry_point).then(|| STANDALONE.to_string())
+    }
+
+    fn compile_program(&self, tool_id: &str, project_root: &Path, run: &RunSpec) -> Option<Result<CommandSpec, String>> {
+        (tool_id == STANDALONE).then(|| standalone::compile_command(project_root, run))
+    }
+
     fn run_command(&self, tool_id: &str, project_root: &Path, run: &RunSpec) -> Option<Result<CommandSpec, String>> {
+        if tool_id == STANDALONE {
+            return Some(standalone::run_command(project_root, run, None));
+        }
         run::command(tool_id, project_root, run)
     }
 
@@ -239,6 +251,7 @@ impl Extension for SpringExtension {
         port: u16,
     ) -> Option<Result<CommandSpec, String>> {
         match target {
+            DebugTarget::Program(run) if tool_id == STANDALONE => Some(standalone::run_command(project_root, run, Some(port))),
             DebugTarget::Program(run) => run::debug_command(tool_id, project_root, run, port),
             DebugTarget::Tests(filter) => build_tools::debug_test_command(tool_id, project_root, Some(filter), port),
             DebugTarget::AllTests => build_tools::debug_test_command(tool_id, project_root, None, port),

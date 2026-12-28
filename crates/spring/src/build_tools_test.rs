@@ -353,6 +353,8 @@ fn kotlins_compiler_errors_are_read_as_both_tools_print_them() {
     assert_eq!(problem("e: file:///p/build.gradle.kts:4:16 No."), shop("/p/build.gradle.kts", 16, error, "No."));
     assert_eq!(problem("w: file:///C:/p/Shop.kt:4:2 Old."), shop("C:/p/Shop.kt", 2, warning, "Old."));
     assert_eq!(problem("see: file:///p/Shop.kt:4:2 there"), None);
+    assert_eq!(problem("Shop.kt:4:16: error: No: never."), shop("Shop.kt", 16, error, "No: never."), "kotlinc by itself");
+    assert_eq!(problem("at Shop.kt:4:16: error: No."), None);
 }
 
 #[test]

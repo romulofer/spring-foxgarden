@@ -1,4 +1,5 @@
-//! Maven and Gradle as contributed build tools: how each one is detected,
+//! Maven and Gradle as contributed build tools (and what runs a source file that
+//! neither builds, [`crate::standalone`]): how each one is detected,
 //! what process performs each of the core's standard tasks, where it drops
 //! compiled output, and what its diagnostic output looks like.
 //!
@@ -18,6 +19,8 @@ use crate::java_settings::JavaSettings;
 /// needs to look one up by id should use these rather than a string literal.
 pub const MAVEN: &str = "maven";
 pub const GRADLE: &str = "gradle";
+/// The JDK's or Kotlin's compiler alone, for a file in a folder with no build.
+pub const STANDALONE: &str = "java";
 
 /// What the registry detects projects with: the same `pom.xml` vs
 /// `build.gradle[.kts]` file-presence check the editor's core used to
@@ -35,6 +38,8 @@ pub fn contributions() -> Vec<BuildToolContribution> {
             // The root of several modules needs no build file of its own.
             marker_files: ["build.gradle.kts", "build.gradle", "settings.gradle.kts", "settings.gradle"].map(str::to_string).to_vec(),
         },
+        // Claims no folder: `Extension::run_tool` names it.
+        BuildToolContribution { id: STANDALONE.to_string(), display_name: "Java".to_string(), marker_files: Vec::new() },
     ]
 }
 
@@ -458,11 +463,13 @@ pub fn classes_dir(tool_id: &str, project_root: &Path) -> Option<PathBuf> {
 /// - Gradle: `e: file:///abs/path/Foo.kt:12:34 message text` (`w:` for a
 ///   warning).
 ///
+/// - `kotlinc` itself: `Foo.kt:12:34: error: message text` (1.9.24).
+///
 /// Every shape is tried for either tool. A wrapper script, a plugin, or a
 /// `mvn` invocation that happens to print raw javac output is common enough
 /// that keying each parser to one tool id would just lose diagnostics.
 pub fn parse_output_line(line: &str) -> Option<BuildProblem> {
-    parse_maven_line(line).or_else(|| parse_javac_line(line)).or_else(|| parse_kotlinc_line(line))
+    parse_maven_line(line).or_else(|| parse_javac_line(line)).or_else(|| parse_kotlinc_line(line)).or_else(|| parse_plain_kotlinc_line(line))
 }
 
 fn parse_maven_line(line: &str) -> Option<BuildProblem> {
@@ -518,6 +525,26 @@ fn parse_kotlinc_line(line: &str) -> Option<BuildProblem> {
         severity,
         message: message.trim().to_string(),
     })
+}
+
+fn parse_plain_kotlinc_line(line: &str) -> Option<BuildProblem> {
+    let (path, after) = [".kt:", ".kts:"].into_iter().find_map(|marker| {
+        let end = line.find(marker)? + marker.len();
+        Some((&line[..end - 1], &line[end..]))
+    })?;
+    // As in `parse_javac_line`.
+    if path.contains([' ', ':']) {
+        return None;
+    }
+    let mut parts = after.splitn(4, ':');
+    let (line_no, column) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    let severity = match parts.next()?.trim() {
+        "error" => ProblemSeverity::Error,
+        "warning" => ProblemSeverity::Warning,
+        _ => return None,
+    };
+    let message = parts.next()?.trim().to_string();
+    Some(BuildProblem { path: PathBuf::from(path), line: line_no, column, severity, message })
 }
 
 /// `text` with each `%20` of a URL as what it stands for.

@@ -242,7 +242,7 @@ pub fn debug_command(
 /// The `java` launch itself, split from [`command`] so the argument/
 /// environment assembly is testable without a real `mvn`/`gradle` classpath
 /// resolution behind it.
-fn launch_spec(project_root: &Path, run: &RunSpec, classpath: &[PathBuf], debug_port: Option<u16>) -> CommandSpec {
+pub(crate) fn launch_spec(project_root: &Path, run: &RunSpec, classpath: &[PathBuf], debug_port: Option<u16>) -> CommandSpec {
     let separator = if cfg!(windows) { ';' } else { ':' };
     let classpath_str = classpath
         .iter()
