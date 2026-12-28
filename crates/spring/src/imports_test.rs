@@ -288,3 +288,12 @@ fn what_every_file_knows_is_not_imported() {
     let source = "package shop;\n";
     assert!(import_edit(&parsed(JAVA, source), source, JAVA, "java.lang.reflect.Method").is_some());
 }
+
+#[test]
+fn a_type_in_no_package_needs_no_import() {
+    for (language_id, source) in [(JAVA, "class Foo {}\n"), (JAVA, "package shop;\nclass Foo {}\n"), (KOTLIN, "class Foo\n")] {
+        assert_eq!(import_edit(&parsed(language_id, source), source, language_id, "Base"), None, "{source}");
+    }
+    let source = "package shop\n\nclass Foo\n";
+    assert!(import_edit(&parsed(KOTLIN, source), source, KOTLIN, "toDto").is_some());
+}

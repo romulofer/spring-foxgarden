@@ -47,6 +47,8 @@ struct Declarations {
     extensions: HashMap<String, Vec<Declaration>>,
     /// The functions that extend none, by their names.
     functions: HashMap<String, Vec<Declaration>>,
+    /// The names in full of the properties that extend no type.
+    properties: HashSet<String>,
 }
 
 pub(crate) struct Declaration {
@@ -172,6 +174,19 @@ impl KotlinLibrary {
         (types, functions.filter(|function| !function.is_deprecated).map(|function| (&*function.package, function.callable.name.as_str())))
     }
 
+    /// Whether there is a function or a property `name` of `package` outside of any
+    /// type, a deprecated one too.
+    pub fn has_function(&self, package: &str, name: &str) -> bool {
+        let mut all = [&self.everywhere, &self.imported].into_iter();
+        all.any(|all| {
+            if all.properties.contains(&format!("{package}.{name}")) {
+                return true;
+            }
+            let mut functions = all.functions.values().chain(all.extensions.values()).flatten();
+            functions.any(|function| function.callable.name == name && *function.package == *package)
+        })
+    }
+
     /// The types of `jvm` as a Kotlin file sees them.
     pub fn view<'a>(&'a self, jvm: &'a JvmLibrary) -> KotlinView<'a> {
         KotlinView::new(jvm, self)
@@ -234,7 +249,10 @@ impl Declarations {
         let declarations = match receiver {
             Some(receiver) => self.extensions.entry(receiver).or_default(),
             None if callable.is_function => self.functions.entry(callable.name.clone()).or_default(),
-            None => return,
+            None => {
+                self.properties.insert(format!("{package}.{}", callable.name));
+                return;
+            }
         };
         declarations.push(Declaration { callable, package: package.clone(), is_deprecated });
     }

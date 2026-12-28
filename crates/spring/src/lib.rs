@@ -98,6 +98,7 @@ mod server_pins;
 mod snippets;
 mod standalone;
 mod static_members;
+mod static_uses;
 mod temp_path;
 pub mod test_entry;
 pub mod test_report;
@@ -108,6 +109,7 @@ mod types_around;
 mod types_in_use;
 mod unchecked;
 mod unprocessed_lombok;
+mod written_imports;
 mod xml;
 
 use std::path::{Path, PathBuf};
@@ -451,6 +453,14 @@ impl Extension for SpringExtension {
 
     fn types_in_use(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str) -> Vec<fg_extension::TypeInUse> {
         types_in_use::types_in_use(language_id, tree, source)
+    }
+
+    fn written_imports(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str) -> Vec<fg_extension::WrittenImport> {
+        written_imports::written_imports(language_id, tree, source)
+    }
+
+    fn uses_in_static_code(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str) -> Vec<fg_extension::StaticUse> {
+        static_uses::uses_in_static_code(language_id, tree, source)
     }
 
     fn described_function(&self, language_id: &str, described: &str) -> Option<TypeMember> {

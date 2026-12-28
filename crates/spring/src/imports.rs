@@ -173,6 +173,11 @@ pub fn import_edit(tree: &Tree, source: &str, language_id: &str, qualified_name:
     if qualified_name.rsplit_once('.').is_some_and(|(package, _)| is_known(package)) {
         return None;
     }
+    // What is in no package is there for the files that are in none either, and
+    // Java has no import of it.
+    if !qualified_name.contains('.') && (language_id == JAVA || package_of(tree.root_node(), source).is_none()) {
+        return None;
+    }
     let is_static = language_id == JAVA && names_a_method(qualified_name);
     let (alike, others): (Vec<_>, Vec<_>) =
         existing_imports(tree.root_node(), source, language_id).into_iter().partition(|import| import.is_static == is_static);

@@ -52,6 +52,22 @@ fn other_names_for_types_are_known() {
 }
 
 #[test]
+fn what_can_be_imported_is_known_though_no_list_has_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui.jar");
+    let entries = [
+        ("shop/ui/LocalsKt.class", kotlin_file("shop/ui/LocalsKt", "val LocalOrder: kotlin.Int\nfun kotlin.Int.pad(): kotlin.Int", &[])),
+        ("META-INF/ui.kotlin_module", kotlin_module(&["shop/ui/LocalsKt"])),
+    ];
+    jar(&path, &entries.each_ref().map(|(name, content)| (*name, &content[..])));
+    let library = open(&[kotlin_stdlib(dir.path()), path]).unwrap();
+    assert!(library.has_function("shop.ui", "LocalOrder") && library.has_function("shop.ui", "pad"));
+    // Deprecated.
+    assert!(library.has_function("kotlin.text", "toUpperCase"));
+    assert!(!library.has_function("shop", "LocalOrder") && !library.has_function("shop.ui", "Local"));
+}
+
+#[test]
 fn what_a_word_may_start_is_found_by_its_first_letters() {
     let dir = tempfile::tempdir().unwrap();
     let library = open(&[kotlin_stdlib(dir.path())]).unwrap();

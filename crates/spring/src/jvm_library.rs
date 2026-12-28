@@ -372,6 +372,11 @@ impl TypeLibrary for JvmLibrary {
         self.names.has_package(name)
     }
 
+    // No class loader takes a class of `java.` from elsewhere.
+    fn has_all_of(&self, owner: &str) -> bool {
+        owner.starts_with("java.") && (self.has_package(owner) || self.has_type(owner))
+    }
+
     fn has_type(&self, type_name: &str) -> bool {
         if imported_from(type_name).is_some() {
             return true;
@@ -471,6 +476,11 @@ impl TypeLibrary for JvmLibrary {
             Some(kotlin) => kotlin.view(self).extending(type_name, name),
             None => Vec::new(),
         }
+    }
+
+    fn has_function(&self, language_id: &str, name: &str) -> bool {
+        let (package, name) = split_name(name);
+        self.kotlin.as_ref().is_some_and(|kotlin| language_id == KOTLIN && kotlin.has_function(package, name))
     }
 
     fn importable(&self, language_id: &str, within: &str) -> Vec<Importable> {

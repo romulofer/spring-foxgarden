@@ -471,6 +471,7 @@ fn a_real_jdks_sources_name_what_its_methods_take() {
 fn a_package_is_known_by_any_class_in_it() {
     let library = Project::new().with_jar(&[("org/lib/FlowsKt", "org/lib/FlowsKt\nstatic flow ()V")]).library();
     assert!(library.has_package("org.lib") && library.has_package("java.util"));
+    assert!(library.has_all_of("java.util") && !library.has_all_of("org.lib") && !library.has_all_of("java.other"));
     assert!(!library.has_package("org") && !library.has_package("org.lib.FlowsKt") && !library.has_package("org.other"));
 }
 
