@@ -104,6 +104,7 @@ pub mod test_entry;
 pub mod test_report;
 mod type_names;
 mod type_parameters;
+mod type_rename;
 mod type_signature;
 mod types_around;
 mod types_in_use;
@@ -457,6 +458,10 @@ impl Extension for SpringExtension {
 
     fn written_imports(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str) -> Vec<fg_extension::WrittenImport> {
         written_imports::written_imports(language_id, tree, source)
+    }
+
+    fn rename_type(&self, request: fg_extension::TypeRenameRequest) -> Option<Result<fg_extension::TypeRename, fg_extension::TypeRenameError>> {
+        type_rename::rename_type(request)
     }
 
     fn uses_in_static_code(&self, language_id: &str, tree: &tree_sitter::Tree, source: &str) -> Vec<fg_extension::StaticUse> {

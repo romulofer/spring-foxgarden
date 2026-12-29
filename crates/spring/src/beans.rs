@@ -71,7 +71,7 @@ struct Declaration {
 }
 
 /// The annotations that make a class a bean.
-const STEREOTYPES: [&str; 11] = [
+pub(crate) const STEREOTYPES: [&str; 11] = [
     "Component",
     "Service",
     "Repository",
@@ -319,7 +319,7 @@ fn lomboks_parameters(declaration: &Declaration) -> impl Iterator<Item = &Slot> 
 }
 
 /// The name Spring gives the bean of a class: `orderService`, but `URLReader`.
-fn bean_name(class: &str) -> String {
+pub(crate) fn bean_name(class: &str) -> String {
     let mut letters = class.chars();
     match (letters.next(), letters.next()) {
         (Some(first), Some(second)) if first.is_uppercase() && second.is_uppercase() => class.to_string(),

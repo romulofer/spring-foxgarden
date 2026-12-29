@@ -193,20 +193,29 @@ fn simple_name(written: &str) -> &str {
 
 /// `OrderItemService` gives `orderItemService`, `itemService` and `service`.
 fn names_of(type_name: &str) -> Vec<String> {
+    let mut start = type_name.find(char::is_uppercase).unwrap_or(0);
+    words_of(type_name)
+        .into_iter()
+        .map(|word| {
+            start += word.len();
+            format!("{}{}", word.to_lowercase(), &type_name[start..])
+        })
+        .collect()
+}
+
+/// The words `type_name` is made of, from its first capital on: `Order`, `Item`
+/// and `Service`.
+pub(crate) fn words_of(type_name: &str) -> Vec<&str> {
     let letters: Vec<(usize, char)> = type_name.char_indices().collect();
     let is_upper = |at: usize| letters.get(at).is_some_and(|(_, letter)| letter.is_uppercase());
     // The `P` of `URLParser` starts a word, as the one of `HtmlParser` does.
     let is_start = |at: usize| is_upper(at) && (at == 0 || !is_upper(at - 1) || letters.get(at + 1).is_some_and(|(_, next)| next.is_lowercase()));
     let starts: Vec<usize> = (0..letters.len()).filter(|at| is_start(*at)).map(|at| letters[at].0).collect();
     let ends = starts.iter().skip(1).copied().chain([type_name.len()]);
-    starts
-        .iter()
-        .zip(ends)
-        .map(|(start, end)| format!("{}{}", type_name[*start..end].to_lowercase(), &type_name[end..]))
-        .collect()
+    starts.iter().zip(ends).map(|(start, end)| &type_name[*start..end]).collect()
 }
 
-fn plural_of(name: &str) -> String {
+pub(crate) fn plural_of(name: &str) -> String {
     let ends_in = |ends: &[&str]| ends.iter().any(|end| name.ends_with(end));
     match name.strip_suffix('y') {
         Some(stem) if !stem.ends_with(['a', 'e', 'i', 'o', 'u']) => format!("{stem}ies"),
